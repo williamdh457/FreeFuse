@@ -1,0 +1,4 @@
+[{"name":"Living Room NAS","product":"Plex Media Server","productVersion":"1.41.0","platform":"Linux","clientIdentifier":"abcdef0123456789","createdAt":"2024-01-01T00:00:00Z","provides":"server","owned":true,"accessToken":"server-token-xyz","publicAddress":"203.0.113.5","httpsRequired":false,"relay":true,"connections":[
+  {"protocol":"https","address":"203.0.113.5","port":32400,"uri":"https://203-0-113-5.abcdef.plex.direct:32400","local":false,"relay":false,"IPv6":false},
+  {"protocol":"https","address":"192.168.1.20","port":32400,"uri":"https://192-168-1-20.abcdef.plex.direct:32400","local":true,"relay":false,"IPv6":false}]},
+ {"name":"iPhone","product":"Plex for iOS","clientIdentifier":"phone1","provides":"client,player","owned":true,"connections":[]}]

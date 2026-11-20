@@ -1,0 +1,22 @@
+# wsgidav – Basic auth, read-only view of Samples/ (container port 8080 → host 8081)
+host: 0.0.0.0
+port: 8080
+server: cheroot
+provider_mapping:
+  "/":
+    root: /media
+    readonly: true
+http_authenticator:
+  accept_basic: true
+  accept_digest: false
+  default_to_digest: false
+simple_dc:
+  user_mapping:
+    "*":
+      "ffuser":
+        password: "ffpass"
+verbose: 2
+logging:
+  enable_loggers: []
+dir_browser:
+  enable: true

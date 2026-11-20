@@ -1,0 +1,13 @@
+{"MediaContainer":{"size":1,"librarySectionID":1,"librarySectionTitle":"Movies","Metadata":[
+ {"ratingKey":"103","key":"/library/metadata/103","type":"movie","title":"Interstellar","summary":"The adventures of a group of explorers who make use of a newly discovered wormhole.","audienceRating":8.6,"year":2014,"thumb":"/library/metadata/103/thumb/1","duration":10140000,"originallyAvailableAt":"2014-11-05","librarySectionID":1,
+  "Media":[{"id":2004,"duration":10140000,"bitrate":6000,"width":1920,"height":800,"audioCodec":"aac","videoCodec":"h264","videoResolution":"1080","container":"mp4",
+   "Part":[{"id":3004,"key":"/library/parts/3004/1730000004/file.mp4","file":"/data/Movies/Interstellar (2014).mp4","size":6262134,"container":"mp4",
+    "Stream":[
+     {"id":4001,"streamType":1,"default":true,"codec":"h264","index":0,"height":800,"width":1920,"displayTitle":"1080p (H.264)"},
+     {"id":4002,"streamType":2,"selected":true,"codec":"aac","index":1,"channels":2,"language":"English","languageTag":"en","languageCode":"eng","displayTitle":"English (AAC Stereo)"},
+     {"id":4003,"streamType":3,"key":"/library/streams/4003","codec":"srt","language":"English","languageTag":"en","languageCode":"eng","displayTitle":"English (SRT External)","format":"srt"},
+     {"id":4004,"streamType":3,"key":"/library/streams/4004","codec":"srt","language":"中文","languageTag":"zh","languageCode":"chi","forced":true,"displayTitle":"中文 Forced (SRT External)","format":"srt"},
+     {"id":4005,"streamType":3,"index":2,"codec":"ass","language":"English","languageTag":"en","displayTitle":"English (ASS)"}
+    ]}]}],
+  "Genre":[{"id":1,"tag":"Adventure"},{"id":2,"tag":"Drama"}]}
+]}}

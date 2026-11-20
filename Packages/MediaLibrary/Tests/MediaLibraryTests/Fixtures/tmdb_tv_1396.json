@@ -1,0 +1,8 @@
+{"adult":false,"backdrop_path":"/tsRy63Mu5cu8etL1X7ZLyf7UYkF.jpg","created_by":[{"id":66633,"credit_id":"52542286760ee31328001a7b","name":"Vince Gilligan","gender":2,"profile_path":"/z3E0DhBg1V1PZVEtS9vfFPzOWYB.jpg"}],
+ "episode_run_time":[45],"first_air_date":"2008-01-20","genres":[{"id":18,"name":"剧情"},{"id":80,"name":"犯罪"}],"id":1396,"in_production":false,
+ "name":"绝命毒师","number_of_episodes":62,"number_of_seasons":5,"original_name":"Breaking Bad","overview":"讲述了一位化学老师的故事。","poster_path":"/ztkUQFLlC19CCMYHW9o1zWhJRNq.jpg",
+ "seasons":[{"air_date":"2008-01-20","episode_count":7,"id":3572,"name":"第 1 季","overview":"","poster_path":"/1BP4xYv9ZG4ZVHkL7ocOziBbSYH.jpg","season_number":1,"vote_average":8.3}],
+ "status":"Ended","vote_average":8.9,
+ "credits":{"cast":[{"id":17419,"name":"Bryan Cranston","character":"Walter White","order":0,"profile_path":"/7Jahy5LZX2Fo8fGJltMreAI49hC.jpg"},{"id":84497,"name":"Aaron Paul","character":"Jesse Pinkman","order":1,"profile_path":null}],"crew":[]},
+ "images":{"backdrops":[],"posters":[]},
+ "external_ids":{"imdb_id":"tt0903747","tvdb_id":81189}}

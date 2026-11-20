@@ -1,0 +1,284 @@
+// FuseCore video shaders. Compiled at runtime and specialised with function constants
+// (one pipeline per source format / transfer / output mode).
+#include <metal_stdlib>
+using namespace metal;
+
+constant bool  kPlanar   [[function_constant(0)]];   // 3 textures (Y,U,V) vs 2 (Y, UV)
+constant int   kMode     [[function_constant(1)]];   // 0 SDR passthrough, 1 PQ, 2 HLG, 3 SDR->linear, 4 DoVi (IPTPQc2)
+constant int   kTonemap  [[function_constant(2)]];   // 0 clip, 1 BT.2390, 2 Hable, 3 Reinhard
+constant bool  kAmbient  [[function_constant(3)]];
+
+struct Uniforms {
+    float4x4 yuv;     // rgb' = yuv * float4(texel * texScale, 1)
+    float4x4 gamut;   // linear source primaries -> output primaries
+    float4   p0;      // texScale, srcPeak, srcMin, dstPeak   (nits)
+    float4   p1;      // dstMin, sdrWhite, hlgLw, outScale(1.0 output = outScale nits)
+    float4   p2;      // scaling and reserved
+    float4 hdrKnee;
+    float4 hdrAnchors[4];
+};
+
+struct VSOut { float4 pos [[position]]; float2 uv; };
+
+vertex VSOut quadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {
+    // rect = (x0, y0, x1, y1) in NDC
+    float2 p[4] = { float2(rect.x, rect.y), float2(rect.z, rect.y), float2(rect.x, rect.w), float2(rect.z, rect.w) };
+    float2 t[4] = { float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 0) };
+    VSOut o; o.pos = float4(p[vid], 0, 1); o.uv = t[vid]; return o;
+}
+
+// ---------- transfer functions ----------
+constant float PQ_M1 = 2610.0 / 16384.0;
+constant float PQ_M2 = 2523.0 / 4096.0 * 128.0;
+constant float PQ_C1 = 3424.0 / 4096.0;
+constant float PQ_C2 = 2413.0 / 4096.0 * 32.0;
+constant float PQ_C3 = 2392.0 / 4096.0 * 32.0;
+
+inline float3 pq_eotf(float3 e) {   // -> nits
+    float3 p = pow(max(e, 0.0), 1.0 / PQ_M2);
+    return 10000.0 * pow(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
+}
+inline float pq_oetf1(float nits) {
+    float y = pow(max(nits, 0.0) / 10000.0, PQ_M1);
+    return pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
+}
+inline float pq_eotf1(float e) {
+    float p = pow(max(e, 0.0), 1.0 / PQ_M2);
+    return 10000.0 * pow(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
+}
+
+constant float HLG_A = 0.17883277;
+constant float HLG_B = 0.28466892;
+constant float HLG_C = 0.55991073;
+
+inline float3 hlg_inv_oetf(float3 e) {  // -> scene linear [0,1]
+    float3 lo = e * e / 3.0;
+    float3 hi = (exp((e - HLG_C) / HLG_A) + HLG_B) / 12.0;
+    return select(hi, lo, e <= 0.5);
+}
+
+inline float3 hlg_ootf(float3 s, float lw) {  // scene linear -> display nits (BT.2100, bt2020 luma)
+    float gamma = 1.2 + 0.42 * log10(lw / 1000.0);
+    float ys = dot(s, float3(0.2627, 0.6780, 0.0593));
+    return lw * pow(max(ys, 1e-6), gamma - 1.0) * s;
+}
+
+// ---------- tone mapping (luminance-preserving on maxRGB) ----------
+inline float bt2390(float nits, float srcPeak, float srcMin, float dstPeak, float dstMin) {
+    float lb = pq_oetf1(srcMin), lw = pq_oetf1(srcPeak);
+    float lmin = pq_oetf1(dstMin), lmax = pq_oetf1(dstPeak);
+    float e = (pq_oetf1(nits) - lb) / max(lw - lb, 1e-6);
+    float minL = (lmin - lb) / max(lw - lb, 1e-6);
+    float maxL = (lmax - lb) / max(lw - lb, 1e-6);
+    // BT.2390 uses ks = 1.5*maxL - 0.5, i.e. start slope / rise = 3 — the Fritsch–Carlson monotonicity limit — which
+    // forces a zero end slope: the last ~5% of the source range (e.g. 780–1000 nit on a 203-nit target) all lands within
+    // one output code. Start the knee a hair earlier and spend the freed budget on a small end slope (β = 0.25 of the
+    // rise; α² + β² = 9 keeps it monotonic), so highlights next to the mastering peak keep their gradation. Larger β
+    // darkens the mid-tones on SDR targets (β = 1: 197 -> 143 nit vs 157); 0.25 costs ~1% there.
+    const float beta = 0.25, alpha = 2.9895652;   // sqrt(9 - beta^2)
+    float ks = (alpha * maxL - 1.0) / (alpha - 1.0);
+    float e2 = e;
+    if (e > ks) {
+        float t = min((e - ks) / max(1.0 - ks, 1e-6), 1.0);   // above the mastering peak: hold at the display peak
+        float t2 = t * t, t3 = t2 * t;
+        e2 = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL + (t3 - t2) * beta * (maxL - ks);
+    }
+    e2 = e2 + minL * pow(max(1.0 - e2, 0.0), 4.0);
+    return pq_eotf1(e2 * (lw - lb) + lb);
+}
+
+inline float hable_f(float x) {
+    const float A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;
+    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;
+}
+
+inline float tonemap1(float nits, constant Uniforms &u) {
+    float srcPeak = u.p0.y, srcMin = u.p0.z, dstPeak = u.p0.w, dstMin = u.p1.x;
+    if (u.hdrKnee.w > 0.5 && kTonemap != 0) {
+        float x = saturate(nits / max(srcPeak, 1.0));
+        float kx = u.hdrKnee.x, ky = u.hdrKnee.y;
+        if (x <= kx) return dstPeak * x * ky / max(kx, 1e-6);
+        float t = (x - kx) / max(1.0 - kx, 1e-6);
+        int n = min(15, int(u.hdrKnee.z)); float p[17]; p[0] = 0.0;
+        for (int i = 0; i < n; i++) p[i + 1] = u.hdrAnchors[i / 4][i % 4];
+        p[n + 1] = 1.0;
+        for (int count = n + 1; count > 0; count--) for (int i = 0; i < count; i++) p[i] = mix(p[i], p[i + 1], t);
+        return dstPeak * (ky + (1.0 - ky) * p[0]);
+    }
+    if (srcPeak <= dstPeak || kTonemap == 0) return min(nits, dstPeak);
+    if (kTonemap == 1) return bt2390(nits, srcPeak, srcMin, dstPeak, dstMin);
+    float x = nits / dstPeak, peak = srcPeak / dstPeak;
+    if (kTonemap == 2) return dstPeak * hable_f(x * 2.0) / hable_f(peak * 2.0);
+    return dstPeak * x * (1.0 + x / (peak * peak)) / (1.0 + x);   // extended Reinhard
+}
+
+// BT.2100 ICtCp: tone-map intensity only, scale chroma (BT.2390 §5.4) — avoids the hue/saturation shifts of maxRGB.
+constant float3x3 LMS_FROM_2020 = float3x3(float3(0.4121093750, 0.1667480469, 0.0241699219), float3(0.5239257812, 0.7204589844, 0.0754394531), float3(0.0639648438, 0.1127929688, 0.9003906250));
+constant float3x3 RGB2020_FROM_LMS = float3x3(float3(3.4366066943, -0.7913295556, -0.0259498997), float3(-2.5064521187, 1.9836004518, -0.0989137147), float3(0.0698454243, -0.1922708962, 1.1248636144));
+
+inline float3 pq_oetf3(float3 nits) { return float3(pq_oetf1(nits.x), pq_oetf1(nits.y), pq_oetf1(nits.z)); }
+
+inline float3 tonemap(float3 rgb, constant Uniforms &u) {   // rgb: linear BT.2020 nits
+    if ((u.p0.y <= u.p0.w && u.hdrKnee.w < 0.5) || kTonemap == 0) return min(rgb, u.p0.w);
+    float3 lmsP = pq_oetf3(max(LMS_FROM_2020 * rgb, 0.0));
+    float I = 0.5 * (lmsP.x + lmsP.y);
+    float ct = dot(lmsP, float3(6610.0, -13613.0, 7003.0)) / 4096.0;
+    float cp = dot(lmsP, float3(17933.0, -17390.0, -543.0)) / 4096.0;
+    float I2 = pq_oetf1(tonemap1(pq_eotf1(I), u));
+    float sat = I > 1e-6 && I2 > 1e-6 ? min(I / I2, I2 / I) : 1.0;
+    ct *= sat; cp *= sat;
+    float3 lmsP2 = float3(I2 + 0.008609037 * ct + 0.111029625 * cp,
+                          I2 - 0.008609037 * ct - 0.111029625 * cp,
+                          I2 + 0.560031336 * ct - 0.320627175 * cp);
+    return RGB2020_FROM_LMS * pq_eotf(lmsP2);
+}
+
+// Perceptual-ish gamut compression: desaturate toward luminance until all channels are >= 0, then soft-limit.
+inline float3 gamut_compress(float3 rgb, float peak) {
+    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (y <= 0) return max(rgb, 0.0);
+    float mn = min(min(rgb.r, rgb.g), rgb.b);
+    if (mn < 0) rgb = y + (rgb - y) * (y / (y - mn));
+    float mx = max(max(rgb.r, rgb.g), rgb.b);
+    if (mx > peak) {
+        // mostly hue-preserving scale, with a little desaturation so saturated highlights don't go dull
+        float3 scaled = rgb * (peak / mx);
+        float ys = dot(scaled, float3(0.2126, 0.7152, 0.0722));
+        rgb = mix(scaled, float3(ys) + (scaled - ys) * 0.85, 0.5);
+    }
+    return clamp(rgb, 0.0, peak);
+}
+
+// ---------- Dolby Vision (single-layer P5 / P8.x) RPU reconstruction ----------
+struct DoviComp {
+    float4 pivots[3];
+    float4 header;         // x = number of pieces
+    float4 method[2];      // per piece: 0 polynomial, 1 MMR
+    float4 poly[8];        // c0, c1, c2
+    float4 mmrHead[8];     // order, constant
+    float4 mmr[48];        // 8 pieces * (3 orders * 8) coefficients (7 used per order)
+};
+struct DoviParams {
+    float4x4 ycc2rgb;
+    float4 offset;
+    float4x4 lms2rgb;
+    float4 peak;
+    DoviComp comp[3];
+};
+
+inline float dovi_reshape(float s, float3 ycc, constant DoviComp &c) {
+    int pieces = int(c.header.x);
+    int i = 0;
+    for (int k = 1; k < pieces; k++) { if (s >= c.pivots[k / 4][k % 4]) i = k; }
+    float v;
+    if (c.method[i / 4][i % 4] < 0.5) {
+        float3 p = c.poly[i].xyz;
+        v = p.x + p.y * s + p.z * s * s;
+    } else {
+        float order = c.mmrHead[i].x;
+        v = c.mmrHead[i].y;
+        float y = ycc.x, u = ycc.y, w = ycc.z;
+        float terms[7] = { y, u, w, y * u, y * w, u * w, y * u * w };
+        for (int o = 0; o < 3; o++) {
+            if (float(o) >= order) break;
+            for (int k = 0; k < 7; k++) {
+                int idx = i * 24 + o * 8 + k;
+                v += c.mmr[idx / 4][idx % 4] * pow(terms[k], float(o + 1));
+            }
+        }
+    }
+    return clamp(v, 0.0, 1.0);
+}
+
+inline float3 dovi_to_nits(float3 ycc, constant DoviParams &d) {
+    float3 r = float3(dovi_reshape(ycc.x, ycc, d.comp[0]), dovi_reshape(ycc.y, ycc, d.comp[1]), dovi_reshape(ycc.z, ycc, d.comp[2]));
+    float3 lmsP = (d.ycc2rgb * float4(r - d.offset.xyz, 0.0)).rgb;   // PQ-encoded LMS
+    float3 lms = pq_eotf(saturate(lmsP));                            // nits
+    return max((d.lms2rgb * float4(lms, 0.0)).rgb, 0.0);             // linear BT.2020 nits
+}
+
+// ---------- sampling ----------
+inline float lanczos3(float x) {
+    x = abs(x);
+    if (x < 1e-5) return 1.0;
+    if (x >= 3.0) return 0.0;
+    return sin(M_PI_F * x) * sin(M_PI_F * x / 3.0) / (M_PI_F * M_PI_F * x * x / 3.0);
+}
+inline float4 resample(texture2d<float> tex, float2 uv, sampler s, bool highQuality) {
+    if (!highQuality) return tex.sample(s, uv);
+    float2 size = float2(tex.get_width(), tex.get_height());
+    float2 point = uv * size - 0.5, base = floor(point), f = point - base;
+    float4 value = 0.0; float weight = 0.0;
+    for (int y = -2; y <= 3; y++) for (int x = -2; x <= 3; x++) {
+        float w = lanczos3(float(x) - f.x) * lanczos3(float(y) - f.y);
+        value += tex.sample(s, (base + float2(x, y) + 0.5) / size) * w; weight += w;
+    }
+    return value / max(weight, 1e-6);
+}
+inline float3 sampleYUV(float2 uv, texture2d<float> t0, texture2d<float> t1, texture2d<float> t2, sampler s, bool highQuality) {
+    float y = resample(t0, uv, s, highQuality).r;
+    float2 c = kPlanar ? float2(resample(t1, uv, s, highQuality).r, resample(t2, uv, s, highQuality).r) : resample(t1, uv, s, highQuality).rg;
+    return float3(y, c);
+}
+
+fragment float4 videoFragment(VSOut in [[stage_in]],
+                              texture2d<float> t0 [[texture(0)]],
+                              texture2d<float> t1 [[texture(1)]],
+                              texture2d<float> t2 [[texture(2)]],
+                              constant Uniforms &u [[buffer(0)]],
+                              constant DoviParams &dovi [[buffer(1)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float3 x = sampleYUV(in.uv, t0, t1, t2, s, u.p2.y > 0.5) * u.p0.x;
+    float3 rgbp = (u.yuv * float4(x, 1.0)).rgb;          // non-linear R'G'B'
+    if (kMode == 0) return float4(saturate(rgbp), 1.0);  // SDR passthrough: tag layer with source colorspace
+
+    float3 nits;
+    if (kMode == 4) nits = dovi_to_nits(x, dovi);
+    else if (kMode == 1) nits = pq_eotf(saturate(rgbp));
+    else if (kMode == 2) nits = hlg_ootf(hlg_inv_oetf(saturate(rgbp)), u.p1.z);
+    else nits = pow(saturate(rgbp), 2.4) * u.p1.y;       // SDR (BT.1886) -> nits at sdrWhite
+
+    if (kMode != 3) nits = tonemap(nits, u);
+    float3 lin = (u.gamut * float4(nits, 0.0)).rgb;      // -> output primaries (709 for SDR displays, P3 for EDR)
+    lin = gamut_compress(lin, u.p0.w);
+    return float4(lin / u.p1.w, 1.0);                    // extended linear: 1.0 = outScale nits
+}
+
+// Subtitle / OSD overlay: premultiplied RGBA bitmap scaled by `gain` (for HDR reference white).
+fragment float4 overlayFragment(VSOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                                constant float &gain [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 c = tex.sample(s, in.uv);
+    return float4(c.rgb * gain, c.a);
+}
+
+// ---------- subtitles: instanced quads sampling an R8 alpha atlas (libass) or RGBA textures (bitmap subs) ----------
+struct SubQuad { float4 rect; float4 uv; float4 color; };   // rect: NDC x0,y0,x1,y1 ; uv: u0,v0(top),u1,v1(bottom)
+struct SubUniforms { float4x4 gamut; float4 p; };          // p.x = linear output (0/1), p.y = gain (output units)
+struct SubVSOut { float4 pos [[position]]; float2 uv; float4 color; };
+
+vertex SubVSOut subVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device SubQuad *quads [[buffer(0)]]) {
+    SubQuad q = quads[iid];
+    float2 p = float2((vid & 1) ? q.rect.z : q.rect.x, (vid & 2) ? q.rect.w : q.rect.y);
+    float2 t = float2((vid & 1) ? q.uv.z : q.uv.x, (vid & 2) ? q.uv.y : q.uv.w);
+    SubVSOut o; o.pos = float4(p, 0, 1); o.uv = t; o.color = q.color; return o;
+}
+
+inline float3 subColor(float3 c, constant SubUniforms &u) {
+    if (u.p.x < 0.5) return c;
+    float3 lin = pow(c, 2.2);                       // sRGB-ish -> linear
+    return (u.gamut * float4(lin, 0)).rgb * u.p.y;  // to output primaries, scaled to subtitle brightness
+}
+
+fragment float4 subAlphaFragment(SubVSOut in [[stage_in]], texture2d<float> atlas [[texture(0)]], constant SubUniforms &u [[buffer(0)]]) {
+    constexpr sampler s(filter::nearest, address::clamp_to_edge);
+    float a = atlas.sample(s, in.uv).r * in.color.a;
+    return float4(subColor(in.color.rgb, u) * a, a);
+}
+
+fragment float4 subRGBAFragment(SubVSOut in [[stage_in]], texture2d<float> tex [[texture(0)]], constant SubUniforms &u [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 c = tex.sample(s, in.uv);                // premultiplied
+    if (c.a <= 0) return float4(0);
+    return float4(subColor(c.rgb / c.a, u) * c.a, c.a);
+}

@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+._*
+
+# SwiftPM / Xcode 构建产物
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+# App/FreeFuse.xcodeproj 由 xcodegen 从 App/project.yml 生成
+App/FreeFuse.xcodeproj/
+
+# 样片与生成的质量测试素材（scripts/quality_check.sh --regen 可重建）
+Samples/
+
+# Android 构建产物
+Android/.gradle/
+Android/build/
+Android/**/build/
+Android/local.properties
+*.hprof
+*.apk
+*.aab
+
+# 临时文件
+*.tmp
+*.part
+*.swp

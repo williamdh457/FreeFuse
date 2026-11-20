@@ -1,0 +1,93 @@
+name: FreeFuse
+options:
+  bundleIdPrefix: dev.freefuse
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+packages:
+  FuseCore:
+    path: ..
+  MediaLibrary:
+    path: ../Packages/MediaLibrary
+  MediaSources:
+    path: ../Packages/MediaSources
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    ENABLE_HARDENED_RUNTIME: NO
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    HEADER_SEARCH_PATHS: "$(inherited) /opt/homebrew/include"
+    OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -I/opt/homebrew/include"
+    LIBRARY_SEARCH_PATHS: "$(inherited) /opt/homebrew/lib $(SRCROOT)/../.build/dovi"
+    LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks /opt/homebrew/lib"
+targets:
+  FreeFuse:
+    type: application
+    platform: macOS
+    sources:
+      - path: FreeFuse
+    dependencies:
+      - package: FuseCore
+        product: FuseCore
+      - package: FuseCore
+        product: FreeFuseBackend
+      - package: MediaLibrary
+        product: MediaLibrary
+      - package: MediaSources
+        product: MediaSources
+    info:
+      path: FreeFuse/Info.plist
+      properties:
+        CFBundleDisplayName: FreeFuse
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSApplicationCategoryType: public.app-category.entertainment
+        NSHumanReadableCopyright: "FreeFuse — open source"
+        LSMinimumSystemVersion: "15.0"
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.freefuse.app
+            CFBundleURLSchemes: [freefuse, freefuse-oauth]
+        NSLocalNetworkUsageDescription: FreeFuse 需要访问局域网来发现和播放 NAS、SMB、WebDAV 与媒体服务器上的影片。
+        NSBonjourServices: ["_smb._tcp", "_webdav._tcp", "_webdavs._tcp"]
+        NSMicrophoneUsageDescription: FreeFuse 在 TV 模式里用麦克风（含小米遥控器语音）听写搜索内容。
+        NSSpeechRecognitionUsageDescription: FreeFuse 把你说的话转成文字，用于 TV 模式的语音搜索。
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Video
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.movie, public.video, public.mpeg-4, com.apple.quicktime-movie, org.matroska.mkv, public.avi, public.mpeg-2-transport-stream, public.data]
+          - CFBundleTypeName: Audio
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.audio, public.mp3, public.mpeg-4-audio, com.apple.m4a-audio, com.apple.protected-mpeg-4-audio, public.aiff-audio, public.aifc-audio, com.apple.coreaudio-format, com.microsoft.waveform-audio, org.xiph.flac, org.xiph.ogg-audio, org.xiph.opus, com.apple.alac, public.ac3-audio, public.enhanced-ac3-audio, com.monkeysaudio.ape, com.sony.dsf, com.philips.dsdiff, com.wavpack.wavpack, com.microsoft.windows-media-wma]
+          - CFBundleTypeName: Folder
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.folder]
+        # Lossless formats macOS has no built-in type for; imported (not exported) so they classify as audio.
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: com.monkeysaudio.ape
+            UTTypeDescription: Monkey's Audio
+            UTTypeConformsTo: [public.audio]
+            UTTypeTagSpecification: {public.filename-extension: [ape]}
+          - UTTypeIdentifier: com.sony.dsf
+            UTTypeDescription: DSD Stream File
+            UTTypeConformsTo: [public.audio]
+            UTTypeTagSpecification: {public.filename-extension: [dsf]}
+          - UTTypeIdentifier: com.philips.dsdiff
+            UTTypeDescription: DSDIFF Audio
+            UTTypeConformsTo: [public.audio]
+            UTTypeTagSpecification: {public.filename-extension: [dff]}
+          - UTTypeIdentifier: com.wavpack.wavpack
+            UTTypeDescription: WavPack Audio
+            UTTypeConformsTo: [public.audio]
+            UTTypeTagSpecification: {public.filename-extension: [wv]}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.freefuse.app
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ENABLE_APP_SANDBOX: NO

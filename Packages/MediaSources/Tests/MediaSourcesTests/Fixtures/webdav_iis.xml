@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<multistatus xmlns="DAV:" xmlns:b="urn:uuid:c2f41010-65b3-11d1-a29f-00aa00c14882/">
+ <response>
+  <href>http://files.example.com/share/</href>
+  <propstat>
+   <status>HTTP/1.1 200 OK</status>
+   <prop>
+    <getcontentlength>0</getcontentlength>
+    <getlastmodified b:dt="dateTime.rfc1123">Wed, 04 Nov 2026 14:30:00 GMT</getlastmodified>
+    <displayname>share</displayname>
+    <iscollection b:dt="boolean">1</iscollection>
+    <resourcetype><collection/></resourcetype>
+   </prop>
+  </propstat>
+ </response>
+ <response>
+  <href>http://files.example.com/share/Concert%20Films/</href>
+  <propstat>
+   <status>HTTP/1.1 200 OK</status>
+   <prop>
+    <getcontentlength>0</getcontentlength>
+    <getlastmodified b:dt="dateTime.rfc1123">Wed, 04 Nov 2026 14:30:00 GMT</getlastmodified>
+    <displayname>Concert Films</displayname>
+    <iscollection b:dt="boolean">1</iscollection>
+    <resourcetype/>
+   </prop>
+  </propstat>
+ </response>
+ <response>
+  <href>http://files.example.com/share/movie.m2ts</href>
+  <propstat>
+   <status>HTTP/1.1 200 OK</status>
+   <prop>
+    <getcontentlength>1073741824</getcontentlength>
+    <getlastmodified b:dt="dateTime.rfc1123">Tue, 03 Nov 2026 01:02:03 GMT</getlastmodified>
+    <displayname>movie.m2ts</displayname>
+    <iscollection b:dt="boolean">0</iscollection>
+    <resourcetype/>
+   </prop>
+  </propstat>
+ </response>
+</multistatus>

@@ -1,0 +1,266 @@
+import CFFmpeg
+import CoreGraphics
+import CoreVideo
+import Foundation
+import Metal
+import simd
+
+public enum ToneMapping: Int32, Sendable, CaseIterable { case clip = 0, bt2390 = 1, hable = 2, reinhard = 3 }
+
+/// What the presentation surface can do.
+public struct DisplayCapabilities: Sendable {
+    /// Current EDR headroom (1.0 = SDR only).
+    public var headroom: Double = 1
+    /// Whether the display/surface can use EDR, independent of its momentary headroom.
+    public var edrAllowed: Bool
+    public init(headroom: Double = 1, edrAllowed: Bool? = nil) {
+        self.headroom = headroom.isFinite ? max(1, headroom) : 1
+        self.edrAllowed = edrAllowed ?? (self.headroom > 1.01)
+    }
+}
+
+/// Layer configuration chosen for a frame.
+public struct OutputConfig: Equatable, Sendable {
+    public var pixelFormat: MTLPixelFormat
+    public var colorSpaceName: String
+    public var wantsEDR: Bool
+    public static func == (a: OutputConfig, b: OutputConfig) -> Bool {
+        a.pixelFormat == b.pixelFormat && a.wantsEDR == b.wantsEDR && a.colorSpaceName == b.colorSpaceName
+    }
+    public var colorSpace: CGColorSpace { CGColorSpace(name: colorSpaceName as CFString)! }
+}
+
+public enum VideoScaling: String, Sendable, Codable { case linear, lanczos }
+
+public struct RenderSettings: Sendable {
+    public var toneMapping: ToneMapping = .bt2390
+    public var sdrWhiteNits: Double = 203
+    public var hdrEnabled = true
+    public var hlgPeakNits: Double = 1000
+    /// Apply Dolby Vision RPU reshaping (P5 needs it to look right; P8 falls back to its HDR10 base layer when off).
+    public var scaling: VideoScaling = .linear
+    public var dynamicPeakDetection = false
+    public var dolbyVisionEnabled = true
+    public init() {}
+}
+
+/// Converts decoded frames to RGB on the GPU: zero-copy VideoToolbox buffers or uploaded software planes.
+public final class VideoRenderer: @unchecked Sendable {
+    let ctx = MetalContext.shared
+    private let peakDetector = PeakDetector()
+    private var textureCache: CVMetalTextureCache?
+    private var swPool: [[MTLTexture]] = []
+    private var swPoolKey = ""
+    private var swIndex = 0
+    private var swsCtx: UnsafeMutablePointer<SwsContext>?
+    private var swsFrame: Frame?
+    public var settings = RenderSettings()
+
+    public init() {
+        CVMetalTextureCacheCreate(nil, nil, ctx.device, nil, &textureCache)
+    }
+    deinit { sws_freeContext(swsCtx) }
+
+    /// Decide the output surface for this frame on this display.
+    public func outputConfig(for color: ColorInfo, display: DisplayCapabilities, forceSDR: Bool = false) -> OutputConfig {
+        if color.isHDR && (forceSDR || !settings.hdrEnabled) {
+            // tone-mapped SDR into an sRGB-encoding target (PiP / thumbnails)
+            return OutputConfig(pixelFormat: .bgra8Unorm_srgb, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
+        }
+        if color.isHDR && settings.hdrEnabled {
+            // Current headroom can drop to 1 during the EDR ramp or at high brightness.
+            // Keep a capable layer opted in; only the tone-mapping ceiling follows current headroom.
+            let edr = display.edrAllowed
+            // EDR: map into Display P3 (what XDR/EDR panels show); SDR panels: tone + gamut map into BT.709.
+            return OutputConfig(pixelFormat: .rgba16Float,
+                                colorSpaceName: (edr ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.extendedLinearSRGB) as String,
+                                wantsEDR: edr)
+        }
+        // SDR passthrough: the shader emits the source's gamma-encoded R'G'B' unchanged. Tag the layer with the
+        // source primaries but the sRGB transfer, so ColorSync shows the signal as-is on a ~2.2 display (the Infuse /
+        // IINA / mpv convention). The ITU-R 709/2020 tags make ColorSync decode with ~2.4 (BT.1886) and re-encode for
+        // the display, which measured 117 -> 109 mid-grey and 16 -> 4 shadows: the "FreeFuse looks darker" bug.
+        let cs = (color.primaries == .bt2020 ? CGColorSpace.itur_2020_sRGBGamma : CGColorSpace.sRGB) as String
+        return OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: cs, wantsEDR: false)
+    }
+
+    static let zeroDovi = Data(count: 3520)   // sizeof(DoviParams) in video.metal
+
+    struct Uniforms {
+        var yuv: simd_float4x4
+        var gamut: simd_float4x4
+        var p0: SIMD4<Float>
+        var p1: SIMD4<Float>
+        var p2: SIMD4<Float>
+        var hdrKnee: SIMD4<Float> = .zero
+        var hdrAnchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
+    }
+
+    /// Encodes the frame into `pass` (already begun) covering `rect` (NDC x0,y0,x1,y1).
+    /// Returns textures that must stay alive until the command buffer completes.
+    public func encode(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
+                       display: DisplayCapabilities, rect: SIMD4<Float>) throws -> [Any] {
+        guard let (textures, keep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return [] }
+        let c = frame.color
+        let isHDR = c.isHDR && settings.hdrEnabled
+        let mode: Int32
+        // P5 has no conventional HDR10 base: its IPT reshaping remains mandatory even for SDR output.
+        let reconstructDovi = settings.dolbyVisionEnabled || c.dolbyVision?.profile == 5
+        let dovi = reconstructDovi ? frame.doviMetadata : nil
+        var doviBytes: Data? = reconstructDovi ? frame.nativeDovi?.shaderBytes : nil
+        var doviPeak: (Double, Double)? = reconstructDovi ? frame.nativeDovi.map { ($0.maximumNits, $0.minimumNits) } : nil
+        if let dovi {
+            let (b, mx, mn) = DoviParams.bytes(from: dovi)
+            doviBytes = b; doviPeak = (DoviParams.frameMaxNits(dovi).map { min($0, mx) } ?? mx, mn)
+        }
+        if doviBytes != nil && c.isHDR { mode = 4 }
+        else if !isHDR && target.pixelFormat == .bgra8Unorm { mode = 0 }
+        else if c.transfer == .pq || (c.dolbyVision != nil && c.transfer != .hlg) { mode = 1 }
+        else if c.transfer == .hlg { mode = 2 }
+        else { mode = 3 }
+        let sdrWhite = settings.sdrWhiteNits
+        var srcPeak: Double = c.transfer == .hlg ? settings.hlgPeakNits : 1000
+        if let m = c.mastering, m.maxLuminance > 0 { srcPeak = m.maxLuminance }
+        if let cl = c.contentLight, cl.maxCLL > 100 { srcPeak = min(srcPeak, cl.maxCLL) }
+        if settings.dynamicPeakDetection, let peak = peakDetector.measure(frame) { srcPeak = peak }
+        if let d = frame.dynamicPeak, d > 100 { srcPeak = d }
+        // Source black is passed as 0 (no BT.2390 black-point mapping): the display black level is unknown (dstMin = 0),
+        // and mapping mastering-min (or the 0.005-nit default) to 0 crushed shadows (0.25 -> 0.19 nit) only when tone
+        // mapping was active, so the same shadows changed with the EDR headroom (≈14% at 1 nit between headroom 4 and 8).
+        let srcMin: Double = 0
+        if let (mx, _) = doviPeak, mx > 100 { srcPeak = mx }
+        let dstPeak = target.wantsEDR ? max(sdrWhite, sdrWhite * display.headroom) : sdrWhite
+        let outPrimaries: ColorPrimaries = target.pixelFormat == .bgra8Unorm ? c.primaries : (target.wantsEDR ? .p3 : .bt709)
+        let texScale: Double = bitDepth > 8 ? (msbAligned ? 65535.0 / Double(((1 << bitDepth) - 1) << (16 - bitDepth)) : 65535.0 / Double((1 << bitDepth) - 1)) : 1
+        var u = Uniforms(
+            yuv: ColorMath.yuvToRGB(matrix: c.matrix, fullRange: c.fullRange, bitDepth: bitDepth),
+            gamut: ColorMath.float4x4(ColorMath.gamut(from: c.primaries == .unknown ? .bt709 : c.primaries, to: outPrimaries)),
+            p0: SIMD4(Float(texScale), Float(srcPeak), Float(srcMin), Float(dstPeak)),
+            p1: SIMD4(0, Float(sdrWhite), Float(settings.hlgPeakNits), Float(sdrWhite)),
+            p2: SIMD4(0, settings.scaling == .lanczos ? 1 : 0, 0, 0))
+        if let hdr = frame.hdr10Plus, doviBytes == nil {
+            u.hdrKnee = SIMD4(Float(hdr.kneeX), Float(hdr.kneeY), Float(hdr.anchors.count), 1)
+            let anchors = hdr.anchors.map(Float.init) + [Float](repeating: 0, count: 16 - hdr.anchors.count)
+            u.hdrAnchors = (SIMD4(anchors[0], anchors[1], anchors[2], anchors[3]), SIMD4(anchors[4], anchors[5], anchors[6], anchors[7]), SIMD4(anchors[8], anchors[9], anchors[10], anchors[11]), SIMD4(anchors[12], anchors[13], anchors[14], anchors[15]))
+        }
+        let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
+        enc.setRenderPipelineState(pipe)
+        var r = rect
+        enc.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+        for (i, t) in textures.enumerated() { enc.setFragmentTexture(t, index: i) }
+        enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
+        if let doviBytes {
+            doviBytes.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
+        } else {
+            VideoRenderer.zeroDovi.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
+        }
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        return keep
+    }
+
+    // MARK: textures
+
+    private func makeTextures(_ f: VideoFrame) -> (tex: [MTLTexture], keep: [Any], bits: Int, msb: Bool, planar: Bool)? {
+        if let pb = f.pixelBuffer { return hwTextures(pb) }
+        return swTextures(f)
+    }
+
+    private func hwTextures(_ pb: CVPixelBuffer) -> ([MTLTexture], [Any], Int, Bool, Bool)? {
+        guard let cache = textureCache else { return nil }
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        let tenBit: Set<OSType> = [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+                                   kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_422YpCbCr10BiPlanarFullRange,
+                                   kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr10BiPlanarFullRange]
+        let sixteen: Set<OSType> = [0x73763136 /* sv16 */]
+        let deep = tenBit.contains(fmt) || sixteen.contains(fmt)
+        let bits = tenBit.contains(fmt) ? 10 : (sixteen.contains(fmt) ? 16 : 8)
+        var tex: [MTLTexture] = [], keep: [Any] = [pb]
+        for plane in 0..<2 {
+            let w = CVPixelBufferGetWidthOfPlane(pb, plane), h = CVPixelBufferGetHeightOfPlane(pb, plane)
+            let pf: MTLPixelFormat = plane == 0 ? (deep ? .r16Unorm : .r8Unorm) : (deep ? .rg16Unorm : .rg8Unorm)
+            var cvt: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, pf, w, h, plane, &cvt) == kCVReturnSuccess,
+                  let cvt, let t = CVMetalTextureGetTexture(cvt) else { return nil }
+            tex.append(t); keep.append(cvt)
+        }
+        return (tex, keep, bits, true, false)
+    }
+
+    private func swTextures(_ vf: VideoFrame) -> ([MTLTexture], [Any], Int, Bool, Bool)? {
+        guard let ownedFrame = vf.frame else { return nil }
+        var f = ownedFrame.ptr
+        var pixfmt = AVPixelFormat(f.pointee.format)
+        guard var desc = av_pix_fmt_desc_get(pixfmt) else { return nil }
+        let isPlanarYUV = desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_PLANAR) != 0 && desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_RGB) == 0
+            && desc.pointee.nb_components == 3 && desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_BE) == 0
+        let isNV = pixfmt == AV_PIX_FMT_NV12 || pixfmt == AV_PIX_FMT_P010LE || pixfmt == AV_PIX_FMT_P016LE
+        if !(isPlanarYUV || isNV) {
+            // convert anything else (RGB, packed YUV, paletted...) to yuv444p16
+            guard let conv = convertSW(f) else { return nil }
+            f = conv; pixfmt = AV_PIX_FMT_YUV444P16LE; desc = av_pix_fmt_desc_get(pixfmt)!
+        }
+        let depth = Int(desc.pointee.comp.0.depth)
+        let deep = depth > 8
+        let planes = isNV ? 2 : 3
+        let w = Int(f.pointee.width), h = Int(f.pointee.height)
+        let cw = -((-w) >> Int(desc.pointee.log2_chroma_w)), ch = -((-h) >> Int(desc.pointee.log2_chroma_h))
+        let key = "\(w)x\(h)-\(pixfmt.rawValue)"
+        if key != swPoolKey {
+            swPool = (0..<3).map { _ in
+                (0..<planes).map { p in
+                    let pf: MTLPixelFormat = isNV && p == 1 ? (deep ? .rg16Unorm : .rg8Unorm) : (deep ? .r16Unorm : .r8Unorm)
+                    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pf, width: p == 0 ? w : cw, height: p == 0 ? h : ch, mipmapped: false)
+                    d.storageMode = .shared; d.usage = .shaderRead
+                    return ctx.device.makeTexture(descriptor: d)!
+                }
+            }
+            swPoolKey = key
+        }
+        swIndex = (swIndex + 1) % swPool.count
+        let set = swPool[swIndex]
+        for p in 0..<planes {
+            let t = set[p]
+            guard let data = f.pointee.data_ptr(p) else { continue }
+            t.replace(region: MTLRegionMake2D(0, 0, t.width, t.height), mipmapLevel: 0, withBytes: data,
+                      bytesPerRow: Int(f.pointee.linesize_at(p)))
+        }
+        let msb = pixfmt == AV_PIX_FMT_P010LE || pixfmt == AV_PIX_FMT_P016LE
+        return (set, [ownedFrame], depth, msb, !isNV)
+    }
+
+    private func convertSW(_ f: UnsafeMutablePointer<AVFrame>) -> UnsafeMutablePointer<AVFrame>? {
+        let w = f.pointee.width, h = f.pointee.height
+        swsCtx = sws_getCachedContext(swsCtx, w, h, AVPixelFormat(f.pointee.format), w, h, AV_PIX_FMT_YUV444P16LE,
+                                      Int32(SWS_BICUBIC.rawValue), nil, nil, nil)
+        if swsFrame == nil || swsFrame!.ptr.pointee.width != w || swsFrame!.ptr.pointee.height != h {
+            let fr = Frame()
+            fr.ptr.pointee.width = w; fr.ptr.pointee.height = h; fr.ptr.pointee.format = AV_PIX_FMT_YUV444P16LE.rawValue
+            av_frame_get_buffer(fr.ptr, 0)
+            swsFrame = fr
+        }
+        let dst = swsFrame!.ptr
+        _ = withUnsafePointer(to: &f.pointee.data) { sp in
+            withUnsafePointer(to: &f.pointee.linesize) { sl in
+                withUnsafeMutablePointer(to: &dst.pointee.data) { dp in
+                    withUnsafeMutablePointer(to: &dst.pointee.linesize) { dl in
+                        sws_scale(swsCtx,
+                                  UnsafeRawPointer(sp).assumingMemoryBound(to: UnsafePointer<UInt8>?.self),
+                                  UnsafeRawPointer(sl).assumingMemoryBound(to: Int32.self), 0, h,
+                                  UnsafeMutableRawPointer(dp).assumingMemoryBound(to: UnsafeMutablePointer<UInt8>?.self),
+                                  UnsafeMutableRawPointer(dl).assumingMemoryBound(to: Int32.self))
+                    }
+                }
+            }
+        }
+        return dst
+    }
+}
+
+extension AVFrame {
+    func data_ptr(_ i: Int) -> UnsafeMutablePointer<UInt8>? {
+        withUnsafeBytes(of: data) { $0.load(fromByteOffset: i * MemoryLayout<UnsafeMutablePointer<UInt8>?>.stride, as: UnsafeMutablePointer<UInt8>?.self) }
+    }
+    func linesize_at(_ i: Int) -> Int32 {
+        withUnsafeBytes(of: linesize) { $0.load(fromByteOffset: i * 4, as: Int32.self) }
+    }
+}

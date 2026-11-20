@@ -1,0 +1,19 @@
+{
+  "sources": {
+    "tests": 17,
+    "skipped": 0,
+    "failures": 0,
+    "errors": 0
+  },
+  "library": {
+    "tests": 8,
+    "skipped": 0,
+    "failures": 0,
+    "errors": 0
+  },
+  "nfo_title_and_artwork_on_tv": true,
+  "source_scope_survives_restart": true,
+  "playback_end_persisted": true,
+  "phone_scope_filters_home": true,
+  "removing_selected_source_resets_scope": true
+}

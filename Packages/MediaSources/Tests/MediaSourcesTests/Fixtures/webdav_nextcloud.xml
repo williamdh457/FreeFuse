@@ -1,0 +1,35 @@
+<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">
+ <d:response>
+  <d:href>/remote.php/dav/files/alice/Videos/</d:href>
+  <d:propstat>
+   <d:prop>
+    <d:getlastmodified>Sat, 07 Nov 2026 01:00:00 GMT</d:getlastmodified>
+    <d:resourcetype><d:collection/></d:resourcetype>
+    <d:getetag>&quot;6730a0b1c2d3e&quot;</d:getetag>
+   </d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+  <d:propstat>
+   <d:prop><d:getcontentlength/><d:getcontenttype/></d:prop>
+   <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:propstat>
+ </d:response>
+ <d:response>
+  <d:href>/remote.php/dav/files/alice/Videos/Caf%c3%a9%20Society%20(2016).mkv</d:href>
+  <d:propstat>
+   <d:prop>
+    <d:getlastmodified>Fri, 06 Nov 2026 12:00:00 GMT</d:getlastmodified>
+    <d:getcontentlength>2147483648</d:getcontentlength>
+    <d:resourcetype/>
+    <d:getetag>&quot;abc123&quot;</d:getetag>
+    <d:getcontenttype>video/x-matroska</d:getcontenttype>
+   </d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status>
+  </d:propstat>
+ </d:response>
+ <d:response>
+  <d:href>/remote.php/dav/files/alice/Videos/.hidden-trash/</d:href>
+  <d:status>HTTP/1.1 403 Forbidden</d:status>
+ </d:response>
+</d:multistatus>

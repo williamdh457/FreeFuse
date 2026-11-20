@@ -1,0 +1,3 @@
+#!/bin/sh
+# tmo SECONDS cmd... : run with a timeout
+exec perl -e 'alarm shift; exec @ARGV or die' "$@"

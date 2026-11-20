@@ -1,0 +1,4 @@
+{"MediaContainer":{"size":2,"allowSync":false,"title1":"Plex Library","Directory":[
+ {"allowSync":true,"art":"/:/resources/movie-fanart.jpg","composite":"/library/sections/1/composite/1730000000","filters":true,"refreshing":false,"thumb":"/:/resources/movie.png","key":"1","type":"movie","title":"Movies","agent":"tv.plex.agents.movie","scanner":"Plex Movie","language":"en-US","uuid":"0b3c1a3e-1111-4c1e-9d3b-1234567890ab","updatedAt":1730000000,"createdAt":1700000000,"Location":[{"id":1,"path":"/data/Movies"}]},
+ {"allowSync":true,"art":"/:/resources/show-fanart.jpg","thumb":"/:/resources/show.png","key":"2","type":"show","title":"TV Shows","agent":"tv.plex.agents.series","scanner":"Plex TV Series","language":"en-US","uuid":"8a1d3e3e-2222-4c1e-9d3b-1234567890ab","Location":[{"id":2,"path":"/data/TV Shows"}]}
+]}}

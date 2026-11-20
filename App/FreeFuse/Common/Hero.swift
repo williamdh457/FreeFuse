@@ -1,0 +1,456 @@
+import AppKit
+import SwiftUI
+
+// Infuse "PrePlayback" layout, rebuilt from observation of Infuse 8 on macOS:
+// a full-bleed backdrop that dissolves into the page colour, a left column with the big title,
+// a progress-filled Play/Resume capsule and a row of round action buttons, and a right column
+// with the heading (episode code + title), a facts line with outlined badges, a two-line overview
+// with "更多", and a ratings row.
+
+struct HeroRating: Hashable {
+    let source: String   // "tmdb", "tvmaze", "imdb", "douban", "rottentomatoes", "metacritic", "评分"…
+    let value: String
+    var url: URL? = nil
+}
+
+struct PrePlayHero<Buttons: View>: View {
+    /// Landscape artwork only. nil → Infuse-style empty backdrop (never a stretched portrait poster).
+    let backdrop: ArtworkSource?
+    /// Optional poster used as a heavily blurred colour wash when there is no backdrop.
+    var wash: ArtworkSource? = nil
+    /// Transparent title logo; the text title is drawn when it is missing or fails to load.
+    var logo: URL? = nil
+    let title: String
+    var heading: String? = nil
+    var facts: [String] = []
+    var badges: [String] = []
+    var overview: String? = nil
+    var ratings: [HeroRating] = []
+    var playTitle: String = "播放"
+    var playDetail: String? = nil
+    var progress: Double? = nil
+    var spoiler = false
+    var restart: (() -> Void)? = nil
+    let play: () -> Void
+    @ViewBuilder var buttons: Buttons
+
+    @State private var showFullOverview = false
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Group {
+                if let backdrop {
+                    ArtworkImage(source: backdrop, placeholderSymbol: "film", blur: false)
+                } else {
+                    EmptyBackdrop(wash: wash)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(HeroFade())
+            HStack(alignment: .bottom, spacing: 40) {
+                VStack(alignment: .center, spacing: 14) {
+                    HeroTitle(title: title, logo: logo)
+                    PlayCapsule(title: playTitle, detail: playDetail, progress: progress, restart: restart, action: play)
+                    HStack(spacing: 8) { buttons }
+                }
+                .frame(width: 280)
+
+                VStack(alignment: .leading, spacing: 9) {
+                    if let heading, !heading.isEmpty {
+                        Text(heading).font(.system(size: 22, weight: .bold)).lineLimit(1)
+                    }
+                    if !facts.isEmpty || !badges.isEmpty {
+                        HStack(spacing: 14) {
+                            ForEach(facts, id: \.self) { Text($0) }
+                            ForEach(badges, id: \.self) { TechBadge(text: $0) }
+                        }
+                        .font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if let overview, !overview.isEmpty {
+                        OverviewText(text: spoiler ? "简介已隐藏（防剧透）" : overview, expanded: $showFullOverview)
+                            .foregroundStyle(spoiler ? .tertiary : .primary)
+                    }
+                    if !ratings.isEmpty {
+                        HStack(spacing: 18) { ForEach(ratings, id: \.self) { RatingChip(rating: $0) } }.padding(.top, 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 6)
+            }
+            .padding(.horizontal, 44).padding(.bottom, 26)
+        }
+        .containerRelativeFrame(.vertical) { h, _ in min(max(h - 40, 460), 900) }
+        .clipped()
+    }
+}
+
+/// No landscape art: a soft dark field tinted by the (blurred) poster, like Infuse's empty hero.
+struct EmptyBackdrop: View {
+    var wash: ArtworkSource?
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(white: 0.16), Color(white: 0.30)], startPoint: .top, endPoint: .bottom)
+            if let wash {
+                ArtworkImage(source: wash, placeholderSymbol: "film")
+                    .blur(radius: 60).opacity(0.45).saturation(1.2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .clipped()
+    }
+}
+
+/// Title logo (fit, bottom-aligned) with the big text title as the fallback.
+struct HeroTitle: View {
+    let title: String
+    let logo: URL?
+    @State private var image: NSImage?
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 280, maxHeight: 120)
+                    .shadow(color: .black.opacity(0.35), radius: 10, y: 2)
+                    .accessibilityLabel(title)
+            } else {
+                Text(title)
+                    .font(.system(size: 46, weight: .heavy))
+                    .tracking(-0.8)
+                    .foregroundStyle(.white)
+                    .lineLimit(2).minimumScaleFactor(0.5)
+                    .shadow(color: .black.opacity(0.45), radius: 10, y: 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .task(id: logo) {
+            guard let logo else { image = nil; return }
+            image = await ArtworkLoader.shared.image(for: .remote(logo))
+        }
+    }
+}
+
+/// Backdrop dissolve: transparent at the top, the window colour under the text block.
+struct HeroFade: View {
+    var body: some View {
+        let bg = Color(nsColor: .windowBackgroundColor)
+        LinearGradient(stops: [
+            .init(color: .clear, location: 0.0),
+            .init(color: .clear, location: 0.42),
+            .init(color: bg.opacity(0.55), location: 0.66),
+            .init(color: bg.opacity(0.92), location: 0.84),
+            .init(color: bg, location: 1.0),
+        ], startPoint: .top, endPoint: .bottom)
+        // Keeps the white title readable on bright artwork.
+        LinearGradient(colors: [.black.opacity(0.28), .clear], startPoint: .bottomLeading, endPoint: .center)
+            .blendMode(.multiply)
+    }
+}
+
+/// Two-line overview; "更多" appears only when the text is actually truncated.
+struct OverviewText: View {
+    let text: String
+    @Binding var expanded: Bool
+    var lines = 2
+    @State private var fullHeight: CGFloat = 0
+    @State private var shownHeight: CGFloat = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            styled(text).lineLimit(expanded ? nil : lines)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(GeometryReader { g in Color.clear.onAppear { shownHeight = g.size.height }.onChange(of: g.size.height) { _, h in shownHeight = h } })
+                .overlay(alignment: .topLeading) {
+                    styled(text).fixedSize(horizontal: false, vertical: true).hidden()
+                        .background(GeometryReader { g in Color.clear.onAppear { fullHeight = g.size.height }.onChange(of: g.size.height) { _, h in fullHeight = h } })
+                }
+            if expanded || fullHeight > shownHeight + 1 {
+                Button(expanded ? "收起" : "更多") { withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() } }
+                    .buttonStyle(.plain).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func styled(_ t: String) -> Text { Text(t).font(.system(size: 14)) }
+}
+
+/// Infuse's wide Play / Resume capsule: a light track filled up to the resume point.
+struct PlayCapsule: View {
+    let title: String
+    var detail: String? = nil
+    var progress: Double?
+    var restart: (() -> Void)? = nil
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                // Remaining part: translucent grey; watched part: white (Infuse "Resume 00:00:37").
+                Capsule().fill(Color(white: 0.78).opacity(0.75))
+                GeometryReader { g in
+                    Rectangle().fill(.white)
+                        .frame(width: g.size.width * CGFloat(progress.map { min(1, max(0.06, $0)) } ?? 1))
+                }
+                .clipShape(Capsule())
+                HStack(spacing: 6) {
+                    if detail == nil { Image(systemName: "play.fill").font(.system(size: 14, weight: .bold)) }
+                    Text(title).font(.system(size: 16, weight: .semibold))
+                    if let detail { Text(detail).font(.system(size: 16, weight: .regular).monospacedDigit()) }
+                }
+                .foregroundStyle(.black)
+                Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+            }
+            .frame(height: 50)
+            .background(.ultraThinMaterial, in: Capsule())
+            .shadow(color: .black.opacity(hover ? 0.22 : 0.12), radius: hover ? 10 : 5, y: 2)
+            .scaleEffect(hover ? 1.015 : 1)
+            .animation(.easeOut(duration: 0.15), value: hover)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .keyboardShortcut(.defaultAction)
+        .contextMenu {
+            Button(detail == nil ? "播放" : "继续播放", action: action)
+            if let restart { Button("从头播放", action: restart) }
+        }
+    }
+}
+
+/// Round grey action button (watched / favourite / trailer / versions…).
+struct CircleButton: View {
+    let symbol: String
+    let help: String
+    var active = false
+    var enabled = true
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(active ? Theme.accent : Color.black.opacity(0.82))
+                .frame(width: 48, height: 48)
+                .background(GlassCircle(hover: hover && enabled))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).help(help)
+        .disabled(!enabled).opacity(enabled ? 1 : 0.45)
+        .onHover { hover = $0 }
+    }
+}
+
+/// Infuse's light frosted round button: translucent white fill, hairline rim, soft drop shadow.
+struct GlassCircle: View {
+    var hover = false
+    var body: some View {
+        ZStack {
+            Circle().fill(.ultraThinMaterial)
+            Circle().fill(Color.white.opacity(hover ? 0.62 : 0.5))
+            Circle().strokeBorder(LinearGradient(colors: [.white.opacity(0.9), .black.opacity(0.12)], startPoint: .top, endPoint: .bottom), lineWidth: 0.8)
+        }
+        .environment(\.colorScheme, .light)
+        .shadow(color: .black.opacity(hover ? 0.22 : 0.12), radius: hover ? 8 : 4, y: 2)
+        .animation(.easeOut(duration: 0.12), value: hover)
+    }
+}
+
+/// Same look as CircleButton but opens a menu.
+struct CircleMenu<Content: View>: View {
+    let symbol: String
+    let help: String
+    @ViewBuilder var content: Content
+    @State private var hover = false
+    var body: some View {
+        Menu { content } label: {
+            Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.black.opacity(0.82))
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .frame(width: 48, height: 48)
+        .background(GlassCircle(hover: hover))
+        .onHover { hover = $0 }
+        .help(help)
+    }
+}
+
+/// One rating: a drawn source mark (no third-party artwork is bundled) + the score. Click opens the source page.
+struct RatingChip: View {
+    let rating: HeroRating
+    var body: some View {
+        let chip = HStack(spacing: 6) {
+            RatingMark(source: rating.source)
+            Text(rating.value).font(.system(size: 15, weight: .medium)).monospacedDigit()
+        }
+        if let url = rating.url {
+            Button { NSWorkspace.shared.open(url) } label: { chip }.buttonStyle(.plain).help("在浏览器中打开")
+        } else { chip }
+    }
+}
+
+struct RatingMark: View {
+    let source: String
+    var body: some View {
+        switch source.lowercased() {
+        case "tmdb":
+            VStack(spacing: -2) {
+                Text("THE").font(.system(size: 7, weight: .heavy))
+                Text("MOVIE").font(.system(size: 7, weight: .heavy))
+                Text("DB").font(.system(size: 7, weight: .heavy))
+                    .padding(.horizontal, 4).background(LinearGradient(colors: [Color(red: 0.56, green: 0.81, blue: 0.64), Color(red: 0.01, green: 0.71, blue: 0.89)], startPoint: .leading, endPoint: .trailing), in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .foregroundStyle(LinearGradient(colors: [Color(red: 0.56, green: 0.81, blue: 0.64), Color(red: 0.01, green: 0.71, blue: 0.89)], startPoint: .leading, endPoint: .trailing))
+        case "imdb":
+            tag("IMDb", fg: .black, bg: Color(red: 0.96, green: 0.77, blue: 0.09), font: .system(size: 10.5, weight: .black))
+        case "douban":
+            tag("豆瓣", fg: .white, bg: Color(red: 0.0, green: 0.71, blue: 0.27), font: .system(size: 10, weight: .bold))
+        case "rottentomatoes":
+            Text("🍅").font(.system(size: 14))
+        case "metacritic":
+            tag("MC", fg: .white, bg: Color(red: 0.2, green: 0.2, blue: 0.2), font: .system(size: 9.5, weight: .black))
+        case "personal":
+            Image(systemName: "person.crop.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.accent).help("我的评分（5 星制）")
+        case "tvmaze":
+            tag("TVMAZE", fg: .white, bg: Color(red: 0.24, green: 0.58, blue: 0.55), font: .system(size: 8.5, weight: .black))
+        default:
+            Image(systemName: "star.fill").font(.system(size: 12)).foregroundStyle(Theme.accent)
+        }
+    }
+    private func tag(_ t: String, fg: Color, bg: Color, font: Font) -> some View {
+        Text(t).font(font).tracking(0.2).foregroundStyle(fg)
+            .padding(.horizontal, 4).padding(.vertical, 2)
+            .background(bg, in: RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+/// Infuse section title ("Cast and Crew", "Favorites" + "See All").
+struct SectionHeader: View {
+    let title: String
+    var trailing: String? = nil
+    var action: (() -> Void)? = nil
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.system(size: 17, weight: .bold))
+            Spacer()
+            if let action {
+                Button(trailing ?? "查看全部", action: action).buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)
+            }
+        }
+    }
+}
+
+/// Pill-shaped segmented selector (Infuse season picker / All·Synced switch).
+struct PillPicker<T: Hashable>: View {
+    let options: [(T, String)]
+    @Binding var selection: T?
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.0) { value, label in
+                let on = selection == value
+                Button { withAnimation(.easeOut(duration: 0.15)) { selection = value } } label: {
+                    Text(label).font(.system(size: 13, weight: on ? .semibold : .regular))
+                        .padding(.horizontal, 14).padding(.vertical, 5)
+                        .background { if on { Capsule().fill(Color(nsColor: .controlBackgroundColor)).shadow(color: .black.opacity(0.12), radius: 2, y: 1) } }
+                        .foregroundStyle(on ? .primary : .secondary)
+                        .contentShape(Capsule())
+                }.buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.07), in: Capsule())
+    }
+}
+
+/// Episode tile for the season shelf: still with progress, "1. Title", runtime, short synopsis.
+struct EpisodeCard: View {
+    let still: ArtworkSource
+    let number: Int?
+    let title: String
+    var meta: String? = nil
+    var overview: String? = nil
+    var progress: Double? = nil
+    var watched = false
+    var available = true
+    /// Present, but its only copies are on offline sources.
+    var offline = false
+    var spoiler = false
+    var isNext = false
+    var width: CGFloat = 300
+    /// Infuse: tapping the still plays, tapping the text below opens the episode page.
+    var onPlay: (() -> Void)? = nil
+    var onInfo: (() -> Void)? = nil
+    @EnvironmentObject var model: AppModel
+    @State private var hover = false
+    @State private var hoverText = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ArtworkImage(source: still, placeholderSymbol: "play.rectangle", blur: spoiler)
+                .frame(width: width, height: width * 9 / 16)
+                .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
+                .overlay(alignment: .topTrailing) { if model.prefs.watchedIndicators && watched { WatchBadge(watched: true) } }
+                .overlay { if hover && playable { Image(systemName: "play.fill").font(.system(size: 26)).foregroundStyle(.white).shadow(radius: 6) } }
+                .grayscale(offline ? 1 : 0)
+                .opacity(playable ? 1 : 0.45)
+                .overlay(alignment: .topLeading) { if offline { OfflineBadge() } }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.accent, lineWidth: isNext ? 2.5 : 0))
+                .shadow(color: .black.opacity(hover ? 0.25 : 0.1), radius: hover ? 10 : 4, y: 2)
+                .scaleEffect(hover ? 1.02 : 1).animation(.easeOut(duration: 0.15), value: hover)
+                .contentShape(Rectangle())
+                .onHover { hover = $0 }
+                .onTapGesture { if playable { onPlay?() } }
+            VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text([number.map { "\($0)." }, title].compactMap { $0 }.joined(separator: " "))
+                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                if !available { Text("不可用").font(.system(size: 10, weight: .semibold)).foregroundStyle(.red) }
+                else if offline { Text("离线").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
+            }
+            if let meta, !meta.isEmpty { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+            if let overview, !overview.isEmpty {
+                Text(spoiler ? "简介已隐藏（防剧透）" : overview).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
+            }
+            .frame(width: width, alignment: .leading)
+            .contentShape(Rectangle())
+            .opacity(hoverText && onInfo != nil ? 0.7 : 1)
+            .onHover { hoverText = $0 }
+            .onTapGesture { onInfo?() }
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    private var playable: Bool { available && !offline }
+}
+
+/// Full-width orange bar flush with the bottom edge of a card (Infuse continue-watching style).
+struct BottomProgress: View {
+    let progress: Double
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(.black.opacity(0.35))
+                Rectangle().fill(Theme.accent).frame(width: g.size.width * min(1, max(0.02, progress)))
+            }
+        }.frame(height: 5)
+    }
+}
+
+/// Cast tile: rounded-square headshot, name, role (two lines max each).
+struct CastTile: View {
+    let name: String
+    let role: String?
+    let imageURL: URL?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ArtworkImage(source: .remote(imageURL), placeholderSymbol: "person.fill")
+                .frame(width: 66, height: 66)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            Text(name).font(.system(size: 11.5, weight: .semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            if let role, !role.isEmpty { Text(role).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(2) }
+        }.frame(width: 72, alignment: .topLeading)
+    }
+}

@@ -1,0 +1,137 @@
+<?xml version="1.0" ?>
+<ns0:multistatus xmlns:ns0="DAV:">
+ <ns0:response>
+  <ns0:href>/Movies/</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype>
+     <ns0:collection/>
+    </ns0:resourcetype>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:35:51 GMT</ns0:getlastmodified>
+    <ns0:displayname>Movies</ns0:displayname>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:getcontentlength/>
+    <ns0:getcontenttype/>
+    <ns0:getetag/>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 404 Not Found</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/Inception%20(2010).mkv</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype/>
+    <ns0:getcontentlength>13259513</ns0:getcontentlength>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:34:37 GMT</ns0:getlastmodified>
+    <ns0:displayname>Inception (2010).mkv</ns0:displayname>
+    <ns0:getcontenttype>application/octet-stream</ns0:getcontenttype>
+    <ns0:getetag>160-1794051277-13259513</ns0:getetag>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/Interstellar%20(2014).mp4</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype/>
+    <ns0:getcontentlength>6262134</ns0:getcontentlength>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:35:10 GMT</ns0:getlastmodified>
+    <ns0:displayname>Interstellar (2014).mp4</ns0:displayname>
+    <ns0:getcontenttype>video/mp4</ns0:getcontenttype>
+    <ns0:getetag>161-1794051310-6262134</ns0:getetag>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/Dune.Part.Two.2024.2160p.HDR10.mkv</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype/>
+    <ns0:getcontentlength>22379696</ns0:getcontentlength>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:35:47 GMT</ns0:getlastmodified>
+    <ns0:displayname>Dune.Part.Two.2024.2160p.HDR10.mkv</ns0:displayname>
+    <ns0:getcontenttype>application/octet-stream</ns0:getcontenttype>
+    <ns0:getetag>162-1794051347-22379696</ns0:getetag>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/The%20Matrix%20(1999)/</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype>
+     <ns0:collection/>
+    </ns0:resourcetype>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:34:52 GMT</ns0:getlastmodified>
+    <ns0:displayname>The Matrix (1999)</ns0:displayname>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:getcontentlength/>
+    <ns0:getcontenttype/>
+    <ns0:getetag/>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 404 Not Found</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/Inception%20(2010)%20Extras/</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype>
+     <ns0:collection/>
+    </ns0:resourcetype>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:35:10 GMT</ns0:getlastmodified>
+    <ns0:displayname>Inception (2010) Extras</ns0:displayname>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:getcontentlength/>
+    <ns0:getcontenttype/>
+    <ns0:getetag/>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 404 Not Found</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/Interstellar%20(2014).en.srt</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype/>
+    <ns0:getcontentlength>117</ns0:getcontentlength>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:35:10 GMT</ns0:getlastmodified>
+    <ns0:displayname>Interstellar (2014).en.srt</ns0:displayname>
+    <ns0:getcontenttype>text/plain; charset=utf-8</ns0:getcontenttype>
+    <ns0:getetag>165-1794051310-117</ns0:getetag>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+ <ns0:response>
+  <ns0:href>/Movies/Interstellar%20(2014).zh.srt</ns0:href>
+  <ns0:propstat>
+   <ns0:prop>
+    <ns0:resourcetype/>
+    <ns0:getcontentlength>115</ns0:getcontentlength>
+    <ns0:getlastmodified>Sat, 07 Nov 2026 11:35:10 GMT</ns0:getlastmodified>
+    <ns0:displayname>Interstellar (2014).zh.srt</ns0:displayname>
+    <ns0:getcontenttype>text/plain; charset=utf-8</ns0:getcontenttype>
+    <ns0:getetag>166-1794051310-115</ns0:getetag>
+   </ns0:prop>
+   <ns0:status>HTTP/1.1 200 OK</ns0:status>
+  </ns0:propstat>
+ </ns0:response>
+</ns0:multistatus>
+

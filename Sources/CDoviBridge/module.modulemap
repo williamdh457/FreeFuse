@@ -1,0 +1,5 @@
+module CDoviBridge [system] {
+    header "shim.h"
+    link "freefuse_dovi"
+    export *
+}

@@ -1,0 +1,5 @@
+{"MediaContainer":{"size":2,"Hub":[
+ {"title":"Movies","type":"movie","hubIdentifier":"movie","size":1,"Metadata":[{"ratingKey":"102","key":"/library/metadata/102","type":"movie","title":"The Matrix","year":1999}]},
+ {"title":"Shows","type":"show","hubIdentifier":"show","size":1,"Metadata":[{"ratingKey":"201","key":"/library/metadata/201/children","type":"show","title":"Breaking Bad","year":2008,"leafCount":3,"viewedLeafCount":3}]},
+ {"title":"Actors","type":"actor","hubIdentifier":"actor","size":0}
+]}}

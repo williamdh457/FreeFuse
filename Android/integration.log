@@ -1,0 +1,26 @@
+Calculating task graph as no cached configuration is available for tasks: :core:sources:test
+> Task :core:model:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core:sources:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :core:sources:processTestResources NO-SOURCE
+> Task :core:sources:processResources NO-SOURCE
+> Task :core:model:processResources NO-SOURCE
+> Task :core:model:compileKotlin
+> Task :core:model:compileJava NO-SOURCE
+> Task :core:model:classes UP-TO-DATE
+> Task :core:model:jar
+
+> Task :core:sources:compileKotlin
+w: file:///Users/wang/Desktop/freefuse/Android/core/sources/src/main/kotlin/app/freefuse/sources/Http.kt:27:72 'fun resume(value: Response, onCancellation: ((@ParameterName(...) Throwable) -> Unit)?): Unit' is deprecated. Use the overload that also accepts the `value` and the coroutine context in lambda.
+w: file:///Users/wang/Desktop/freefuse/Android/core/sources/src/main/kotlin/app/freefuse/sources/Http.kt:54:21 This extension is shadowed by a member: 'fun redact(): String' defined in 'okhttp3/HttpUrl'.
+
+> Task :core:sources:compileJava NO-SOURCE
+> Task :core:sources:classes UP-TO-DATE
+> Task :core:sources:jar
+> Task :core:sources:compileTestKotlin
+> Task :core:sources:compileTestJava NO-SOURCE
+> Task :core:sources:testClasses UP-TO-DATE
+> Task :core:sources:test
+
+BUILD SUCCESSFUL in 5s
+6 actionable tasks: 6 executed
+Configuration cache entry stored.

@@ -1,0 +1,11 @@
+[package]
+name = "freefuse_dovi"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["staticlib"]
+[dependencies]
+dolby_vision = { path = "../../.build/dependencies/libdovi-2.3.4/dovi_tool-2.3.4/dolby_vision", features = ["serde"] }
+serde_json = "=1.0.150"
+[profile.release]
+panic = "abort"

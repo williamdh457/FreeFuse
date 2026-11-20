@@ -1,0 +1,442 @@
+import AppKit
+import FuseCore
+import IOKit.hid
+import MediaLibrary
+import MediaSources
+import SwiftUI
+
+@main
+struct FreeFuseApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+
+    // The library window is an AppKit window created on demand (normal launch, Dock click, menu) — see
+    // `MainWindow`. A SwiftUI WindowGroup would be opened by SwiftUI itself when the app is launched to open a
+    // file (even with a suppressed launch behavior), which would build AppModel / FreeFuseBackend for nothing.
+    var body: some Scene {
+        Settings {
+            SettingsRoot()
+        }
+        .commands { FreeFuseCommands() }
+    }
+}
+
+/// Library window content; touching `AppModel.shared` here is what loads the library.
+private struct MainRoot: View {
+    @StateObject private var model = AppModel.shared
+    var body: some View {
+        RootView()
+            .environmentObject(model)
+            .frame(minWidth: 900, minHeight: 600)
+            .tint(Theme.accent)
+    }
+}
+
+private struct SettingsRoot: View {
+    var body: some View { SettingsView().environmentObject(AppModel.shared).tint(Theme.accent) }
+}
+
+/// The library window (sidebar + pages), created the first time it is shown and kept for later.
+@MainActor
+enum MainWindow {
+    private static var window: NSWindow?
+    private static var remoteStarted = false
+
+    static var isLoaded: Bool { window != nil }
+
+    static func show() {
+        let w = window ?? make()
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private static func make() -> NSWindow {
+        let hosting = NSHostingController(rootView: MainRoot())
+        hosting.sceneBridgingOptions = [.title, .toolbars]
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                         backing: .buffered, defer: false)
+        w.contentViewController = hosting
+        w.title = "FreeFuse"
+        w.toolbarStyle = .unified
+        w.tabbingMode = .disallowed
+        w.isReleasedWhenClosed = false
+        w.collectionBehavior = [.fullScreenPrimary, .managed]
+        w.setContentSize(NSSize(width: 1280, height: 820))
+        w.center()
+        w.setFrameAutosaveName("FreeFuseLibrary")
+        window = w
+        LaunchMetrics.mark("main-window")
+        if !remoteStarted {
+            remoteStarted = true
+            // Remote: route commands to TV mode / the player. HID listening starts right away only when
+            // Input Monitoring is already granted (otherwise on first TV mode launch, which asks once).
+            RemoteInput.shared.handler = { TVMode.shared.handle($0) }
+            if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted { RemoteInput.shared.start() }
+        }
+        return w
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        LaunchMetrics.mark("did-finish-launching", detail: "openedFiles=\(openedFilesAtLaunch)")
+        Task { @MainActor in
+            AppModel.applyTheme(Preferences.load().theme)
+            #if DEBUG
+            LaunchMetrics.scheduleSnapshotsIfRequested()
+            #endif
+            // Headless smoke-test hook: FREEFUSE_AUTOPLAY=/path/to/file plays a file through the library after launch.
+            if let path = ProcessInfo.processInfo.environment["FREEFUSE_AUTOPLAY"], !path.isEmpty {
+                MainWindow.show()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { AppModel.shared.playURL(URL(fileURLWithPath: path)) }
+                return
+            }
+            // Launched to open files: only their player windows. Otherwise the library window, as before.
+            // (NSApplicationLaunchIsDefaultLaunchKey is unreliable: it is also false after `open -a` and when the
+            // system restores saved state, so rely on whether a document open event arrived first.)
+            if !self.openedFilesAtLaunch && !QuickPlayback.shared.hasOpened { MainWindow.show() }
+            #if DEBUG
+            // Test hook: open TV mode straight into the cover flow for screenshots / remote-free checks.
+            if ProcessInfo.processInfo.environment["FREEFUSE_TV"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    TVMode.shared.show()
+                    if let raw = ProcessInfo.processInfo.environment["FREEFUSE_TV_TAB"],
+                       let tab = TVTab(rawValue: raw) {
+                        TVMode.shared.select(tab: tab)
+                    }
+                    if let raw = ProcessInfo.processInfo.environment["FREEFUSE_TV_SHAPE"],
+                       let shape = TVCoverShape(rawValue: raw) {
+                        TVMode.shared.coverShape = shape
+                    }
+                }
+            }
+            #endif
+        }
+    }
+
+    /// Set synchronously when Finder / Dock / Open With hands us files; AppKit delivers that before
+    /// applicationDidFinishLaunching on a cold launch.
+    private var openedFilesAtLaunch = false
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if urls.contains(where: \.isFileURL) { openedFilesAtLaunch = true }
+        Task { @MainActor in
+            let files = urls.filter(\.isFileURL)
+            if !files.isEmpty { QuickPlayback.shared.open(files) }
+            for url in urls where !url.isFileURL {
+                // freefuse:// links and OAuth callbacks belong to the library.
+                MainWindow.show()
+                AppModel.shared.handleURL(url)
+            }
+        }
+    }
+
+    /// Dock click with no window open: show the library.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { Task { @MainActor in MainWindow.show() } }
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+}
+
+/// Menu bar mirrors Infuse: Playback / Video / Audio / Subtitles menus with the user's hot keys.
+/// Nothing here may touch `AppModel.shared` until a command actually runs (the menu is built at launch).
+struct FreeFuseCommands: Commands {
+    @MainActor private func run(_ action: HotkeyAction) { QuickPlayback.shared.perform(action) }
+
+    var body: some Commands {
+        CommandGroup(after: .appSettings) {
+            Button("添加文件…") { MainWindow.show(); AppModel.shared.showAddShare = true }.keyboardShortcut("n", modifiers: [.command, .shift])
+            Button("TV 模式（遥控器）") { TVMode.shared.toggle() }.keyboardShortcut("t", modifiers: [.command, .control])
+        }
+        CommandGroup(replacing: .newItem) {
+            Button("打开文件…") { openFilePanel() }.keyboardShortcut("o")
+            Button("打开网址…") {
+                if let s = promptText("通过直接 URL 播放", message: "支持 http(s)、本地路径、m3u8"), let u = URL(string: s) {
+                    if u.scheme == nil || u.isFileURL { QuickPlayback.shared.open([URL(fileURLWithPath: (s as NSString).expandingTildeInPath)]) }
+                    else { QuickPlayback.shared.openStream(u) }
+                }
+            }
+            .keyboardShortcut("u")
+            Divider()
+            Button("资料库") { MainWindow.show() }.keyboardShortcut("l", modifiers: [.command, .shift])
+        }
+        CommandMenu("播放") {
+            Button("播放 / 暂停") { run(.playPause) }
+            Button("停止") { run(.stop) }
+            Divider()
+            Button("下一个视频") { run(.nextItem) }
+            Button("上一个视频") { run(.prevItem) }
+            Button("快进") { run(.skipForward) }
+            Button("后退") { run(.skipBack) }
+            Button("下一章") { run(.nextChapter) }
+            Button("上一章") { run(.prevChapter) }
+            Divider()
+            Button("高级选项") { run(.advancedOptions) }.keyboardShortcut("s", modifiers: .command)
+        }
+        CommandMenu("视频") {
+            Button("切换全屏") { run(.fullscreen) }
+            Button("画中画") { run(.pip) }
+            Button("窗口置顶") { run(.floatOnTop) }
+            Divider()
+            Button("加速") { run(.speedUp) }
+            Button("减速") { run(.speedDown) }
+            Button("正常速度") { run(.speedNormal) }
+            Divider()
+            Button("播放统计") { run(.hud) }
+        }
+        CommandMenu("音频") {
+            Button("音量 +") { run(.volumeUp) }
+            Button("音量 −") { run(.volumeDown) }
+            Button("静音") { run(.mute) }
+            Button("切换音轨") { run(.cycleAudio) }
+        }
+        CommandMenu("字幕") {
+            Button("切换字幕轨") { run(.cycleSubtitle) }
+            Button("显示 / 隐藏字幕") { run(.toggleSubtitles) }
+        }
+    }
+
+    /// ⌘O opens in a light player window (IINA-style), not through the library.
+    @MainActor private func openFilePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty { QuickPlayback.shared.open(panel.urls) }
+    }
+}
+
+extension AppModel {
+    /// `freefuse://x-callback-url/play?url=…&sub=…&time=…` and `freefuse://play?url=…` (Infuse URL scheme 对应).
+    func handleURL(_ url: URL) {
+        guard url.scheme == "freefuse" else { if url.isFileURL { playURL(url) }; return }
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let q = Dictionary((comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
+        let action = url.host == "x-callback-url" ? url.lastPathComponent : (url.host ?? "")
+        switch action {
+        case "play":
+            if let s = q["url"], let target = URL(string: s) { playURL(target, start: Double(q["time"] ?? "") ?? 0) }
+        case "movie":
+            if let id = q["id"].flatMap(Int.init) { openTMDB(movie: id) }
+        default: break
+        }
+    }
+
+    private func openTMDB(movie tmdbID: Int) {
+        Task {
+            let movies = (try? await store.movies()) ?? []
+            if let m = movies.first(where: { $0.movie.tmdbID == tmdbID }) { route = .movies; path = [.movie(m.id)] }
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Group {
+            if model.unlocked {
+                NavigationSplitView {
+                    SidebarView().navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 300)
+                } detail: {
+                    NavigationStack(path: $model.path) {
+                        RouteView(route: model.route ?? .home)
+                            .navigationDestination(for: Page.self) { PageView(page: $0) }
+                    }
+                }
+            } else {
+                LockView()
+            }
+        }
+        .sheet(isPresented: $model.showAddShare) { AddShareSheet().environmentObject(model) }
+        .sheet(item: Binding(get: { model.rematchTarget.map(RematchTarget.init) }, set: { model.rematchTarget = $0?.ref })) {
+            RematchSheet(ref: $0.ref).environmentObject(model)
+        }
+        .alert("出错了", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
+            Button("好") { model.lastError = nil }
+        } message: { Text(model.lastError ?? "") }
+        .onChange(of: model.route) { _, _ in model.path = [] }
+    }
+}
+
+struct RematchTarget: Identifiable { let ref: MediaItemRef; var id: String { "\(ref)" } }
+
+/// Parental-control lock screen.
+struct LockView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var code = ""
+    @State private var wrong = false
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "lock.fill").font(.system(size: 48)).foregroundStyle(Theme.accent)
+            Text("FreeFuse 已锁定").font(.title.bold())
+            SecureField("输入密码", text: $code).frame(width: 220).onSubmit(check)
+            if wrong { Text("密码错误").foregroundStyle(.red) }
+            Button("解锁", action: check).buttonStyle(.borderedProminent)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    private func check() { if code == ParentalLock.passcode { model.unlocked = true } else { wrong = true; code = "" } }
+}
+
+struct SidebarView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var homeOpen = true
+    @State private var libraryOpen = true
+    @State private var filesOpen = true
+
+    var body: some View {
+        List(selection: $model.route) {
+            parent("主页", "play", .home, open: $homeOpen)
+            if homeOpen {
+                if model.prefs.picksOfTheDay != .off { row("每日精选", "sparkles.rectangle.stack", .picks) }
+                row("最近添加", "clock.arrow.circlepath", .recentlyAdded)
+                if model.prefs.smartGroups { row("电影类型", "square.stack", .genres) }
+                row("未观看", "eye.slash", .unwatched)
+                row("高分电影", "star", .topRated)
+            }
+
+            if model.prefs.showLibrary {
+                parent("资料库", "internaldrive", .libraryStatus, open: $libraryOpen).padding(.top, 6)
+                if libraryOpen {
+                    row("电影", "film", .movies)
+                    row("电视节目", "tv", .tvShows)
+                    row("合集", "rectangle.stack", .collections)
+                    row("播放列表", "list.bullet.rectangle", .playlists)
+                    row("收藏", "star", .favorites)
+                    row("稍后观看", "bookmark", .watchlist)
+                }
+            }
+
+            parent("文件", "folder", .files, open: $filesOpen).padding(.top, 6)
+            if filesOpen {
+                ForEach(model.sources) { s in
+                    let offline = model.availability[s.id]?.isOffline == true
+                    Button { select(.source(s.id)) } label: {
+                        HStack {
+                            icon(s.displayName, s.symbol)
+                            Spacer()
+                            if model.scanning[s.id] != nil, s.kind != .local { ProgressView().controlSize(.mini) }
+                            else if offline { Image(systemName: "bolt.horizontal.circle").foregroundStyle(.secondary).font(.system(size: 11)) }
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    .opacity(offline ? 0.5 : 1)
+                    .help(model.availability[s.id].flatMap { if case .offline(let why) = $0 { why } else { nil } } ?? "")
+                    .padding(.leading, 16)
+                    .tag(Route.source(s.id))
+                }
+                row("下载", "arrow.down.circle", .downloads)
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .top) {
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索", text: $model.searchText)
+                    .textFieldStyle(.plain)
+                    .onSubmit { model.route = .search }
+                    .onChange(of: model.searchText) { _, v in if !v.isEmpty { model.route = .search } }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
+            .padding(.horizontal, 12).padding(.bottom, 8)
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                SettingsLink {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.borderless).help("设置")
+                Spacer()
+                Button { model.showAddShare = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.borderless).help("添加文件")
+            }.padding(.horizontal, 10).padding(.vertical, 10)
+        }
+    }
+
+    /// Infuse sidebar item: orange line icon, indented under its parent.
+    private func row(_ title: String, _ symbol: String, _ route: Route) -> some View {
+        Button { select(route) } label: {
+            icon(title, symbol).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).padding(.leading, 16).tag(route)
+    }
+
+    /// Clicking the already selected destination must also leave its pushed detail page.
+    private func select(_ route: Route) { model.path = []; model.route = route }
+
+    private func icon(_ title: String, _ symbol: String) -> some View {
+        Label { Text(title).font(.system(size: 13, weight: .medium)) } icon: {
+            Image(systemName: symbol).foregroundStyle(Theme.accent).font(.system(size: 13))
+        }
+    }
+
+    /// Top-level row (主页 / 资料库 / 文件): selectable, with a trailing disclosure chevron.
+    private func parent(_ title: String, _ symbol: String, _ route: Route, open: Binding<Bool>) -> some View {
+        HStack {
+            Button { select(route) } label: {
+                Label { Text(title).font(.system(size: 13, weight: .semibold)) } icon: {
+                    Image(systemName: symbol).foregroundStyle(Theme.accent).font(.system(size: 13, weight: .semibold))
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Button { withAnimation(.easeOut(duration: 0.18)) { open.wrappedValue.toggle() } } label: {
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(open.wrappedValue ? 0 : -90))
+                    .frame(width: 18, height: 18).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .tag(route)
+    }
+
+}
+
+struct RouteView: View {
+    let route: Route
+    var body: some View {
+        switch route {
+        case .search: SearchView()
+        case .home: HomeView()
+        case .picks: PicksView()
+        case .recentlyAdded: RecentlyAddedView()
+        case .genres: GenresView()
+        case .unwatched: MoviesView(title: "未观看", preset: .unwatched)
+        case .topRated: MoviesView(title: "高分电影", preset: .topRated)
+        case .movies: MoviesView(title: "电影", preset: .all)
+        case .tvShows: TVShowsView()
+        case .collections: CollectionsView()
+        case .playlists: PlaylistsView()
+        case .favorites: FavoritesView()
+        case .watchlist: WatchlistView()
+        case .libraryStatus: LibraryStatusView()
+        case .files: FilesView()
+        case .downloads: DownloadsView()
+        case .source(let id): SourceRootView(connectionID: id)
+        }
+    }
+}
+
+struct PageView: View {
+    let page: Page
+    var body: some View {
+        switch page {
+        case .movie(let id): MovieDetailView(movieID: id)
+        case .series(let id): SeriesDetailView(seriesID: id)
+        case .episode(let id): EpisodeDetailView(episodeID: id)
+        case .collection(let id, let name): CollectionDetailView(collectionID: id, name: name)
+        case .playlist(let id, let name): PlaylistDetailView(playlistID: id, name: name)
+        case .genre(let g): MoviesView(title: g, preset: .genre(g))
+        case .folder(let id, let path): FolderView(connectionID: id, path: path)
+        case .fileEntry(let id, let entry): FileEntryView(connectionID: id, entry: entry)
+        case .serverLibrary(let id, let lib): ServerLibraryView(connectionID: id, library: lib)
+        case .serverItem(let id, let item):
+            if item.kind == .episode { ServerEpisodeView(connectionID: id, item: item) } else { ServerItemView(connectionID: id, item: item) }
+        case .serverGroup(let id, let group): ServerGroupView(connectionID: id, group: group)
+        }
+    }
+}

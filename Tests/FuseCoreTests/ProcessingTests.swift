@@ -1,0 +1,108 @@
+import CFFmpeg
+import AudioToolbox
+import Foundation
+import XCTest
+@testable import FuseCore
+
+final class ProcessingTests: XCTestCase {
+    func testHDR10PlusCurveEndpointsMonotonicityAndFallback() throws {
+        var raw = AVDynamicHDRPlus(); raw.num_windows = 1
+        raw.params.0.tone_mapping_flag = 1
+        raw.params.0.maxscl = (AVRational(num: 1, den: 10), AVRational(num: 1, den: 10), AVRational(num: 1, den: 10))
+        raw.params.0.knee_point_x = AVRational(num: 1, den: 4); raw.params.0.knee_point_y = AVRational(num: 1, den: 2)
+        raw.params.0.num_bezier_curve_anchors = 2
+        raw.params.0.bezier_curve_anchors.0 = AVRational(num: 1, den: 3)
+        raw.params.0.bezier_curve_anchors.1 = AVRational(num: 2, den: 3)
+        let curve = try XCTUnwrap(HDR10PlusMetadata(raw))
+        XCTAssertEqual(curve.mapped(0), 0, accuracy: 1e-8)
+        XCTAssertEqual(curve.mapped(0.25), 0.5, accuracy: 1e-8)
+        XCTAssertEqual(curve.mapped(1), 1, accuracy: 1e-8)
+        var previous = 0.0
+        for i in 0...1000 { let value = curve.mapped(Double(i) / 1000); XCTAssertGreaterThanOrEqual(value, previous); previous = value }
+        raw.num_windows = 2; XCTAssertNil(HDR10PlusMetadata(raw))
+    }
+    func testPCMAmplificationUsesLimiterWithoutTimingDrift() throws {
+        let processor = PCMProcessor()
+        var settings = AudioProcessingSettings(); settings.gain = 3
+        let samples = [Float](repeating: 0.5, count: 4800 * 2)
+        let input = samples.withUnsafeBytes { Data($0) }
+        var output: [(Data, Double)] = []
+        for i in 0..<5 { output += try processor.process(input, rate: 48000, channels: 2, pts: Double(i) * 0.1, settings: settings) }
+        output += processor.finish()
+        XCTAssertFalse(output.isEmpty)
+        let count = output.reduce(0) { $0 + $1.0.count / 8 }
+        XCTAssertEqual(count, 24000)
+        XCTAssertEqual(output.first!.1, 0, accuracy: 1.0 / 48000)
+        let peak = output.flatMap { $0.0.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } }.map(abs).max()!
+        XCTAssertLessThanOrEqual(peak, 1)
+        XCTAssertGreaterThan(peak, 0.9)
+    }
+    func testBoostSwitchesPassthroughToPCM() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let engine = PlayerEngine(); defer { engine.close() }
+        var request = PlayerEngine.OpenRequest(url: root.appendingPathComponent("Samples/Engine/eac3_51.mkv").path)
+        request.autoplay = false
+        try engine.open(request)
+        let deadline = Date().addingTimeInterval(5)
+        while engine.state != .paused, Date() < deadline { usleep(2000) }
+        XCTAssertNotNil(engine.passthrough)
+        engine.setVolume(3)
+        XCTAssertNil(engine.passthrough)
+        XCTAssertNotNil(engine.audioDecoder)
+        engine.close()
+    }
+    func testCancellationTokenIsIdempotentAndLateSubscriptionsRun() {
+        let token = CancellationToken()
+        let lock = NSLock(); var calls = 0
+        token.onCancel { lock.lock(); calls += 1; lock.unlock() }
+        token.cancel(); token.cancel()
+        token.onCancel { lock.lock(); calls += 1; lock.unlock() }
+        XCTAssertTrue(token.isCancelled); XCTAssertEqual(calls, 2)
+    }
+
+    func testMultiwindowHDR10PlusPreservesOriginalPayloadForSystem() throws {
+        var raw = AVDynamicHDRPlus(); raw.application_version = 1; raw.num_windows = 2
+        raw.targeted_system_display_maximum_luminance = AVRational(num: 1000, den: 1)
+        raw.params.0.maxscl = (AVRational(num: 1, den: 10), AVRational(num: 1, den: 10), AVRational(num: 1, den: 10))
+        raw.params.1 = raw.params.0
+        var bytes: UnsafeMutablePointer<UInt8>?; var size = 0
+        XCTAssertEqual(av_dynamic_hdr_plus_to_t35(&raw, &bytes, &size), 0)
+        let pointer = try XCTUnwrap(bytes); defer { av_free(pointer) }
+        let payload = Data([0xB5, 0, 0x3C, 0, 1, 4]) + Data(bytes: pointer, count: size)
+        XCTAssertLessThan(payload.count, 255)
+        var unescaped = Data([4, UInt8(payload.count)]); unescaped.append(payload); unescaped.append(0x80)
+        var nalu = Data([39 << 1, 1]); var zeroes = 0
+        for byte in unescaped {
+            if zeroes >= 2 && byte <= 3 { nalu.append(3); zeroes = 0 }
+            nalu.append(byte); zeroes = byte == 0 ? zeroes + 1 : 0
+        }
+        XCTAssertEqual(HDR10PlusMetadata.t35Payload(fromHEVC: [nalu]), payload)
+        XCTAssertNil(HDR10PlusMetadata.fromHEVC([nalu])) // Metal explicitly falls back rather than inventing window geometry.
+    }
+
+    func testMissingParameterSetsFailWithoutCrashing() {
+        XCTAssertThrowsError(try CompressedVideoFormat.make(codec: AV_CODEC_ID_HEVC, width: 64, height: 64, configuration: Data()))
+        XCTAssertThrowsError(try CompressedVideoFormat.make(codec: AV_CODEC_ID_H264, width: 64, height: 64, configuration: Data([0, 0, 1, 0x67, 1])))
+    }
+
+    func testSevenPointOneKeepsSideAndRearChannelsDistinct() {
+        var layout = AVChannelLayout(); av_channel_layout_default(&layout, 8)
+        defer { av_channel_layout_uninit(&layout) }
+        XCTAssertEqual(AudioChannelMapping.labels(for: layout), [kAudioChannelLabel_Left, kAudioChannelLabel_Right,
+            kAudioChannelLabel_Center, kAudioChannelLabel_LFEScreen, kAudioChannelLabel_RearSurroundLeft,
+            kAudioChannelLabel_RearSurroundRight, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround])
+    }
+
+    func testCenterBoostDoesNotBoostLFEInTwoPointOne() throws {
+        let processor = PCMProcessor(); var settings = AudioProcessingSettings()
+        settings.centerBoostDB = 20; settings.limiter = false
+        var layout = AVChannelLayout(); av_channel_layout_default(&layout, 3)
+        defer { av_channel_layout_uninit(&layout) }
+        XCTAssertLessThan(av_channel_layout_index_from_channel(&layout, AV_CHAN_FRONT_CENTER), 0)
+        let input = [Float](repeating: 0.1, count: 300)
+        let result = try processor.process(input.withUnsafeBytes { Data($0) }, rate: 48000, channels: 3, pts: 0, settings: settings) + processor.finish()
+        let samples = result.flatMap { $0.0.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } }
+        XCTAssertEqual(samples.count, 300)
+        for value in samples { XCTAssertEqual(value, 0.1, accuracy: 0.00001) }
+    }
+}

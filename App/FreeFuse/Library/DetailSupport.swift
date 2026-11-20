@@ -1,0 +1,287 @@
+import AppKit
+import FreeFuseBackend
+import MediaLibrary
+import SwiftUI
+
+// Shared pieces of the Infuse PrePlay pages: hero artwork rules, the five round action buttons,
+// multi-source ratings, the single-episode page and the person sheet.
+
+extension Movie {
+    /// Landscape art only; nil makes the hero draw its empty backdrop instead of a cropped poster.
+    var heroBackdrop: ArtworkSource? { backdropURL != nil || backdropPath != nil ? backdropSource : nil }
+    var logo: URL? { logoURL.flatMap(URL.init(string:)) }
+}
+extension Series {
+    var heroBackdrop: ArtworkSource? { backdropURL != nil || backdropPath != nil ? backdropSource : nil }
+    var logo: URL? { logoURL.flatMap(URL.init(string:)) }
+}
+
+/// Library rating first (TMDB / TVmaze), then Douban, IMDb, Rotten Tomatoes, Metacritic.
+/// The user's own rating as the first chip (Infuse 评分来源 › 个人).
+@MainActor func personalRating(_ ref: MediaItemRef) -> [HeroRating] {
+    let model = AppModel.shared
+    guard model.prefs.allowsRating("personal"), let v = model.userRatings[ref] else { return [] }
+    return [HeroRating(source: "personal", value: String(format: "%g", v / 2))]
+}
+
+@MainActor func mergeRatings(base: [HeroRating], external: [ExternalRating]) -> [HeroRating] {
+    let order = [RatingSource.douban, RatingSource.imdb, RatingSource.rottenTomatoes, RatingSource.metacritic]
+    let ext = external.filter { $0.display != nil }.sorted { (order.firstIndex(of: $0.source) ?? 9) < (order.firstIndex(of: $1.source) ?? 9) }
+        .map { HeroRating(source: $0.source, value: $0.display ?? "", url: $0.url.flatMap(URL.init(string:))) }
+    let prefs = AppModel.shared.prefs
+    return (ext.filter { $0.source == RatingSource.douban } + base + ext.filter { $0.source != RatingSource.douban })
+        .filter { prefs.allowsRating($0.source) }
+}
+
+/// Infuse's fixed button row: 已观看 · 稍后观看 · 预告片 · 收藏 · 合集/播放列表.
+struct HeroActionButtons: View {
+    let ref: MediaItemRef
+    let watched: Bool
+    let isWatchlisted: Bool
+    let isFavorite: Bool
+    var localTrailer: Extra? = nil
+    var onlineTrailer: URL? = nil
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let isSeries: Bool = { if case .series = ref { true } else { false } }()
+        CircleButton(symbol: "eye", help: watched ? (isSeries ? "全部标为未观看" : "标为未观看") : (isSeries ? "全部标为已观看" : "标为已观看"), active: watched) {
+            model.setWatched(ref, !watched)
+        }
+        // The watchlist lists movies and shows only; an episode page has no bookmark (Infuse does the same).
+        if !ref.isEpisode {
+            CircleButton(symbol: isWatchlisted ? "bookmark.fill" : "bookmark", help: isWatchlisted ? "移出稍后观看" : "稍后观看", active: isWatchlisted) {
+                model.setWatchlisted(ref, !isWatchlisted)
+            }
+        }
+        CircleButton(symbol: "film", help: localTrailer != nil || onlineTrailer != nil ? "预告片" : "没有可用的预告片",
+                     enabled: localTrailer != nil || onlineTrailer != nil) {
+            if let t = localTrailer {
+                Task { if let p = try? await model.backend.resolve(fileID: t.mediaFileID) { model.playURL(p.url) } }
+            } else if let url = onlineTrailer {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        let rating = model.userRatings[ref]
+        CircleMenu(symbol: rating == nil ? "hand.thumbsup" : "hand.thumbsup.fill",
+                   help: rating.map { "我的评分：\(UserRatingText.stars($0))" } ?? "给它评分") {
+            ForEach([10.0, 9, 8, 7, 6, 5, 4, 3, 2, 1], id: \.self) { v in
+                Button { model.setUserRating(ref, v) } label: {
+                    Text(UserRatingText.stars(v) + "  " + UserRatingText.caption(v)) + Text(rating == v ? "  ✓" : "")
+                }
+            }
+            if rating != nil { Divider(); Button("清除评分") { model.setUserRating(ref, nil) } }
+        }
+        .task(id: ref) { await model.loadUserRating(ref) }
+        CircleButton(symbol: isFavorite ? "star.fill" : "star", help: isFavorite ? "取消收藏" : "收藏", active: isFavorite) {
+            model.setFavorite(ref, !isFavorite)
+        }
+        CircleMenu(symbol: "plus", help: "添加到稍后观看、收藏、合集或播放列表") {
+            Text("添加到")
+            AddToMenuContent(ref: ref, isFavorite: isFavorite)
+            if case .episode = ref {} else {
+                Divider()
+                Button("编辑资料 / 重新匹配…") { model.rematchTarget = ref }
+            }
+        }
+    }
+}
+
+// MARK: - Episode page
+
+/// Opened from the text under an episode card: episode still as hero, the show's logo, then cast and file info.
+struct EpisodeDetailView: View {
+    let episodeID: Int64
+    @EnvironmentObject var model: AppModel
+    @State private var detail: EpisodeDetail?
+    @State private var selectedVersion: Int64?
+    @State private var versions: [MediaVersion] = []
+
+    var body: some View {
+        ScrollView {
+            if let d = detail {
+                let e = d.item.episode
+                let offline = model.offlineReason(allVersions(d))
+                let resume = d.item.playback.flatMap { !$0.isWatched && $0.position > 5 ? $0.position : nil }
+                VStack(alignment: .leading, spacing: 0) {
+                    PrePlayHero(backdrop: e.stillURL != nil ? e.stillSource : d.series.heroBackdrop, wash: d.series.posterSource,
+                                logo: d.series.logo, title: d.series.title,
+                                heading: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
+                                facts: facts(d), badges: badges(d), overview: e.overview,
+                                ratings: (model.prefs.showsRatings(series: true) && model.prefs.allowsRating("tmdb")) ? (e.rating.flatMap { $0 > 0 ? [HeroRating(source: "评分", value: String(format: "%.1f", $0))] : nil } ?? []) : [],
+                                playTitle: !d.item.isAvailable ? "不可用" : offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
+                                progress: resume.flatMap { r in currentVersion(d)?.file.duration.map { r / max($0, 1) } },
+                                spoiler: model.prefs.hideSpoilers && !d.item.isWatched && resume == nil,
+                                restart: resume == nil || offline != nil ? nil : { play(d, start: 0) },
+                                play: { if let offline { model.lastError = offline } else if d.item.isAvailable { play(d, start: nil) } }) {
+                        HeroActionButtons(ref: .episode(episodeID), watched: d.item.isWatched, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
+                                          onlineTrailer: d.series.trailerURL.flatMap(URL.init(string:)))
+                    }
+                    VStack(alignment: .leading, spacing: 30) {
+                        Button { model.path.append(.series(d.series.id ?? -1)) } label: {
+                            Label("前往「\(d.series.title)」全部剧集", systemImage: "rectangle.stack")
+                                .font(.system(size: 13, weight: .medium))
+                                .padding(.horizontal, 14).padding(.vertical, 7).background(Color.primary.opacity(0.07), in: Capsule())
+                        }.buttonStyle(.plain)
+                        if allVersions(d).count > 1 { VersionPicker(versions: allVersions(d), selection: $selectedVersion) }
+                        if !d.cast.isEmpty { CastRow(cast: d.cast) }
+                        if let v = currentVersion(d) { TechInfo(file: v.file) }
+                    }
+                    .padding(.horizontal, 44).padding(.top, 8).padding(.bottom, 40)
+                }
+            } else { ProgressView().frame(maxWidth: .infinity, minHeight: 300) }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .navigationTitle(detail.map { "\($0.series.title) · \($0.item.episode.code)" } ?? "")
+        .task(id: model.refreshToken) {
+            detail = try? await model.store.episodeDetail(id: episodeID)
+            versions = (try? await model.store.versions(of: .episode(episodeID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
+            if let s = selectedVersion, !versions.contains(where: { $0.file.id == s && $0.isPlayable }) { selectedVersion = nil }
+        }
+    }
+
+    private func allVersions(_ d: EpisodeDetail) -> [MediaVersion] { versions.isEmpty ? d.item.versions : versions }
+
+    private func currentVersion(_ d: EpisodeDetail) -> MediaVersion? {
+        let all = allVersions(d)
+        return all.first { $0.file.id == selectedVersion } ?? all.first(where: \.isPlayable) ?? all.first { !$0.file.isMissing } ?? all.first
+    }
+
+    private func play(_ d: EpisodeDetail, start: Double?) {
+        Task {
+            let rest = await model.followingEpisodes(after: episodeID)
+            model.play(.episode(episodeID), fileID: selectedVersion, startOverride: start, queue: rest)
+        }
+    }
+
+    private func facts(_ d: EpisodeDetail) -> [String] {
+        var f: [String] = []
+        if let r = formatRuntime(minutes: d.item.episode.runtime) ?? currentVersion(d)?.file.duration.flatMap({ formatRuntime(minutes: max(1, Int($0 / 60))) }) { f.append(r) }
+        if let a = d.item.episode.airDate { f.append(a) }
+        return f
+    }
+
+    private func badges(_ d: EpisodeDetail) -> [String] {
+        guard let f = currentVersion(d)?.file else { return [] }
+        var b = [ResolutionClass(width: f.width, height: f.height).displayName]
+        if let h = f.hdrType, h != .sdr { b.append(h.displayName) }
+        if let a = f.audioCodec { b.append(a.uppercased()) }
+        return b
+    }
+}
+
+// MARK: - Person sheet
+
+struct PersonSheet: View {
+    let person: Person
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var detail: PersonDetail?
+    @State private var loading = true
+    @State private var expanded = false
+
+    var body: some View {
+        let p = detail?.person ?? person
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Spacer()
+                Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+            }
+            .padding([.top, .trailing], 14)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    HStack(alignment: .top, spacing: 22) {
+                        ArtworkImage(source: .remote(p.profileURL.flatMap(URL.init(string:))), placeholderSymbol: "person.fill")
+                            .frame(width: 150, height: 210).clipShape(RoundedRectangle(cornerRadius: 14))
+                            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(p.name).font(.system(size: 28, weight: .heavy))
+                            if let b = p.birthday { fact("出生", b + (p.deathday == nil ? age(b).map { "（\($0) 岁）" } ?? "" : "")) }
+                            if let d = p.deathday { fact("逝世", d) }
+                            if let place = p.birthplace { fact("出生地", place) }
+                            if let bio = p.biography, !bio.isEmpty {
+                                OverviewText(text: bio, expanded: $expanded, lines: 7).padding(.top, 6)
+                            } else if loading {
+                                ProgressView().controlSize(.small).padding(.top, 6)
+                            } else {
+                                Text("暂无简介").foregroundStyle(.secondary).padding(.top, 6)
+                            }
+                        }
+                    }
+                    if let works = detail?.libraryWorks, !works.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            SectionHeader(title: "资料库中的作品")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 16) {
+                                    ForEach(works) { item in
+                                        Button { open(item) } label: {
+                                            switch item {
+                                            case .movie(let m): PosterCard(source: m.movie.posterSource, title: m.movie.title, subtitle: m.movie.year.map(String.init))
+                                            case .series(let s): PosterCard(source: s.series.posterSource, title: s.series.title, subtitle: s.series.year.map(String.init))
+                                            }
+                                        }.buttonStyle(.plain)
+                                    }
+                                }.padding(.vertical, 4)
+                            }
+                        }
+                    }
+                    if let online = detail?.onlineWorks, !online.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            SectionHeader(title: "其他作品")
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 14) {
+                                    ForEach(online) { w in
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            ArtworkImage(source: .remote(w.posterURL.flatMap(URL.init(string:))), placeholderSymbol: w.isSeries ? "tv" : "film")
+                                                .frame(width: 96, height: 144).clipShape(RoundedRectangle(cornerRadius: 8))
+                                            Text(w.title).font(.system(size: 11.5, weight: .semibold)).lineLimit(2)
+                                            Text([w.year.map(String.init), w.character].compactMap { $0 }.joined(separator: " · "))
+                                                .font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(2)
+                                        }.frame(width: 96, alignment: .leading)
+                                    }
+                                }.padding(.vertical, 4)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 28).padding(.bottom, 28)
+            }
+        }
+        .frame(width: 720, height: 560)
+        .task {
+            if let id = person.id { detail = await model.backend.personDetail(id: id) }
+            loading = false
+        }
+    }
+
+    private func fact(_ k: String, _ v: String) -> some View {
+        HStack(spacing: 8) { Text(k).foregroundStyle(.secondary); Text(v) }.font(.system(size: 13))
+    }
+
+    private func age(_ birthday: String) -> Int? {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+        guard let d = f.date(from: birthday) else { return nil }
+        return Calendar.current.dateComponents([.year], from: d, to: Date()).year
+    }
+
+    private func open(_ item: MediaLibrary.LibraryItem) {
+        dismiss()
+        switch item {
+        case .movie(let m): model.path.append(.movie(m.id))
+        case .series(let s): model.path.append(.series(s.id))
+        }
+    }
+}
+
+
+/// 0–10 personal rating shown as five stars (one point = half a star).
+enum UserRatingText {
+    static func stars(_ v: Double) -> String {
+        let halves = Int((v).rounded())
+        return String(repeating: "★", count: halves / 2) + (halves % 2 == 1 ? "½" : "") + String(repeating: "☆", count: (10 - halves) / 2)
+    }
+    static func caption(_ v: Double) -> String {
+        switch v { case 9...: "神作"; case 7..<9: "推荐"; case 5..<7: "还行"; case 3..<5: "较差"; default: "很差" }
+    }
+}

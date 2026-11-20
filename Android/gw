@@ -1,0 +1,5 @@
+#!/bin/zsh
+# Runs the locally unpacked Gradle (no wrapper re-download) with the Homebrew JDK 17 and the SDK.
+export JAVA_HOME="$(brew --prefix openjdk@17)/libexec/openjdk.jdk/Contents/Home"
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+exec "$HOME/.gradle/dists-manual/gradle-8.11.1/bin/gradle" -p "${0:A:h}" "$@"

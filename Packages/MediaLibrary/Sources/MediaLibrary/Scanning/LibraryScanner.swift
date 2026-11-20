@@ -1,0 +1,386 @@
+import Foundation
+import GRDB
+
+/// Progress events emitted while scanning.
+public struct ScanProgress: Sendable, Equatable {
+    public enum Phase: String, Sendable, Equatable {
+        case enumerating, probing, linking, metadata, finished, failed
+    }
+
+    public var sourceID: Int64
+    public var phase: Phase
+    /// Items processed in the current phase.
+    public var processed: Int
+    /// Total items in the current phase (0 while unknown).
+    public var total: Int
+    public var currentPath: String?
+    /// Set on `.finished`.
+    public var summary: ScanSummary?
+    /// Set on `.failed`.
+    public var errorMessage: String?
+
+    public var fractionCompleted: Double {
+        total > 0 ? Double(processed) / Double(total) : (phase == .finished ? 1 : 0)
+    }
+}
+
+/// What a scan changed.
+public struct ScanSummary: Sendable, Equatable, Codable {
+    public init() {}
+    public var filesFound = 0
+    public var added = 0
+    public var updated = 0
+    public var unchanged = 0
+    public var missing = 0
+    public var restored = 0
+    public var probeFailures = 0
+    public var newMovieIDs: [Int64] = []
+    public var newSeriesIDs: [Int64] = []
+    public var errors: [String] = []
+}
+
+public enum ScanError: Error, Sendable, Equatable {
+    case sourceNotFound(Int64)
+    case unsupportedSource(SourceKind)
+    case alreadyScanning(Int64)
+    case rootNotReachable(String)
+}
+
+/// Walks a source, keeps `media_file` in sync and links files to works.
+///
+/// Incremental: a file whose size and modification date did not change is
+/// not probed again. Files that disappeared are flagged `isMissing` (their
+/// playback history is kept). Folders containing a `.ignore` (or `.nomedia`,
+/// `.plexignore`) file are skipped entirely.
+public actor LibraryScanner {
+    public let database: LibraryDatabase
+    public let prober: any MediaProber
+    public let metadata: MetadataManager?
+    public let probeConcurrency: Int
+    /// 每次启动一个 probe 任务前的等待（默认 0 = 不等待）。用来错开磁盘读取与网络探测的峰值。
+    public var probeSpacing: Duration = .milliseconds(0)
+
+    /// 设置探测间隔（跨 actor 调用入口；Backend 在本地来源上设 15 毫秒）。
+    public func setProbeSpacing(_ spacing: Duration) { probeSpacing = spacing }
+    private var scanning: Set<Int64> = []
+
+    public init(database: LibraryDatabase, prober: any MediaProber = FFProbeMediaProber(),
+                metadata: MetadataManager? = nil, probeConcurrency: Int = 4) {
+        self.database = database
+        self.prober = prober
+        self.metadata = metadata
+        self.probeConcurrency = max(1, probeConcurrency)
+    }
+
+    // MARK: Sources
+
+    /// Registers a local folder (or returns the existing source for that path).
+    @discardableResult
+    public func addLocalSource(name: String? = nil, path: String) async throws -> Source {
+        let root = URL(fileURLWithPath: path).standardizedFileURL.path
+        return try await database.writer.write { db in
+            if let existing = try Source.filter(Column("rootPath") == root).fetchOne(db) { return existing }
+            return try Source(name: name ?? (root as NSString).lastPathComponent, kind: .local, rootPath: root)
+                .insertAndFetch(db)
+        }
+    }
+
+    // MARK: Scanning
+
+    /// Scans a source, streaming progress. The stream ends after a
+    /// `.finished` or `.failed` event. Cancelling the consuming task cancels
+    /// the scan.
+    public nonisolated func scan(sourceID: Int64) -> AsyncStream<ScanProgress> {
+        AsyncStream { continuation in
+            let task = Task {
+                do {
+                    _ = try await self.scanAndWait(sourceID: sourceID) { continuation.yield($0) }
+                } catch {
+                    continuation.yield(ScanProgress(sourceID: sourceID, phase: .failed, processed: 0, total: 0,
+                                                    errorMessage: String(describing: error)))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Scans a source and returns the summary.
+    @discardableResult
+    public func scanAndWait(sourceID: Int64, access: (any LibraryScanAccess)? = nil,
+                            progress: (@Sendable (ScanProgress) -> Void)? = nil) async throws -> ScanSummary {
+        guard !scanning.contains(sourceID) else { throw ScanError.alreadyScanning(sourceID) }
+        scanning.insert(sourceID)
+        defer { scanning.remove(sourceID) }
+
+        let emit: @Sendable (ScanProgress.Phase, Int, Int, String?) -> Void = { phase, done, total, path in
+            progress?(ScanProgress(sourceID: sourceID, phase: phase, processed: done, total: total, currentPath: path))
+        }
+
+        guard let source = try await database.reader.read({ try Source.fetchOne($0, key: sourceID) }) else {
+            throw ScanError.sourceNotFound(sourceID)
+        }
+        guard source.kind == .local || access != nil else { throw ScanError.unsupportedSource(source.kind) }
+        emit(.enumerating, 0, 0, nil)
+        let inventory: ScanInventory
+        if let access { inventory = try await access.inventory() }
+        else {
+            let root = URL(fileURLWithPath: source.rootPath)
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &directory), directory.boolValue else {
+                throw ScanError.rootNotReachable(root.path)
+            }
+            let enumeration = Task.detached(priority: .utility) { try Self.enumerateInventory(root: root) }
+            inventory = try await withTaskCancellationHandler { try await enumeration.value } onCancel: { enumeration.cancel() }
+        }
+        let found = inventory.files
+        try Task.checkCancellation()
+
+        var summary = ScanSummary()
+        summary.filesFound = found.count
+        let existing = try await database.reader.read { db in
+            try MediaFile.filter(Column("sourceID") == sourceID).fetchAll(db)
+        }
+        let existingByPath = Dictionary(existing.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+
+        var toProbe: [FoundFile] = []
+        var restoredIDs: [Int64] = []
+        for file in found {
+            if let old = existingByPath[file.relativePath] {
+                if old.size == file.size, abs(old.modifiedAt.timeIntervalSince(file.modifiedAt)) < 1, (old.probedAt != nil || (old.probeState == "deferred" && access?.preCacheDetails == false)) {
+                    if old.isMissing, let id = old.id { restoredIDs.append(id) } else { summary.unchanged += 1 }
+                } else {
+                    toProbe.append(file)
+                }
+            } else {
+                toProbe.append(file)
+            }
+        }
+        let foundPaths = Set(found.map(\.relativePath))
+        let missingIDs = existing.filter { !$0.isMissing && !foundPaths.contains($0.path) && inventory.confirmsAbsence(of: $0.path) }.compactMap(\.id)
+
+        // 2. Probe new / changed files.
+        let probes = try await probeAll(toProbe, access: access, emit: emit)
+        try Task.checkCancellation()
+
+        // 3. Write files and links.
+        emit(.linking, 0, found.count, nil)
+        let now = Date()
+        let toWrite = toProbe
+        let restored = restoredIDs
+        let writeResult = try await database.writer.write { db -> ScanSummary in
+            var s = ScanSummary()
+            for file in toWrite {
+                let probe = probes[file.relativePath]
+                if probe?.result == nil { s.probeFailures += 1 }
+                if var old = existingByPath[file.relativePath] {
+                    old.size = file.size
+                    old.modifiedAt = file.modifiedAt
+                    old.isMissing = false
+                    old.updatedAt = now
+                    old.apply(probe?.result, at: now)
+                    try old.update(db)
+                    s.updated += 1
+                } else {
+                    var record = MediaFile(sourceID: sourceID, path: file.relativePath, url: file.url.absoluteString,
+                                           fileName: file.url.lastPathComponent, size: file.size,
+                                           modifiedAt: file.modifiedAt, addedAt: now, updatedAt: now)
+                    record.apply(probe?.result, at: now)
+                    _ = try record.insertAndFetch(db)
+                    s.added += 1
+                }
+                if let error = probe?.error { s.errors.append("\(file.relativePath): \(error)") }
+            }
+            if !restored.isEmpty {
+                try MediaFile.filter(keys: restored).updateAll(db, Column("isMissing").set(to: false),
+                                                                  Column("updatedAt").set(to: now))
+                s.restored = restored.count
+            }
+            if !missingIDs.isEmpty {
+                try MediaFile.filter(keys: missingIDs).updateAll(db, Column("isMissing").set(to: true),
+                                                                 Column("updatedAt").set(to: now))
+                s.missing = missingIDs.count
+            }
+
+            // Link every present file of this source that has no link / extra row yet.
+            let unlinked = try MediaFile.fetchAll(db, sql: """
+                SELECT f.* FROM media_file f
+                WHERE f.sourceID = ? AND f.isMissing = 0
+                  AND NOT EXISTS (SELECT 1 FROM file_link l WHERE l.mediaFileID = f.id)
+                  AND NOT EXISTS (SELECT 1 FROM extra x WHERE x.mediaFileID = f.id)
+                ORDER BY f.path
+                """, arguments: [sourceID])
+            let parsed = unlinked.map { ($0, FilenameParser.parse(path: $0.path)) }
+            var movieIDs = Set<Int64>(), seriesIDs = Set<Int64>()
+            let moviesBefore = Set(try Int64.fetchAll(db, sql: "SELECT id FROM movie"))
+            let seriesBefore = Set(try Int64.fetchAll(db, sql: "SELECT id FROM series"))
+            // Works first, extras last so that their owners exist.
+            for (file, p) in parsed.sorted(by: { ($0.1.kind == .extra ? 1 : 0) < ($1.1.kind == .extra ? 1 : 0) }) {
+                var file = file
+                file.kind = p.kind
+                try file.update(db)
+                let r = try LibraryLinker.link(file: file, parsed: p, in: db)
+                movieIDs.formUnion(r.movieIDs)
+                seriesIDs.formUnion(r.seriesIDs)
+            }
+            for id in movieIDs { try SearchIndex.update(movieID: id, in: db) }
+            for id in seriesIDs { try SearchIndex.update(seriesID: id, in: db) }
+            s.newMovieIDs = movieIDs.subtracting(moviesBefore).sorted()
+            s.newSeriesIDs = seriesIDs.subtracting(seriesBefore).sorted()
+
+            var source = source
+            source.lastScannedAt = now
+            try source.update(db)
+            return s
+        }
+        summary.added = writeResult.added
+        summary.updated = writeResult.updated
+        summary.restored = writeResult.restored
+        summary.missing = writeResult.missing
+        summary.probeFailures = writeResult.probeFailures
+        summary.newMovieIDs = writeResult.newMovieIDs
+        summary.newSeriesIDs = writeResult.newSeriesIDs
+        summary.errors = writeResult.errors
+        emit(.linking, found.count, found.count, nil)
+
+        // 4. Metadata for new works.
+        if let metadata {
+            let total = summary.newMovieIDs.count + summary.newSeriesIDs.count
+            var done = 0
+            emit(.metadata, 0, total, nil)
+            for id in summary.newMovieIDs {
+                try Task.checkCancellation()
+                do { summary.errors += try await metadata.refreshMovie(id: id) } catch { summary.errors.append("movie \(id): \(error)") }
+                done += 1
+                emit(.metadata, done, total, nil)
+                // 连续网络请求之间留一点空档，别把 TMDB 之类打到限流。
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            for id in summary.newSeriesIDs {
+                try Task.checkCancellation()
+                do { summary.errors += try await metadata.refreshSeries(id: id) } catch { summary.errors.append("series \(id): \(error)") }
+                done += 1
+                emit(.metadata, done, total, nil)
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+
+        let final = summary
+        progress?(ScanProgress(sourceID: sourceID, phase: .finished, processed: found.count, total: found.count,
+                               summary: final))
+        return final
+    }
+
+    // MARK: Probing
+
+    private struct ProbeOutcome: Sendable {
+        var result: ProbeResult?
+        var error: String?
+    }
+
+    private func probeAll(_ files: [FoundFile], access: (any LibraryScanAccess)?,
+                          emit: @escaping @Sendable (ScanProgress.Phase, Int, Int, String?) -> Void) async throws
+        -> [String: ProbeOutcome] {
+        guard !files.isEmpty else { return [:] }
+        let prober = prober
+        let limit = probeConcurrency
+        let spacing = probeSpacing
+        emit(.probing, 0, files.count, nil)
+        return try await withThrowingTaskGroup(of: (String, ProbeOutcome).self) { group in
+            var results: [String: ProbeOutcome] = [:]
+            var iterator = files.makeIterator()
+            func addNext() -> Bool {
+                guard let file = iterator.next() else { return false }
+                group.addTask {
+                    // 错开启动：间隔为 0 时直接开始；等待发生在任务内部，不会拖住已有结果的收集。
+                    if spacing > .zero { try? await Task.sleep(for: spacing) }
+                    do {
+                        return (file.relativePath, ProbeOutcome(result: try await (access.map { access in { try await access.probe(file) } } ?? { try await prober.probe(url: file.url) })()))
+                    } catch {
+                        return (file.relativePath, ProbeOutcome(result: nil, error: String(describing: error)))
+                    }
+                }
+                return true
+            }
+            for _ in 0..<limit where !addNext() { break }
+            while let (path, outcome) = try await group.next() {
+                try Task.checkCancellation()
+                results[path] = outcome
+                emit(.probing, results.count, files.count, path)
+                _ = addNext()
+            }
+            return results
+        }
+    }
+
+    // MARK: Enumeration
+
+    typealias FoundFile = ScannedFile
+
+    static let ignoreMarkers = [".ignore", ".nomedia", ".plexignore"]
+    static let skippedFolders: Set<String> = ["@eadir", "#recycle", "$recycle.bin", "lost+found", ".trash",
+                                              "#snapshot", ".appledouble", "system volume information"]
+
+    /// Recursively lists video files under `root`.
+    static func enumerate(root: URL) throws -> [FoundFile] { try enumerateInventory(root: root).files }
+
+    static func enumerateInventory(root: URL) throws -> ScanInventory {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        var results: [FoundFile] = []
+        var unavailable: [String] = []
+        var visited = Set<String>()
+        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+
+        func visit(_ dir: URL) throws {
+            try Task.checkCancellation()
+            let resolved = dir.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved == rootPath || resolved.hasPrefix(rootPath + "/"), visited.insert(resolved).inserted else { return }
+            if ignoreMarkers.contains(where: { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }) { return }
+            let children: [URL]
+            do {
+                children = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys,
+                                                      options: [.skipsHiddenFiles, .skipsPackageDescendants])
+            } catch {
+                if dir == root { throw error }
+                unavailable.append(String(resolved.dropFirst(rootPath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+                return
+            }
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let values = try? child.resourceValues(forKeys: Set(keys))
+                if values?.isDirectory == true {
+                    if skippedFolders.contains(child.lastPathComponent.lowercased()) { continue }
+                    try visit(child)
+                } else if values?.isRegularFile == true, FilenameParser.isVideoFile(child.lastPathComponent) {
+                    let stem = child.deletingPathExtension().lastPathComponent.lowercased()
+                    if stem == "sample" || stem.hasSuffix("-sample") || stem.hasSuffix(".sample") { continue }
+                    let fullPath = child.standardizedFileURL.resolvingSymlinksInPath().path
+                    var relative = fullPath.hasPrefix(rootPath) ? String(fullPath.dropFirst(rootPath.count)) : child.lastPathComponent
+                    while relative.hasPrefix("/") { relative.removeFirst() }
+                    results.append(FoundFile(relativePath: relative, url: child.standardizedFileURL,
+                                             size: Int64(values?.fileSize ?? 0),
+                                             modifiedAt: values?.contentModificationDate ?? Date(timeIntervalSince1970: 0)))
+                }
+            }
+        }
+        try visit(root)
+        return ScanInventory(files: results, unavailable: unavailable)
+    }
+}
+
+extension MediaFile {
+    mutating func apply(_ probe: ProbeResult?, at date: Date) {
+        guard let probe else { probedAt = nil; probeState = "failed"; return }
+        duration = probe.duration
+        width = probe.width
+        height = probe.height
+        hdrType = probe.hdrType
+        videoCodec = probe.videoCodec
+        audioCodec = probe.audioCodec
+        audioChannels = probe.audioChannels
+        container = probe.container
+        bitRate = probe.bitRate
+        probeState = probe.duration == nil && probe.videoCodec == nil && probe.width == nil ? "deferred" : "ready"
+        probedAt = probeState == "ready" ? date : nil
+    }
+}

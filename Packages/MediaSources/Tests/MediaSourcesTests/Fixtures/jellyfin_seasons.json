@@ -1,0 +1,60 @@
+{
+ "Items": [
+  {
+   "Name": "Season 1",
+   "ServerId": "8666bc758e6b429686c0378b79cc472d",
+   "Id": "82b7e1d1192772944b52506cdb902486",
+   "PremiereDate": "2008-01-20T00:00:00.0000000Z",
+   "ChannelId": null,
+   "Overview": "High school chemistry teacher Walter White's life is suddenly transformed by a dire medical diagnosis. Street-savvy former student Jesse Pinkman \"teaches\" Walter a new trade.",
+   "ProductionYear": 2008,
+   "IndexNumber": 1,
+   "IsFolder": true,
+   "Type": "Season",
+   "ParentLogoItemId": "7c6fb0d0269e948280669d4d987ff62a",
+   "ParentBackdropItemId": "7c6fb0d0269e948280669d4d987ff62a",
+   "ParentBackdropImageTags": [
+    "7b5ed97b22516a45b5ffdbd40ea20a65"
+   ],
+   "UserData": {
+    "PlayedPercentage": 0,
+    "UnplayedItemCount": 3,
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": false,
+    "Played": false,
+    "Key": "81189001",
+    "ItemId": "82b7e1d1192772944b52506cdb902486"
+   },
+   "SeriesName": "Breaking Bad",
+   "SeriesId": "7c6fb0d0269e948280669d4d987ff62a",
+   "SeriesPrimaryImageTag": "364271e32e9dee0d733fb7767b84690a",
+   "ImageTags": {
+    "Primary": "76458c8b4dc8717a4780c521c59dba20"
+   },
+   "BackdropImageTags": [],
+   "ParentLogoImageTag": "d447fa0819cab5ec097f2b400395893f",
+   "ImageBlurHashes": {
+    "Primary": {
+     "76458c8b4dc8717a4780c521c59dba20": "dvIY^8t7R.tS0%M{WBR-%2s.nhWBxasnV@WBNGbbbIWC",
+     "364271e32e9dee0d733fb7767b84690a": "dC9j=Fxt02M|_KawD*ohIHaxjEj]9Iai-ooH8_Mz?a%J"
+    },
+    "Logo": {
+     "d447fa0819cab5ec097f2b400395893f": "WGDT6GXQ4njI%Mj[?boz?utQV[M{IUxbR%t7WBWB00xbIBWBR%t7"
+    },
+    "Thumb": {
+     "15cd871b0a6d980eca826947c0eab58c": "WLFrnkEnE1-N9i-mx]%2NGt7aeR+02R4%2be%0NG4oROafM}xWNH"
+    },
+    "Backdrop": {
+     "7b5ed97b22516a45b5ffdbd40ea20a65": "WSF?C5tRs8%fkVnhUH-:%Ls:ofoz9|tQN{WBt6xuIVIpe-WER-Rk"
+    }
+   },
+   "ParentThumbItemId": "7c6fb0d0269e948280669d4d987ff62a",
+   "ParentThumbImageTag": "15cd871b0a6d980eca826947c0eab58c",
+   "LocationType": "FileSystem",
+   "MediaType": "Unknown"
+  }
+ ],
+ "TotalRecordCount": 1,
+ "StartIndex": 0
+}

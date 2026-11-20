@@ -1,0 +1,4 @@
+{"MediaContainer":{"size":2,"mixedParents":true,"Metadata":[
+ {"ratingKey":"204","key":"/library/metadata/204","parentRatingKey":"202","grandparentRatingKey":"201","type":"episode","title":"Cat's in the Bag...","grandparentTitle":"Breaking Bad","index":2,"parentIndex":1,"viewOffset":600000,"duration":2880000,"grandparentThumb":"/library/metadata/201/thumb/1","Media":[{"id":2102,"Part":[{"id":3102,"key":"/library/parts/3102/1/file.mkv","size":12863969}]}]},
+ {"ratingKey":"101","key":"/library/metadata/101","type":"movie","title":"Inception","year":2010,"viewOffset":3600000,"duration":8880000,"thumb":"/library/metadata/101/thumb/1730000001","Media":[{"id":2001,"Part":[{"id":3001,"key":"/library/parts/3001/1730000001/file.mkv","size":13259513}]}]}
+]}}

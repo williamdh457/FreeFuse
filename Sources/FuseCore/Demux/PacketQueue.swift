@@ -1,0 +1,78 @@
+import CFFmpeg
+import Foundation
+
+/// Thread-safe packet queue with serial numbers (bumped on flush/seek) so consumers can drop stale data.
+public final class PacketQueue: @unchecked Sendable {
+    public enum Item {
+        case packet(Packet, serial: Int)
+        case flush(serial: Int)   // decoder must flush buffers
+        case eof(serial: Int)
+    }
+
+    private var items: [Item] = []
+    private var head = 0
+    private let cond = NSCondition()
+    private var _serial = 0
+    private var _bytes = 0
+    private var _durationTS: Int64 = 0
+    private var aborted = false
+    public let timeBase: AVRational
+    /// Called (on the flushing thread) with the new _serial, so blocked downstream producers can be released.
+    private var flushHandler: ((Int) -> Void)?
+    public var onFlush: ((Int) -> Void)? {
+        get { cond.lock(); defer { cond.unlock() }; return flushHandler }
+        set { cond.lock(); flushHandler = newValue; cond.unlock() }
+    }
+
+    public var serial: Int { cond.lock(); defer { cond.unlock() }; return _serial }
+
+    public var bytes: Int { cond.lock(); defer { cond.unlock() }; return _bytes }
+
+    public var durationTS: Int64 { cond.lock(); defer { cond.unlock() }; return _durationTS }
+
+    public init(timeBase: AVRational) { self.timeBase = timeBase }
+
+    public var count: Int { cond.lock(); defer { cond.unlock() }; return items.count - head }
+    public var bufferedSeconds: Double { cond.lock(); defer { cond.unlock() }; return Double(_durationTS) * timeBase.double }
+
+    public func put(_ p: Packet) {
+        cond.lock()
+        items.append(.packet(p, serial: _serial))
+        _bytes += p.size
+        _durationTS += max(0, p.ptr.pointee.duration)
+        cond.signal(); cond.unlock()
+    }
+
+    public func putEOF() {
+        cond.lock(); items.append(.eof(serial: _serial)); cond.signal(); cond.unlock()
+    }
+
+    /// Drops everything and bumps _serial; consumer receives a `.flush`.
+    public func flush() {
+        cond.lock()
+        items.removeAll(keepingCapacity: true); head = 0
+        _bytes = 0; _durationTS = 0
+        _serial += 1
+        items.append(.flush(serial: _serial))
+        let s = _serial; let handler = flushHandler
+        cond.broadcast(); cond.unlock()
+        handler?(s)
+    }
+
+    public func abort() { cond.lock(); aborted = true; cond.broadcast(); cond.unlock() }
+    public func reset() { cond.lock(); aborted = false; cond.unlock() }
+
+    /// Blocks until an item is available, or returns nil on abort / timeout.
+    public func get(timeout: TimeInterval? = nil) -> Item? {
+        cond.lock(); defer { cond.unlock() }
+        let deadline = timeout.map { Date().addingTimeInterval($0) }
+        while head >= items.count && !aborted {
+            if let d = deadline { if !cond.wait(until: d) { return nil } } else { cond.wait() }
+        }
+        if aborted { return nil }
+        let it = items[head]; head += 1
+        if head > 256 && head * 2 > items.count { items.removeFirst(head); head = 0 }
+        if case .packet(let p, _) = it { _bytes -= p.size; _durationTS -= max(0, p.ptr.pointee.duration) }
+        return it
+    }
+}
