@@ -24,6 +24,8 @@ public struct OpenOptions: Sendable {
     public var linkExpires: Date?
     /// Follow CDN redirects to other hosts (Authorization/Cookie are not forwarded there).
     public var allowCrossOriginRedirects = false
+    /// Enable interactive Blu-ray / DVD menu mode when opening a disc.
+    public var discInteractiveMenus = false
     public init() {}
 }
 
@@ -52,6 +54,7 @@ public final class Demuxer: @unchecked Sendable {
     public var onSeekCompleted: ((Double) -> Void)?
     public private(set) var bytesRead: Int64 = 0
     public private(set) var input: CachingInput?
+    public private(set) var discMenu: DiscMenuController?
     private var nestedInput: NestedHTTPInput?
 
     private lazy var needsSeekPreroll: Bool = {
@@ -68,11 +71,21 @@ public final class Demuxer: @unchecked Sendable {
             let path = url.hasPrefix("file://") ? (URL(string: url)?.path ?? url) : url
             switch DiscDetector.detect(path) {
             case .bluray(let path)?:
-                let source = try BluraySource(path: path)
-                options.source = source; options.formatHint = "mpegts"; discChapters = source.mainChapters
+                if options.discInteractiveMenus, let menuSource = try? BlurayMenuSource(path: path), menuSource.hasInteractiveMenus {
+                    options.source = menuSource; options.formatHint = "mpegts"
+                    self.discMenu = menuSource
+                } else {
+                    let source = try BluraySource(path: path)
+                    options.source = source; options.formatHint = "mpegts"; discChapters = source.mainChapters
+                }
             case .dvd(let paths)?:
-                let source = try DVDSource(paths: paths)
-                options.source = source; options.formatHint = "mpeg"; discChapters = source.chapters
+                if options.discInteractiveMenus, let menuSource = try? DVDMenuSource(path: path), menuSource.hasInteractiveMenus {
+                    options.source = menuSource; options.formatHint = "mpeg"
+                    self.discMenu = menuSource
+                } else {
+                    let source = try DVDSource(paths: paths)
+                    options.source = source; options.formatHint = "mpeg"; discChapters = source.chapters
+                }
             case .image(let path)?:
                 let source = try DiscImageSource(path: path, cancellation: options.cancellationToken)
                 options.source = source; options.formatHint = source.formatHint; discChapters = source.chapters

@@ -48,7 +48,8 @@ public struct PlaybackStats: Sendable, Codable {
 public final class PlayerEngine: @unchecked Sendable {
     public let clock = MasterClock()
     public let presenter = FramePresenter()
-    public private(set) var demuxer: Demuxer?
+    public var demuxer: Demuxer?
+    public var discMenu: DiscMenuController? { demuxer?.discMenu }
     public private(set) var info: MediaInfo?
     public private(set) var systemVideo: SystemVideoRenderer?
     public private(set) var videoDecoder: VideoDecoder?
@@ -171,7 +172,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 let st = d.info.streams[Int(v)]
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || req.requiresVideoComposition || renderSettings.requiresMetalComposition,
+                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || d.discMenu != nil || req.requiresVideoComposition || renderSettings.requiresMetalComposition,
                     interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
@@ -533,7 +534,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || renderSettings.requiresMetalComposition,
+            needsComposition: requiresComposition || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || demuxer.discMenu != nil || renderSettings.requiresMetalComposition,
             interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }

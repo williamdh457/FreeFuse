@@ -63,8 +63,12 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     public var overlays: [VideoOverlayRenderer] = []
     public var upscale: UpscaleMode = .auto { didSet { needsRedraw = true } }
     public var ambient: AmbientMode = .off { didSet { needsRedraw = true } }
+    public var postProcess = PostProcessSettings() { didSet { needsRedraw = true } }
+    public var lastCustomShaderError: String? { shaderPipeline.lastCustomShaderError }
     public private(set) var isUpscaling = false
     private let enhancer = VideoEnhancer()
+    private let shaderPipeline = ShaderPipeline()
+    private var postSrcTex: MTLTexture?
     public var onFrame: ((VideoFrame) -> Void)?
     public private(set) var displayFPS: Double = 0
     public private(set) var displayCallbacks = 0
@@ -215,6 +219,36 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         let letterboxed = rect.width < ds.width - 2 || rect.height < ds.height - 2
         let ambTex = (ambient != .off && letterboxed) ? enhancer.ambientSource(frame, renderer: renderer, cfg: cfg, caps: caps, cb: cb, keep: &keep) : nil
 
+        var postTex: MTLTexture?
+        if postProcess.isActive {
+            let postInput: MTLTexture?
+            if let upTex {
+                postInput = upTex
+            } else {
+                let pw = max(1, Int(rect.width.rounded())), ph = max(1, Int(rect.height.rounded()))
+                if postSrcTex == nil || postSrcTex!.width != pw || postSrcTex!.height != ph || postSrcTex!.pixelFormat != cfg.pixelFormat {
+                    let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: cfg.pixelFormat, width: pw, height: ph, mipmapped: false)
+                    td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
+                    postSrcTex = ctx.device.makeTexture(descriptor: td)
+                }
+                if let srcTex = postSrcTex {
+                    let prp = MTLRenderPassDescriptor()
+                    prp.colorAttachments[0].texture = srcTex
+                    prp.colorAttachments[0].loadAction = .dontCare
+                    prp.colorAttachments[0].storeAction = .store
+                    if let penc = cb.makeRenderCommandEncoder(descriptor: prp) {
+                        do { keep += try renderer.encode(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1)) }
+                        catch { NSLog("post-src render error \(error)") }
+                        penc.endEncoding()
+                    }
+                }
+                postInput = postSrcTex
+            }
+            if let postInput {
+                postTex = shaderPipeline.process(sourceTexture: postInput, targetFormat: cfg.pixelFormat, settings: postProcess, commandBuffer: cb)
+            }
+        }
+
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = drawable.texture
         rp.colorAttachments[0].loadAction = .clear
@@ -222,7 +256,9 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
         if let amb = ambTex { enhancer.drawTexture(amb, encoder: enc, format: cfg.pixelFormat, rect: SIMD4(-1, -1, 1, 1), gain: ambient.intensity) }
-        if let upTex {
+        if let postTex {
+            shaderPipeline.renderToDrawable(texture: postTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect))
+        } else if let upTex {
             enhancer.drawTexture(upTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect), gain: 1)
         } else {
             do { keep += try renderer.encode(frame, encoder: enc, target: cfg, display: caps, rect: ndc(rect)) } catch { NSLog("render error \(error)") }
