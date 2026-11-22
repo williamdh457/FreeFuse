@@ -1,24 +1,88 @@
 import CFFmpeg
 import Foundation
+import simd
 
-/// Single processing window; multiple windows and reserved saturation transforms deliberately fall back to HDR10.
-public struct HDR10PlusMetadata: Sendable {
+/// Single SMPTE 2094-40 processing window.
+public struct HDR10PlusWindow: Sendable {
     public let peak: Double
     public let kneeX: Double
     public let kneeY: Double
     public let anchors: [Double]
+    public let bounds: SIMD4<Float>
+    public let colorSaturationWeight: Float
+    public let overlapProcessOption: Int
+
+    public init(peak: Double, kneeX: Double, kneeY: Double, anchors: [Double],
+                bounds: SIMD4<Float> = SIMD4(0, 0, 1, 1),
+                colorSaturationWeight: Float = 1.0, overlapProcessOption: Int = 0) {
+        self.peak = peak
+        self.kneeX = kneeX
+        self.kneeY = kneeY
+        self.anchors = anchors
+        self.bounds = bounds
+        self.colorSaturationWeight = colorSaturationWeight
+        self.overlapProcessOption = overlapProcessOption
+    }
+}
+
+/// Multi-window SMPTE 2094-40 (HDR10+) dynamic metadata (1–3 processing windows).
+public struct HDR10PlusMetadata: Sendable {
+    public let windows: [HDR10PlusWindow]
+
+    public var peak: Double { windows[0].peak }
+    public var kneeX: Double { windows[0].kneeX }
+    public var kneeY: Double { windows[0].kneeY }
+    public var anchors: [Double] { windows[0].anchors }
+
+    public init(windows: [HDR10PlusWindow]) {
+        self.windows = windows
+    }
 
     init?(_ metadata: AVDynamicHDRPlus) {
-        let window = metadata.params.0
-        guard metadata.num_windows == 1, window.tone_mapping_flag != 0, window.color_saturation_mapping_flag == 0,
-              window.num_bezier_curve_anchors <= 15 else { return nil }
-        peak = max(window.maxscl.0.double, window.maxscl.1.double, window.maxscl.2.double) * 10000
-        kneeX = window.knee_point_x.double; kneeY = window.knee_point_y.double
-        anchors = withUnsafeBytes(of: window.bezier_curve_anchors) { bytes in
-            (0..<Int(window.num_bezier_curve_anchors)).map { bytes.load(fromByteOffset: $0 * MemoryLayout<AVRational>.stride, as: AVRational.self).double }
+        let count = min(3, Int(metadata.num_windows))
+        guard count >= 1 else { return nil }
+        let rawParams = [metadata.params.0, metadata.params.1, metadata.params.2]
+        var parsed: [HDR10PlusWindow] = []
+        for idx in 0..<count {
+            let window = rawParams[idx]
+            guard window.tone_mapping_flag != 0, window.num_bezier_curve_anchors <= 15 else {
+                if idx == 0 { return nil } else { continue }
+            }
+            let peak = max(window.maxscl.0.double, window.maxscl.1.double, window.maxscl.2.double) * 10000
+            let kneeX = window.knee_point_x.double
+            let kneeY = window.knee_point_y.double
+            let anchors = withUnsafeBytes(of: window.bezier_curve_anchors) { bytes in
+                (0..<Int(window.num_bezier_curve_anchors)).map {
+                    bytes.load(fromByteOffset: $0 * MemoryLayout<AVRational>.stride, as: AVRational.self).double
+                }
+            }
+            guard peak > 0, kneeX > 0, kneeX < 1, kneeY > 0, kneeY < 1,
+                  anchors.allSatisfy({ $0 >= 0 && $0 <= 1 }),
+                  zip(anchors, anchors.dropFirst()).allSatisfy({ $0 <= $1 }) else {
+                if idx == 0 { return nil } else { continue }
+            }
+            var x0 = Float(window.window_upper_left_corner_x.double)
+            var y0 = Float(window.window_upper_left_corner_y.double)
+            var x1 = Float(window.window_lower_right_corner_x.double)
+            var y1 = Float(window.window_lower_right_corner_y.double)
+            if x1 <= x0 || y1 <= y0 {
+                if idx == 0 { x0 = 0; y0 = 0; x1 = 1; y1 = 1 } else { continue }
+            }
+            let satWeight: Float = window.color_saturation_mapping_flag != 0
+                ? Float(window.color_saturation_weight.double)
+                : 1.0
+            parsed.append(HDR10PlusWindow(
+                peak: peak,
+                kneeX: kneeX,
+                kneeY: kneeY,
+                anchors: anchors,
+                bounds: SIMD4(x0, y0, x1, y1),
+                colorSaturationWeight: satWeight,
+                overlapProcessOption: Int(window.overlap_process_option.rawValue)
+            ))
         }
-        guard peak > 0, kneeX > 0, kneeX < 1, kneeY > 0, kneeY < 1,
-              anchors.allSatisfy({ $0 >= 0 && $0 <= 1 }), zip(anchors, anchors.dropFirst()).allSatisfy({ $0 <= $1 }) else { return nil }
+        guard !parsed.isEmpty else { return nil }
+        self.windows = parsed
     }
 
     /// De Casteljau evaluation avoids unstable factorial/power coefficients near curve endpoints.

@@ -777,7 +777,11 @@ public final class PlayerEngine: @unchecked Sendable {
             s.sourceFPS = st.frameRate
             s.hdr = presenter.current?.color.hdrLabel ?? st.color.hdrLabel
             if systemVideo != nil { s.hdrOutputStatus = "original-metadata-submitted; display-output-unverified" }
-            else if st.color.dolbyVision?.profile == 7 { s.hdrOutputStatus = "HDR10-base-layer; enhancement-layer-not-reconstructed" }
+            else if st.color.dolbyVision?.profile == 7 {
+                s.hdrOutputStatus = (presenter.current?.elPixelBuffer != nil && renderSettings.dolbyVisionFEL)
+                    ? "Metal-DV-P7-FEL-12bit-reconstruction"
+                    : "Metal-DV-P7-MEL-or-RPU"
+            }
             else if st.color.dolbyVision != nil { s.hdrOutputStatus = renderSettings.hdrEnabled ? "Metal-DV-reconstruction-and-tone-mapping" : "Metal-DV-reconstruction-to-SDR" }
             else { s.hdrOutputStatus = st.color.isHDR && !renderSettings.hdrEnabled ? "Metal-HDR-to-SDR" : "Metal-color-managed" }
         }

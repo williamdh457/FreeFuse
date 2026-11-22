@@ -144,6 +144,7 @@ final class NativeVTDecoder {
     private var generation = 0
     private var rpuParser = DolbyRPUParser()
     private var staticHDR = StaticHDRMetadata()
+    private var elDecoder: DoviELDecoder?
 
     init(demuxer: Demuxer, streamIndex: Int) throws {
         let stream = demuxer.stream(streamIndex).pointee
@@ -166,6 +167,7 @@ final class NativeVTDecoder {
         configuration = par.extradata.map { Data(bytes: $0, count: Int(par.extradata_size)) } ?? Data()
         sourceAnnexB = configuration.first != 1
         if codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC { parameterSets = try VideoBitstream.parameterSets(configuration, hevc: codec == AV_CODEC_ID_HEVC) }
+        if color.dolbyVision?.profile == 7 { elDecoder = DoviELDecoder(blWidth: width, blHeight: height) }
         try create()
     }
     deinit { invalidate() }
@@ -190,10 +192,11 @@ final class NativeVTDecoder {
         condition.lock(); generation += 1; condition.unlock()
         if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
         session = nil
+        elDecoder?.invalidate()
         condition.lock(); pending.removeAll(); ready.removeAll(); condition.broadcast(); condition.unlock()
     }
 
-    func reset() throws { invalidate(); rpuParser.reset(); staticHDR.reset(); failure = nil; try create() }
+    func reset() throws { invalidate(); rpuParser.reset(); staticHDR.reset(); elDecoder?.reset(); failure = nil; try create() }
 
     func submit(_ packet: Packet, serial: Int) throws -> [VideoFrame] {
         var extraSize = 0
@@ -208,6 +211,8 @@ final class NativeVTDecoder {
         if let error { throw error }
         let p = packet.ptr.pointee
         guard let raw = p.data, p.size > 0 else { return [] }
+        let pts = (seconds(p.pts != AV_NOPTS ? p.pts : p.dts, timeBase) ?? 0) - startTime
+        let duration = seconds(p.duration, timeBase).flatMap { $0 > 0 ? $0 : nil } ?? frameDuration
         var data = Data(bytes: raw, count: Int(p.size))
         var preceding: [VideoFrame] = []
         var hdr: HDR10PlusMetadata?
@@ -239,21 +244,29 @@ final class NativeVTDecoder {
             }
             if codec == AV_CODEC_ID_HEVC {
                 hdr = HDR10PlusMetadata.fromHEVC(units)
-                if let dv = color.dolbyVision, dv.profile != 7, let rpu = units.first(where: { (($0.first ?? 0) >> 1) & 63 == 62 }) {
-                    if dv.profile == 8 {
+                if let dv = color.dolbyVision, let rpu = units.first(where: { (($0.first ?? 0) >> 1) & 63 == 62 }) {
+                    if dv.profile == 7 || dv.profile == 8 {
                         do { dovi = try rpuParser.parse(rpu) }
-                        catch { NSLog("FuseCore: DV P8 RPU parse failed, falling back to HDR10/HLG base layer: %@", "\(error)"); dovi = nil }
+                        catch { NSLog("FuseCore: DV P%d RPU parse failed, falling back to base layer: %@", dv.profile, "\(error)"); dovi = nil }
                     } else {
                         dovi = try rpuParser.parse(rpu)
+                    }
+                }
+                if color.dolbyVision?.profile == 7, (dovi?.isFEL == true || units.contains(where: { (($0.first ?? 0) >> 1) & 63 == 63 })) {
+                    let elUnits = units.compactMap { DoviELDecoder.unwrapUNSPEC63($0) }
+                    if !elUnits.isEmpty {
+                        elDecoder?.submit(elUnits: elUnits, pts: pts, duration: duration)
                     }
                 }
                 if color.dolbyVision?.profile == 5 && dovi == nil { throw FFError(code: -1, context: "DV P5 frame has no valid RPU") }
             }
             // Metal owns DV reconstruction, so give VT an ordinary HEVC base-layer description.
-            data = VideoBitstream.lengthPrefixed(units.filter { codec != AV_CODEC_ID_HEVC || (($0.first ?? 0) >> 1) & 63 != 62 })
+            data = VideoBitstream.lengthPrefixed(units.filter {
+                guard codec == AV_CODEC_ID_HEVC else { return true }
+                let naluType = (($0.first ?? 0) >> 1) & 63
+                return naluType != 62 && naluType != 63
+            })
         }
-        let pts = (seconds(p.pts != AV_NOPTS ? p.pts : p.dts, timeBase) ?? 0) - startTime
-        let duration = seconds(p.duration, timeBase).flatMap { $0 > 0 ? $0 : nil } ?? frameDuration
         var block: CMBlockBuffer?
         var result = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: data.count,
             blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: data.count, flags: 0, blockBufferOut: &block)
@@ -289,6 +302,7 @@ final class NativeVTDecoder {
 
     func drain() throws -> [VideoFrame] {
         if let session { VTDecompressionSessionFinishDelayedFrames(session); VTDecompressionSessionWaitForAsynchronousFrames(session) }
+        elDecoder?.waitForPending()
         condition.lock(); let error = failure; condition.unlock()
         if let error { throw error }
         return takeReady(drain: true)
@@ -300,14 +314,15 @@ final class NativeVTDecoder {
         var result: [VideoFrame] = []
         while let first = ready.first, drain || ready.count > reorderDepth {
             if !drain, pending.values.contains(where: { $0 < first.pts }) { break }
-            result.append(ready.removeFirst())
+            let popped = ready.removeFirst()
+            if let el = elDecoder?.takeMatching(pts: popped.pts), let pb = popped.pixelBuffer {
+                result.append(VideoFrame(pixelBuffer: pb, pts: popped.pts, duration: popped.duration, serial: popped.serial,
+                                         color: popped.color, aspect: popped.sampleAspect, rotation: popped.rotation,
+                                         dovi: popped.nativeDovi, hdr: popped.hdr10Plus, elPixelBuffer: el))
+            } else {
+                result.append(popped)
+            }
         }
         return result
     }
-}
-
-public struct DoviRenderMetadata: Sendable {
-    public let shaderBytes: Data
-    public let maximumNits: Double
-    public let minimumNits: Double
 }

@@ -4,6 +4,7 @@ import Foundation
 
 public final class VideoFrame: @unchecked Sendable {
     private let nativeBuffer: CVPixelBuffer?
+    public let elPixelBuffer: CVPixelBuffer?
     public let nativeDovi: DoviRenderMetadata?
     public let frame: Frame?
     public let pts: Double
@@ -24,7 +25,7 @@ public final class VideoFrame: @unchecked Sendable {
     public let isInterlaced: Bool
 
     init(frame: Frame, pts: Double, duration: Double, serial: Int, streamColor: ColorInfo, rotation: Int = 0) {
-        nativeBuffer = nil; nativeDovi = nil
+        nativeBuffer = nil; elPixelBuffer = nil; nativeDovi = nil
         self.frame = frame
         self.pts = pts; self.duration = duration; self.serial = serial
         self.rotation = rotation
@@ -80,8 +81,8 @@ public final class VideoFrame: @unchecked Sendable {
         color = c
     }
 
-    init(pixelBuffer: CVPixelBuffer, pts: Double, duration: Double, serial: Int, color: ColorInfo, aspect: Double, rotation: Int = 0, dovi: DoviRenderMetadata?, hdr: HDR10PlusMetadata? = nil) {
-        nativeBuffer = pixelBuffer; nativeDovi = dovi; frame = nil
+    init(pixelBuffer: CVPixelBuffer, pts: Double, duration: Double, serial: Int, color: ColorInfo, aspect: Double, rotation: Int = 0, dovi: DoviRenderMetadata?, hdr: HDR10PlusMetadata? = nil, elPixelBuffer: CVPixelBuffer? = nil) {
+        nativeBuffer = pixelBuffer; self.elPixelBuffer = elPixelBuffer; nativeDovi = dovi; frame = nil
         self.pts = pts; self.duration = duration; self.serial = serial; self.color = color
         width = CVPixelBufferGetWidth(pixelBuffer); height = CVPixelBufferGetHeight(pixelBuffer)
         sampleAspect = aspect; self.rotation = rotation; pixelFormat = AV_PIX_FMT_VIDEOTOOLBOX; isHardware = true

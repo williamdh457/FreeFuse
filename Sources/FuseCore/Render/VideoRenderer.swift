@@ -61,6 +61,8 @@ public struct RenderSettings: Sendable {
     public var scaling: VideoScaling = .linear
     public var dynamicPeakDetection = false
     public var dolbyVisionEnabled = true
+    public var dolbyVisionFEL = true
+    public var dolbyVisionTrims = true
     public var userRotation: Int = 0
     public var flipHorizontal = false
     public var flipVertical = false
@@ -142,6 +144,24 @@ public final class VideoRenderer: @unchecked Sendable {
         var eq1: SIMD4<Float> = SIMD4(1, 0, 0, 0)
     }
 
+    struct DoviHDR10ExtUniforms {
+        var elParams: SIMD4<Float> = .zero
+        var nlqOffset: SIMD4<Float> = .zero
+        var nlqVdrInMax: SIMD4<Float> = .zero
+        var nlqDzSlope: SIMD4<Float> = .zero
+        var nlqDzThresh: SIMD4<Float> = .zero
+        var trim0: SIMD4<Float> = .zero
+        var trim1: SIMD4<Float> = .zero
+        var trim2: SIMD4<Float> = .zero
+        var hdr10pMeta: SIMD4<Float> = .zero
+        var hdr10pWin1Bounds: SIMD4<Float> = .zero
+        var hdr10pWin1Knee: SIMD4<Float> = .zero
+        var hdr10pWin1Anchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
+        var hdr10pWin2Bounds: SIMD4<Float> = .zero
+        var hdr10pWin2Knee: SIMD4<Float> = .zero
+        var hdr10pWin2Anchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
+    }
+
     public func effectiveRotation(for frame: VideoFrame) -> Int {
         ((frame.rotation + settings.normalizedUserRotation) % 360 + 360) % 360
     }
@@ -156,19 +176,18 @@ public final class VideoRenderer: @unchecked Sendable {
     /// Returns textures that must stay alive until the command buffer completes.
     public func encode(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
                        display: DisplayCapabilities, rect: SIMD4<Float>) throws -> [Any] {
-        guard let (textures, keep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return [] }
+        guard let (textures, baseKeep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return [] }
+        var keep = baseKeep
         let c = frame.color
         let isHDR = c.isHDR && settings.hdrEnabled
         let mode: Int32
         // P5 has no conventional HDR10 base: its IPT reshaping remains mandatory even for SDR output.
         let reconstructDovi = settings.dolbyVisionEnabled || c.dolbyVision?.profile == 5
         let dovi = reconstructDovi ? frame.doviMetadata : nil
-        var doviBytes: Data? = reconstructDovi ? frame.nativeDovi?.shaderBytes : nil
-        var doviPeak: (Double, Double)? = reconstructDovi ? frame.nativeDovi.map { ($0.maximumNits, $0.minimumNits) } : nil
-        if let dovi {
-            let (b, mx, mn) = DoviParams.bytes(from: dovi)
-            doviBytes = b; doviPeak = (DoviParams.frameMaxNits(dovi).map { min($0, mx) } ?? mx, mn)
-        }
+        var doviMeta: DoviRenderMetadata? = reconstructDovi ? frame.nativeDovi : nil
+        if let dovi { doviMeta = DoviParams.renderMetadata(from: dovi) }
+        let doviBytes = doviMeta?.shaderBytes
+        let doviPeak = doviMeta.map { ($0.maximumNits, $0.minimumNits) }
         if doviBytes != nil && c.isHDR { mode = 4 }
         else if !isHDR && target.pixelFormat == .bgra8Unorm { mode = 0 }
         else if c.transfer == .pq || (c.dolbyVision != nil && c.transfer != .hlg) { mode = 1 }
@@ -199,22 +218,69 @@ public final class VideoRenderer: @unchecked Sendable {
             p2: SIMD4(0, settings.scaling == .lanczos ? 1 : 0, 0, 0),
             eq0: SIMD4(min(0.5, max(-0.5, eq.brightness)), min(1.5, max(0.5, eq.contrast)), min(2.0, max(0.0, eq.saturation)), min(2.0, max(0.5, eq.gamma))),
             eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, 0))
+        var ext = DoviHDR10ExtUniforms()
         if let hdr = frame.hdr10Plus, doviBytes == nil {
+            func packAnchors(_ list: [Double]) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
+                let a = list.map(Float.init) + [Float](repeating: 0, count: max(0, 16 - list.count))
+                return (SIMD4(a[0], a[1], a[2], a[3]), SIMD4(a[4], a[5], a[6], a[7]),
+                        SIMD4(a[8], a[9], a[10], a[11]), SIMD4(a[12], a[13], a[14], a[15]))
+            }
             u.hdrKnee = SIMD4(Float(hdr.kneeX), Float(hdr.kneeY), Float(hdr.anchors.count), 1)
-            let anchors = hdr.anchors.map(Float.init) + [Float](repeating: 0, count: 16 - hdr.anchors.count)
-            u.hdrAnchors = (SIMD4(anchors[0], anchors[1], anchors[2], anchors[3]), SIMD4(anchors[4], anchors[5], anchors[6], anchors[7]), SIMD4(anchors[8], anchors[9], anchors[10], anchors[11]), SIMD4(anchors[12], anchors[13], anchors[14], anchors[15]))
+            u.hdrAnchors = packAnchors(hdr.anchors)
+            ext.hdr10pMeta = SIMD4(Float(min(3, hdr.windows.count)), 0, 0, 0)
+            if hdr.windows.count > 1 {
+                let w1 = hdr.windows[1]
+                ext.hdr10pWin1Bounds = w1.bounds
+                ext.hdr10pWin1Knee = SIMD4(Float(w1.kneeX), Float(w1.kneeY), Float(w1.anchors.count), w1.colorSaturationWeight)
+                ext.hdr10pWin1Anchors = packAnchors(w1.anchors)
+            }
+            if hdr.windows.count > 2 {
+                let w2 = hdr.windows[2]
+                ext.hdr10pWin2Bounds = w2.bounds
+                ext.hdr10pWin2Knee = SIMD4(Float(w2.kneeX), Float(w2.kneeY), Float(w2.anchors.count), w2.colorSaturationWeight)
+                ext.hdr10pWin2Anchors = packAnchors(w2.anchors)
+            }
+        }
+        var elTextures: [MTLTexture] = [textures[0], textures[min(1, textures.count - 1)]]
+        if reconstructDovi, doviBytes != nil, settings.dolbyVisionFEL, let elPB = frame.elPixelBuffer,
+           let (elTex, elKeep, elBits, elMsb, _) = hwTextures(elPB), elTex.count >= 2 {
+            let elScale: Float = elBits > 8
+                ? Float(elMsb ? 65535.0 / Double(((1 << elBits) - 1) << (16 - elBits)) : 65535.0 / Double((1 << elBits) - 1))
+                : 1.0
+            ext.elParams = SIMD4(1.0, elScale, 0, 0)
+            if let nlq = doviMeta?.nlq {
+                ext.nlqOffset = SIMD4(nlq.offset, 0)
+                ext.nlqVdrInMax = SIMD4(nlq.vdrInMax, 0)
+                ext.nlqDzSlope = SIMD4(nlq.linearDeadzoneSlope, 0)
+                ext.nlqDzThresh = SIMD4(nlq.linearDeadzoneThreshold, 0)
+            } else {
+                ext.nlqOffset = SIMD4(0.5, 0.5, 0.5, 0)
+                ext.nlqVdrInMax = SIMD4(1.0, 1.0, 1.0, 0)
+            }
+            elTextures = [elTex[0], elTex[1]]
+            keep.append(contentsOf: elKeep)
+        }
+        if reconstructDovi, doviBytes != nil, settings.dolbyVisionTrims,
+           let trims = doviMeta?.trims, !trims.isEmpty,
+           let trim = DoviTrimPass.interpolated(from: trims, targetPeakNits: dstPeak) {
+            ext.trim0 = SIMD4(1.0, trim.slope, trim.offset, trim.power)
+            ext.trim1 = SIMD4(trim.chromaWeight, trim.saturationGain, trim.msWeight, trim.midContrast)
+            ext.trim2 = SIMD4(trim.clipTrim, 0, 0, 0)
         }
         let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
         enc.setRenderPipelineState(pipe)
         var vp = VideoVertexParams(rect: rect, rotation: Int32(effectiveRotation(for: frame)), flipH: settings.flipHorizontal ? 1 : 0, flipV: settings.flipVertical ? 1 : 0)
         enc.setVertexBytes(&vp, length: MemoryLayout<VideoVertexParams>.stride, index: 0)
         for (i, t) in textures.enumerated() { enc.setFragmentTexture(t, index: i) }
+        enc.setFragmentTexture(elTextures[0], index: 3)
+        enc.setFragmentTexture(elTextures[1], index: 4)
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         if let doviBytes {
             doviBytes.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
         } else {
             VideoRenderer.zeroDovi.withUnsafeBytes { enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
         }
+        enc.setFragmentBytes(&ext, length: MemoryLayout<DoviHDR10ExtUniforms>.stride, index: 2)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         return keep
     }

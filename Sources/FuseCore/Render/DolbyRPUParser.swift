@@ -80,6 +80,134 @@ final class DolbyRPUParser {
             } else if let a = value as? [Any] { for v in a { if let peak = dynamicPeak(v) { return peak } } }
             return nil
         }
-        return DoviRenderMetadata(shaderBytes: bytes, maximumNits: min(maximum, dynamicPeak(color) ?? maximum), minimumNits: minimum)
+
+        // L1 (min_pq, max_pq, avg_pq), L2 & L8 trims
+        var l1MinNits = minimum
+        var l1AvgNits = 0.0
+        var l1MaxNits: Double?
+        var trims: [DoviTrimPass] = []
+        var l10Targets: [Int: Double] = [:]
+
+        func normalizeTrim(_ dict: [String: Any], _ key: String) -> Float {
+            guard let n = dict[key] as? NSNumber else { return 0 }
+            let v = n.doubleValue
+            if v < 0 && key == "ms_weight" { return 0 }
+            if floor(v) != v && abs(v) <= 2.0 { return Float(v) }
+            if v > 4095.0 { return Float((v - 32768.0) / 32768.0) }
+            return Float((v - 2048.0) / 2048.0)
+        }
+
+        func collectExtBlocks(_ node: Any?) {
+            if let dict = node as? [String: Any] {
+                if let l10 = dict["Level10"] as? [String: Any],
+                   let idx = (l10["target_display_index"] as? NSNumber)?.intValue,
+                   let pq = (l10["target_max_pq"] as? NSNumber)?.doubleValue, pq > 0 {
+                    l10Targets[idx] = ColorMath.pqEOTF(pq / 4095.0)
+                }
+                for v in dict.values { collectExtBlocks(v) }
+            } else if let arr = node as? [Any] {
+                for v in arr { collectExtBlocks(v) }
+            }
+        }
+        collectExtBlocks(color)
+
+        let l8DefaultNits: [Int: Double] = [0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800]
+        func parseExtBlocks(_ node: Any?) {
+            if let dict = node as? [String: Any] {
+                if let l1 = dict["Level1"] as? [String: Any] {
+                    if let maxPQ = (l1["max_pq"] as? NSNumber)?.doubleValue, maxPQ > 0 { l1MaxNits = ColorMath.pqEOTF(maxPQ / 4095.0) }
+                    if let minPQ = (l1["min_pq"] as? NSNumber)?.doubleValue, minPQ > 0 { l1MinNits = ColorMath.pqEOTF(minPQ / 4095.0) }
+                    if let avgPQ = (l1["avg_pq"] as? NSNumber)?.doubleValue, avgPQ > 0 { l1AvgNits = ColorMath.pqEOTF(avgPQ / 4095.0) }
+                }
+                if let l2 = dict["Level2"] as? [String: Any],
+                   let targetPQ = (l2["target_max_pq"] as? NSNumber)?.doubleValue, targetPQ > 0 {
+                    let targetNits = ColorMath.pqEOTF(targetPQ / 4095.0)
+                    trims.append(DoviTrimPass(
+                        targetPeakNits: targetNits,
+                        slope: normalizeTrim(l2, "trim_slope"),
+                        offset: normalizeTrim(l2, "trim_offset"),
+                        power: normalizeTrim(l2, "trim_power"),
+                        chromaWeight: normalizeTrim(l2, "trim_chroma_weight"),
+                        saturationGain: normalizeTrim(l2, "trim_saturation_gain"),
+                        msWeight: normalizeTrim(l2, "ms_weight")
+                    ))
+                }
+                if let l8 = dict["Level8"] as? [String: Any] {
+                    let idx = (l8["target_display_index"] as? NSNumber)?.intValue ?? 0
+                    let targetNits = (l8["target_max_pq"] as? NSNumber).map { ColorMath.pqEOTF($0.doubleValue / 4095.0) }
+                        ?? l10Targets[idx] ?? l8DefaultNits[idx] ?? 100.0
+                    trims.append(DoviTrimPass(
+                        targetPeakNits: targetNits,
+                        slope: normalizeTrim(l8, "trim_slope"),
+                        offset: normalizeTrim(l8, "trim_offset"),
+                        power: normalizeTrim(l8, "trim_power"),
+                        chromaWeight: normalizeTrim(l8, "trim_chroma_weight"),
+                        saturationGain: normalizeTrim(l8, "trim_saturation_gain"),
+                        msWeight: normalizeTrim(l8, "ms_weight"),
+                        midContrast: normalizeTrim(l8, "target_mid_contrast"),
+                        clipTrim: normalizeTrim(l8, "clip_trim")
+                    ))
+                }
+                for v in dict.values { parseExtBlocks(v) }
+            } else if let arr = node as? [Any] {
+                for v in arr { parseExtBlocks(v) }
+            }
+        }
+        parseExtBlocks(color)
+
+        // NLQ / FEL extraction
+        let disableResidual = (header["disable_residual_flag"] as? Bool) ?? (number(header, "disable_residual_flag") != 0)
+        let elBitDepth = Int(number(header, "el_bit_depth_minus8")) + 8
+        let elMax = Float((1 << max(8, elBitDepth)) - 1)
+        var nlqParams: DoviNLQParams?
+        if let nlqDict = mapping["nlq"] as? [String: Any] {
+            func vec3(_ intKey: String, _ fracKey: String, scale: Double = 1.0) -> SIMD3<Float> {
+                let ints = nlqDict[intKey] as? [NSNumber]
+                let fracs = nlqDict[fracKey] as? [NSNumber]
+                return SIMD3<Float>(
+                    Float(((ints?[safe: 0]?.doubleValue ?? 0) + (fracs?[safe: 0]?.doubleValue ?? 0) / denominator) / scale),
+                    Float(((ints?[safe: 1]?.doubleValue ?? 0) + (fracs?[safe: 1]?.doubleValue ?? 0) / denominator) / scale),
+                    Float(((ints?[safe: 2]?.doubleValue ?? 0) + (fracs?[safe: 2]?.doubleValue ?? 0) / denominator) / scale)
+                )
+            }
+            let offsets = nlqDict["nlq_offset"] as? [NSNumber]
+            let offVec = SIMD3<Float>(
+                Float(offsets?[safe: 0]?.doubleValue ?? 0) / elMax,
+                Float(offsets?[safe: 1]?.doubleValue ?? 0) / elMax,
+                Float(offsets?[safe: 2]?.doubleValue ?? 0) / elMax
+            )
+            nlqParams = DoviNLQParams(
+                enabled: !disableResidual,
+                elBitDepth: elBitDepth,
+                offset: offVec,
+                vdrInMax: vec3("vdr_in_max_int", "vdr_in_max"),
+                linearDeadzoneSlope: vec3("linear_deadzone_slope_int", "linear_deadzone_slope"),
+                linearDeadzoneThreshold: vec3("linear_deadzone_threshold_int", "linear_deadzone_threshold")
+            )
+        } else if let nlqArr = mapping["nlq"] as? [[String: Any]], nlqArr.count == 3 {
+            func comp(_ c: Int, _ intKey: String, _ fracKey: String) -> Float {
+                Float(number(nlqArr[c], intKey) + number(nlqArr[c], fracKey) / denominator)
+            }
+            nlqParams = DoviNLQParams(
+                enabled: !disableResidual,
+                elBitDepth: elBitDepth,
+                offset: SIMD3(Float(number(nlqArr[0], "nlq_offset")) / elMax, Float(number(nlqArr[1], "nlq_offset")) / elMax, Float(number(nlqArr[2], "nlq_offset")) / elMax),
+                vdrInMax: SIMD3(comp(0, "vdr_in_max_int", "vdr_in_max"), comp(1, "vdr_in_max_int", "vdr_in_max"), comp(2, "vdr_in_max_int", "vdr_in_max")),
+                linearDeadzoneSlope: SIMD3(comp(0, "linear_deadzone_slope_int", "linear_deadzone_slope"), comp(1, "linear_deadzone_slope_int", "linear_deadzone_slope"), comp(2, "linear_deadzone_slope_int", "linear_deadzone_slope")),
+                linearDeadzoneThreshold: SIMD3(comp(0, "linear_deadzone_threshold_int", "linear_deadzone_threshold"), comp(1, "linear_deadzone_threshold_int", "linear_deadzone_threshold"), comp(2, "linear_deadzone_threshold_int", "linear_deadzone_threshold"))
+            )
+        }
+        let isFEL = !disableResidual && (nlqParams?.enabled == true)
+        let resolvedMax = min(maximum, l1MaxNits ?? dynamicPeak(color) ?? maximum)
+        return DoviRenderMetadata(
+            shaderBytes: bytes,
+            maximumNits: resolvedMax,
+            minimumNits: minimum,
+            l1MinNits: l1MinNits,
+            l1AvgNits: l1AvgNits,
+            trims: trims,
+            nlq: nlqParams,
+            isFEL: isFEL
+        )
     }
 }

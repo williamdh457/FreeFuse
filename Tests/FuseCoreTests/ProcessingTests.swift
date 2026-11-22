@@ -19,7 +19,8 @@ final class ProcessingTests: XCTestCase {
         XCTAssertEqual(curve.mapped(1), 1, accuracy: 1e-8)
         var previous = 0.0
         for i in 0...1000 { let value = curve.mapped(Double(i) / 1000); XCTAssertGreaterThanOrEqual(value, previous); previous = value }
-        raw.num_windows = 2; XCTAssertNil(HDR10PlusMetadata(raw))
+        raw.num_windows = 0; XCTAssertNil(HDR10PlusMetadata(raw))
+        raw.num_windows = 1; raw.params.0.tone_mapping_flag = 0; XCTAssertNil(HDR10PlusMetadata(raw))
     }
     func testPCMAmplificationUsesLimiterWithoutTimingDrift() throws {
         let processor = PCMProcessor()

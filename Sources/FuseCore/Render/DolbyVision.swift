@@ -2,7 +2,108 @@ import CFFmpeg
 import Foundation
 import simd
 
-/// GPU parameter block for Dolby Vision RPU reconstruction (profiles 5 / 8.x, single layer).
+/// Per-target-display Dolby Vision L2/L8 trim parameters (normalized, 0 = neutral).
+public struct DoviTrimPass: Equatable, Sendable {
+    public let targetPeakNits: Double
+    public let slope: Float
+    public let offset: Float
+    public let power: Float
+    public let chromaWeight: Float
+    public let saturationGain: Float
+    public let msWeight: Float
+    public let midContrast: Float
+    public let clipTrim: Float
+
+    public init(targetPeakNits: Double, slope: Float = 0, offset: Float = 0, power: Float = 0,
+                chromaWeight: Float = 0, saturationGain: Float = 0, msWeight: Float = 0,
+                midContrast: Float = 0, clipTrim: Float = 0) {
+        self.targetPeakNits = targetPeakNits
+        self.slope = slope
+        self.offset = offset
+        self.power = power
+        self.chromaWeight = chromaWeight
+        self.saturationGain = saturationGain
+        self.msWeight = msWeight
+        self.midContrast = midContrast
+        self.clipTrim = clipTrim
+    }
+
+    /// PQ-domain linear interpolation across trim levels sorted by `targetPeakNits`.
+    public static func interpolated(from trims: [DoviTrimPass], targetPeakNits: Double) -> DoviTrimPass? {
+        guard !trims.isEmpty else { return nil }
+        let sorted = trims.sorted { $0.targetPeakNits < $1.targetPeakNits }
+        if targetPeakNits <= sorted[0].targetPeakNits { return sorted[0] }
+        if targetPeakNits >= sorted[sorted.count - 1].targetPeakNits { return sorted[sorted.count - 1] }
+        for i in 0..<(sorted.count - 1) {
+            let lo = sorted[i], hi = sorted[i + 1]
+            if targetPeakNits >= lo.targetPeakNits && targetPeakNits <= hi.targetPeakNits {
+                let pqLo = ColorMath.pqOETF(lo.targetPeakNits)
+                let pqHi = ColorMath.pqOETF(hi.targetPeakNits)
+                let pqT = ColorMath.pqOETF(targetPeakNits)
+                let t = Float(max(0, min(1, (pqT - pqLo) / max(1e-9, pqHi - pqLo))))
+                func lerp(_ a: Float, _ b: Float) -> Float { a + (b - a) * t }
+                return DoviTrimPass(
+                    targetPeakNits: targetPeakNits,
+                    slope: lerp(lo.slope, hi.slope),
+                    offset: lerp(lo.offset, hi.offset),
+                    power: lerp(lo.power, hi.power),
+                    chromaWeight: lerp(lo.chromaWeight, hi.chromaWeight),
+                    saturationGain: lerp(lo.saturationGain, hi.saturationGain),
+                    msWeight: lerp(lo.msWeight, hi.msWeight),
+                    midContrast: lerp(lo.midContrast, hi.midContrast),
+                    clipTrim: lerp(lo.clipTrim, hi.clipTrim)
+                )
+            }
+        }
+        return sorted.last
+    }
+}
+
+/// Non-linear inverse quantization parameters for Profile 7 FEL enhancement layer reconstruction.
+public struct DoviNLQParams: Equatable, Sendable {
+    public let enabled: Bool
+    public let elBitDepth: Int
+    public let offset: SIMD3<Float>
+    public let vdrInMax: SIMD3<Float>
+    public let linearDeadzoneSlope: SIMD3<Float>
+    public let linearDeadzoneThreshold: SIMD3<Float>
+
+    public init(enabled: Bool, elBitDepth: Int = 10, offset: SIMD3<Float>, vdrInMax: SIMD3<Float>,
+                linearDeadzoneSlope: SIMD3<Float> = .zero, linearDeadzoneThreshold: SIMD3<Float> = .zero) {
+        self.enabled = enabled
+        self.elBitDepth = elBitDepth
+        self.offset = offset
+        self.vdrInMax = vdrInMax
+        self.linearDeadzoneSlope = linearDeadzoneSlope
+        self.linearDeadzoneThreshold = linearDeadzoneThreshold
+    }
+}
+
+public struct DoviRenderMetadata: Sendable {
+    public let shaderBytes: Data
+    public let maximumNits: Double
+    public let minimumNits: Double
+    public let l1MinNits: Double
+    public let l1AvgNits: Double
+    public let trims: [DoviTrimPass]
+    public let nlq: DoviNLQParams?
+    public let isFEL: Bool
+
+    public init(shaderBytes: Data, maximumNits: Double, minimumNits: Double,
+                l1MinNits: Double = 0, l1AvgNits: Double = 0,
+                trims: [DoviTrimPass] = [], nlq: DoviNLQParams? = nil, isFEL: Bool = false) {
+        self.shaderBytes = shaderBytes
+        self.maximumNits = maximumNits
+        self.minimumNits = minimumNits
+        self.l1MinNits = l1MinNits
+        self.l1AvgNits = l1AvgNits
+        self.trims = trims
+        self.nlq = nlq
+        self.isFEL = isFEL
+    }
+}
+
+/// GPU parameter block for Dolby Vision RPU reconstruction (profiles 5 / 7 / 8.x).
 /// Layout must match `DoviParams` in video.metal (all float4-aligned, < 4 KB for setFragmentBytes).
 struct DoviComponent {
     var pivots: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero)   // up to 9 pivots (normalised)
@@ -104,5 +205,92 @@ struct DoviParams {
         guard let l1 = av_dovi_find_level(md, 1) else { return nil }
         let maxPQ = l1.pointee.l1.max_pq
         return maxPQ > 0 ? ColorMath.pqEOTF(Double(maxPQ) / 4095) : nil
+    }
+
+    /// Extract full `DoviRenderMetadata` (shader bytes, L1 min/avg/max, L2/L8 trims, and NLQ/FEL info) from FFmpeg `AVDOVIMetadata`.
+    static func renderMetadata(from md: UnsafePointer<AVDOVIMetadata>) -> DoviRenderMetadata {
+        let (shaderBytes, staticMax, staticMin) = bytes(from: md)
+        let hdr = av_dovi_get_header(md).pointee
+        let map = av_dovi_get_mapping(md).pointee
+        let denom = pow(2.0, Double(hdr.coef_log2_denom))
+
+        var l1Max: Double?
+        var l1Min = staticMin
+        var l1Avg = 0.0
+        if let l1 = av_dovi_find_level(md, 1) {
+            if l1.pointee.l1.max_pq > 0 { l1Max = ColorMath.pqEOTF(Double(l1.pointee.l1.max_pq) / 4095.0) }
+            if l1.pointee.l1.min_pq > 0 { l1Min = ColorMath.pqEOTF(Double(l1.pointee.l1.min_pq) / 4095.0) }
+            if l1.pointee.l1.avg_pq > 0 { l1Avg = ColorMath.pqEOTF(Double(l1.pointee.l1.avg_pq) / 4095.0) }
+        }
+
+        func norm12(_ v: UInt16) -> Float { Float((Double(v) - 2048.0) / 2048.0) }
+        func normMS(_ v: Int16) -> Float { v < 0 ? 0 : Float((Double(v) - 2048.0) / 2048.0) }
+        // Standard Dolby Vision target_display_index -> peak nits mapping when L10 is absent
+        let l8DefaultNits: [UInt8: Double] = [0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800]
+        var l10Targets: [UInt8: Double] = [:]
+        var trims: [DoviTrimPass] = []
+        let count = Int(md.pointee.num_ext_blocks)
+        for i in 0..<count {
+            let ext = av_dovi_get_ext(md, Int32(i)).pointee
+            if ext.level == 10 && ext.l10.target_max_pq > 0 {
+                l10Targets[ext.l10.target_display_index] = ColorMath.pqEOTF(Double(ext.l10.target_max_pq) / 4095.0)
+            }
+        }
+        for i in 0..<count {
+            let ext = av_dovi_get_ext(md, Int32(i)).pointee
+            if ext.level == 2 {
+                let targetNits = ColorMath.pqEOTF(Double(ext.l2.target_max_pq) / 4095.0)
+                if targetNits > 0 {
+                    trims.append(DoviTrimPass(
+                        targetPeakNits: targetNits,
+                        slope: norm12(ext.l2.trim_slope),
+                        offset: norm12(ext.l2.trim_offset),
+                        power: norm12(ext.l2.trim_power),
+                        chromaWeight: norm12(ext.l2.trim_chroma_weight),
+                        saturationGain: norm12(ext.l2.trim_saturation_gain),
+                        msWeight: normMS(ext.l2.ms_weight)
+                    ))
+                }
+            } else if ext.level == 8 {
+                let targetNits = l10Targets[ext.l8.target_display_index] ?? l8DefaultNits[ext.l8.target_display_index] ?? 100.0
+                trims.append(DoviTrimPass(
+                    targetPeakNits: targetNits,
+                    slope: norm12(ext.l8.trim_slope),
+                    offset: norm12(ext.l8.trim_offset),
+                    power: norm12(ext.l8.trim_power),
+                    chromaWeight: norm12(ext.l8.trim_chroma_weight),
+                    saturationGain: norm12(ext.l8.trim_saturation_gain),
+                    msWeight: norm12(ext.l8.ms_weight),
+                    midContrast: norm12(ext.l8.target_mid_contrast),
+                    clipTrim: norm12(ext.l8.clip_trim)
+                ))
+            }
+        }
+
+        let isFEL = hdr.disable_residual_flag == 0 && map.nlq_method_idc == AV_DOVI_NLQ_LINEAR_DZ
+        var nlqParams: DoviNLQParams?
+        if isFEL {
+            let elBits = Int(hdr.el_bit_depth)
+            let elMax = Float((1 << max(8, elBits)) - 1)
+            let n0 = map.nlq.0, n1 = map.nlq.1, n2 = map.nlq.2
+            nlqParams = DoviNLQParams(
+                enabled: true,
+                elBitDepth: elBits,
+                offset: SIMD3<Float>(Float(n0.nlq_offset) / elMax, Float(n1.nlq_offset) / elMax, Float(n2.nlq_offset) / elMax),
+                vdrInMax: SIMD3<Float>(Float(Double(n0.vdr_in_max) / denom), Float(Double(n1.vdr_in_max) / denom), Float(Double(n2.vdr_in_max) / denom)),
+                linearDeadzoneSlope: SIMD3<Float>(Float(Double(n0.linear_deadzone_slope) / denom), Float(Double(n1.linear_deadzone_slope) / denom), Float(Double(n2.linear_deadzone_slope) / denom)),
+                linearDeadzoneThreshold: SIMD3<Float>(Float(Double(n0.linear_deadzone_threshold) / denom), Float(Double(n1.linear_deadzone_threshold) / denom), Float(Double(n2.linear_deadzone_threshold) / denom))
+            )
+        }
+        return DoviRenderMetadata(
+            shaderBytes: shaderBytes,
+            maximumNits: l1Max.map { min($0, staticMax) } ?? staticMax,
+            minimumNits: staticMin,
+            l1MinNits: l1Min,
+            l1AvgNits: l1Avg,
+            trims: trims,
+            nlq: nlqParams,
+            isFEL: isFEL
+        )
     }
 }
