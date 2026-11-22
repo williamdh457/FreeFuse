@@ -127,7 +127,11 @@ struct CloudShareForm: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button { stop(); back() } label: { Image(systemName: "chevron.left") }
+                if existingID != nil {
+                    Button("关闭") { stop(); back() }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button { stop(); back() } label: { Image(systemName: "chevron.left") }
+                }
                 Spacer(); Text(provider.displayName).font(.headline); Spacer()
             }.padding(18)
             Form {

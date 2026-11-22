@@ -71,7 +71,7 @@ public enum PlaybackPolicy {
 
     public static func video(preference: RenderPreference, codec: String, color: ColorInfo, output: VideoOutputCapabilities,
                              hardwareAllowed: Bool, needsComposition: Bool, interlaced: Bool = false,
-                             dolbyVisionEnabled: Bool = true, hdrEnabled: Bool = true) -> VideoRouteDecision {
+                             rotation: Int = 0, dolbyVisionEnabled: Bool = true, hdrEnabled: Bool = true) -> VideoRouteDecision {
         if !hardwareAllowed { return .init(path: .metal, reason: "software-decoding-requested") }
         if needsComposition { return .init(path: .metal, reason: "custom-composition-required") }
         if preference == .metal { return .init(path: .metal, reason: "metal-requested") }
@@ -85,6 +85,7 @@ public enum PlaybackPolicy {
         if preference == .system { return .init(path: .system, reason: "system-requested-preflight-required") }
         guard codec == "hevc" else { return .init(path: .metal, reason: "system-layer-hevc-only") }
         if interlaced { return .init(path: .metal, reason: "interlaced-source-metal") }
+        if rotation != 0 { return .init(path: .metal, reason: "rotated-source-metal") }
         guard output.systemLayerAvailable else { return .init(path: .metal, reason: "system-display-host-unavailable") }
         guard output.hevcHardwareDecode else { return .init(path: .metal, reason: "no-hevc-hardware-decoder") }
         guard output.supportsHDR else { return .init(path: .metal, reason: "display-without-hdr-metal-tonemap") }

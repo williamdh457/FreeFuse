@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import FreeFuseBackend
 import FuseCore
 import MediaSources
@@ -14,8 +13,6 @@ final class QuickPlayback: PlayerHost {
 
     private(set) var players: [PlayerController] = []
     private(set) var music: MusicPlayerController?
-    private var resized: Set<ObjectIdentifier> = []
-    private var observers: [ObjectIdentifier: AnyCancellable] = [:]
     private var cachedPrefs: Preferences?
     /// Something was opened during launch (so the library window is not shown).
     private(set) var hasOpened = false
@@ -64,15 +61,9 @@ final class QuickPlayback: PlayerHost {
             existing.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return
         }
         let c = PlayerController(host: self)
-        c.window.setFrameAutosaveName("")
         if let last = players.last?.window.frame { c.window.setFrameOrigin(NSPoint(x: last.minX + 28, y: last.minY - 28)) }
         else { c.window.setContentSize(NSSize(width: 960, height: 540)); c.window.center() }
         players.append(c)
-        let id = ObjectIdentifier(c)
-        observers[id] = c.$mediaInfo.compactMap { $0 }.first().sink { [weak self, weak c] info in
-            guard let self, let c else { return }
-            self.fitWindow(c, to: info)
-        }
         c.open(.url(url), start: nil, queue: queue.map { .url($0) }, history: history.map { .url($0) })
         LaunchMetrics.mark("quick-video-window")
     }
@@ -82,24 +73,6 @@ final class QuickPlayback: PlayerHost {
         music = m
         m.open(url, history: history, queue: queue)
         LaunchMetrics.mark("quick-music-window")
-    }
-
-    /// Resizes a new window to the video's shape (≤ 75% of the screen), like IINA. Only for the first file.
-    private func fitWindow(_ c: PlayerController, to info: MediaInfo) {
-        guard let v = info.videoStreams.first, v.width > 0, v.height > 0, !c.isFullScreen,
-              let screen = c.window.screen ?? NSScreen.main else { return }
-        let area = screen.visibleFrame
-        var size = NSSize(width: Double(v.width), height: Double(v.height))
-        // Retina: a 1080p file fits in 1920×1080 points only on large displays; scale to the visible area.
-        let scale = min(1, area.width * 0.75 / size.width, area.height * 0.75 / size.height)
-        size = NSSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-        size.width = max(size.width, c.window.minSize.width); size.height = max(size.height, c.window.minSize.height)
-        let old = c.window.frame
-        var frame = c.window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-        frame.origin = NSPoint(x: old.midX - frame.width / 2, y: old.midY - frame.height / 2)
-        frame.origin.x = min(max(frame.minX, area.minX), area.maxX - frame.width)
-        frame.origin.y = min(max(frame.minY, area.minY), area.maxY - frame.height)
-        c.window.setFrame(frame, display: true, animate: false)
     }
 
     // MARK: Folder helpers
@@ -201,7 +174,6 @@ final class QuickPlayback: PlayerHost {
 
     func playerDidClose(_ player: PlayerController) {
         players.removeAll { $0 === player }
-        observers[ObjectIdentifier(player)] = nil
     }
 
     func musicDidClose() { music = nil }

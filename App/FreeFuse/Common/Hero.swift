@@ -29,6 +29,7 @@ struct PrePlayHero<Buttons: View>: View {
     var playTitle: String = "播放"
     var playDetail: String? = nil
     var progress: Double? = nil
+    var playDisabled = false
     var spoiler = false
     var restart: (() -> Void)? = nil
     let play: () -> Void
@@ -50,10 +51,10 @@ struct PrePlayHero<Buttons: View>: View {
             HStack(alignment: .bottom, spacing: 40) {
                 VStack(alignment: .center, spacing: 14) {
                     HeroTitle(title: title, logo: logo)
-                    PlayCapsule(title: playTitle, detail: playDetail, progress: progress, restart: restart, action: play)
+                    PlayCapsule(title: playTitle, detail: playDetail, progress: progress, disabled: playDisabled, restart: restart, action: play)
                     HStack(spacing: 8) { buttons }
                 }
-                .frame(width: 280)
+                .frame(width: 304)
 
                 VStack(alignment: .leading, spacing: 9) {
                     if let heading, !heading.isEmpty {
@@ -79,7 +80,7 @@ struct PrePlayHero<Buttons: View>: View {
             }
             .padding(.horizontal, 44).padding(.bottom, 26)
         }
-        .containerRelativeFrame(.vertical) { h, _ in min(max(h - 40, 460), 900) }
+        .containerRelativeFrame(.vertical) { h, _ in min(max(h * 0.62, 420), 620) }
         .clipped()
     }
 }
@@ -109,8 +110,8 @@ struct HeroTitle: View {
         Group {
             if let image {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 280, maxHeight: 120)
-                    .shadow(color: .black.opacity(0.35), radius: 10, y: 2)
+                    .frame(maxWidth: 304, maxHeight: 120)
+                    .shadow(color: .black.opacity(0.45), radius: 10, y: 2)
                     .accessibilityLabel(title)
             } else {
                 Text(title)
@@ -118,7 +119,7 @@ struct HeroTitle: View {
                     .tracking(-0.8)
                     .foregroundStyle(.white)
                     .lineLimit(2).minimumScaleFactor(0.5)
-                    .shadow(color: .black.opacity(0.45), radius: 10, y: 2)
+                    .shadow(color: .black.opacity(0.55), radius: 12, y: 2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -133,16 +134,21 @@ struct HeroTitle: View {
 struct HeroFade: View {
     var body: some View {
         let bg = Color(nsColor: .windowBackgroundColor)
-        LinearGradient(stops: [
-            .init(color: .clear, location: 0.0),
-            .init(color: .clear, location: 0.42),
-            .init(color: bg.opacity(0.55), location: 0.66),
-            .init(color: bg.opacity(0.92), location: 0.84),
-            .init(color: bg, location: 1.0),
-        ], startPoint: .top, endPoint: .bottom)
-        // Keeps the white title readable on bright artwork.
-        LinearGradient(colors: [.black.opacity(0.28), .clear], startPoint: .bottomLeading, endPoint: .center)
-            .blendMode(.multiply)
+        ZStack {
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .clear, location: 0.42),
+                .init(color: bg.opacity(0.55), location: 0.66),
+                .init(color: bg.opacity(0.92), location: 0.84),
+                .init(color: bg, location: 1.0),
+            ], startPoint: .top, endPoint: .bottom)
+            // Keeps the white title and logo readable on bright artwork and in light mode.
+            LinearGradient(stops: [
+                .init(color: .black.opacity(0.52), location: 0.0),
+                .init(color: .black.opacity(0.24), location: 0.45),
+                .init(color: .clear, location: 0.85),
+            ], startPoint: .bottomLeading, endPoint: .topTrailing)
+        }
     }
 }
 
@@ -178,6 +184,7 @@ struct PlayCapsule: View {
     let title: String
     var detail: String? = nil
     var progress: Double?
+    var disabled = false
     var restart: (() -> Void)? = nil
     let action: () -> Void
     @State private var hover = false
@@ -193,17 +200,19 @@ struct PlayCapsule: View {
                 }
                 .clipShape(Capsule())
                 HStack(spacing: 6) {
-                    if detail == nil { Image(systemName: "play.fill").font(.system(size: 14, weight: .bold)) }
-                    Text(title).font(.system(size: 16, weight: .semibold))
-                    if let detail { Text(detail).font(.system(size: 16, weight: .regular).monospacedDigit()) }
+                    if detail == nil && !disabled { Image(systemName: "play.fill").font(.system(size: 14, weight: .bold)) }
+                    Text(title).font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.75)
+                    if let detail { Text(detail).font(.system(size: 16, weight: .regular).monospacedDigit()).lineLimit(1) }
                 }
+                .padding(.horizontal, 14)
                 .foregroundStyle(.black)
                 Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
             }
             .frame(height: 50)
             .background(.ultraThinMaterial, in: Capsule())
-            .shadow(color: .black.opacity(hover ? 0.22 : 0.12), radius: hover ? 10 : 5, y: 2)
-            .scaleEffect(hover ? 1.015 : 1)
+            .opacity(disabled ? 0.65 : 1)
+            .shadow(color: .black.opacity(hover && !disabled ? 0.22 : 0.12), radius: hover && !disabled ? 10 : 5, y: 2)
+            .scaleEffect(hover && !disabled ? 1.015 : 1)
             .animation(.easeOut(duration: 0.15), value: hover)
             .contentShape(Capsule())
         }
@@ -230,7 +239,7 @@ struct CircleButton: View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(active ? Theme.accent : Color.black.opacity(0.82))
-                .frame(width: 48, height: 48)
+                .frame(width: 44, height: 44)
                 .background(GlassCircle(hover: hover && enabled))
                 .contentShape(Circle())
         }
@@ -259,15 +268,18 @@ struct GlassCircle: View {
 struct CircleMenu<Content: View>: View {
     let symbol: String
     let help: String
+    var active = false
     @ViewBuilder var content: Content
     @State private var hover = false
     var body: some View {
         Menu { content } label: {
-            Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).foregroundStyle(Color.black.opacity(0.82))
+            Image(systemName: symbol).font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(active ? Theme.accent : Color.black.opacity(0.82))
+                .frame(width: 44, height: 44)
+                .background(GlassCircle(hover: hover))
+                .contentShape(Circle())
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .frame(width: 48, height: 48)
-        .background(GlassCircle(hover: hover))
         .onHover { hover = $0 }
         .help(help)
     }
@@ -345,20 +357,22 @@ struct PillPicker<T: Hashable>: View {
     let options: [(T, String)]
     @Binding var selection: T?
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.0) { value, label in
-                let on = selection == value
-                Button { withAnimation(.easeOut(duration: 0.15)) { selection = value } } label: {
-                    Text(label).font(.system(size: 13, weight: on ? .semibold : .regular))
-                        .padding(.horizontal, 14).padding(.vertical, 5)
-                        .background { if on { Capsule().fill(Color(nsColor: .controlBackgroundColor)).shadow(color: .black.opacity(0.12), radius: 2, y: 1) } }
-                        .foregroundStyle(on ? .primary : .secondary)
-                        .contentShape(Capsule())
-                }.buttonStyle(.plain)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                ForEach(options, id: \.0) { value, label in
+                    let on = selection == value
+                    Button { withAnimation(.easeOut(duration: 0.15)) { selection = value } } label: {
+                        Text(label).font(.system(size: 13, weight: on ? .semibold : .regular))
+                            .padding(.horizontal, 14).padding(.vertical, 5)
+                            .background { if on { Capsule().fill(Color(nsColor: .controlBackgroundColor)).shadow(color: .black.opacity(0.12), radius: 2, y: 1) } }
+                            .foregroundStyle(on ? .primary : .secondary)
+                            .contentShape(Capsule())
+                    }.buttonStyle(.plain)
+                }
             }
+            .padding(3)
+            .background(Color.primary.opacity(0.07), in: Capsule())
         }
-        .padding(3)
-        .background(Color.primary.opacity(0.07), in: Capsule())
     }
 }
 

@@ -123,13 +123,22 @@ struct PlaylistsView: View {
             } else if summaries.isEmpty {
                 emptyState
             } else {
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
-                    ForEach(summaries) { summary in PlaylistCard(summary: summary) }
-                    NewPlaylistCard()
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("我的播放列表").font(.system(size: 22, weight: .bold))
+                        Spacer()
+                        Text("\(summaries.count) 个").font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, Theme.pagePadding)
+                    .padding(.top, 24)
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 20) {
+                        ForEach(summaries) { summary in PlaylistCard(summary: summary) }
+                        NewPlaylistCard()
+                    }
+                    .padding(.horizontal, Theme.pagePadding)
+                    .padding(.top, 14)
+                    .padding(.bottom, 30)
                 }
-                .padding(.horizontal, Theme.pagePadding)
-                .padding(.top, 20)
-                .padding(.bottom, 30)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -278,6 +287,20 @@ private struct PlaylistPosterFan: View {
             let spread = width * (items.count <= 1 ? 0 : 0.16)
             let center = (CGFloat(items.count) - 1) / 2
             ZStack {
+                // A one-show playlist still reads as a stack of artwork, not a lonely poster.
+                if items.count == 1, let only = items.first {
+                    ForEach([-1.0, 1.0], id: \.self) { direction in
+                        ArtworkImage(source: only, placeholderSymbol: "film")
+                            .frame(width: posterWidth, height: posterHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(.white.opacity(0.10), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.3), radius: 6, y: 3)
+                            .rotationEffect(.degrees(direction * 5))
+                            .offset(x: direction * 7, y: 4)
+                            .opacity(0.62)
+                    }
+                }
                 ForEach(Array(items.enumerated()), id: \.offset) { index, source in
                     let offset = CGFloat(index) - center
                     ArtworkImage(source: source, placeholderSymbol: "film")
@@ -428,7 +451,8 @@ struct PlaylistDetailView: View {
                 playTitle: !playable ? "不可用" : resuming ? "继续播放" : "播放全部",
                 playDetail: resumeDetail,
                 progress: heroProgress,
-                spoiler: model.prefs.hideSpoilers && resuming,
+                playDisabled: !playable,
+                spoiler: model.prefs.hideSpoilers && !featured.isWatched && !resuming,
                 restart: restart,
                 play: {
                     if playable {
@@ -479,7 +503,10 @@ struct PlaylistDetailView: View {
             let name = entry.seriesTitle ?? entry.rowTitle
             return seen.insert(name).inserted ? name : nil
         }.prefix(5)
-        guard !names.isEmpty else { return nil }
+        guard let first = names.first else { return nil }
+        if names.count == 1, entries.count > 1 {
+            return "包含 \(first) 的 \(entries.count) 项"
+        }
         let more = entries.count > names.count ? " 等 \(entries.count) 项" : ""
         return "包含 " + names.joined(separator: "、") + more
     }
@@ -530,6 +557,12 @@ struct PlaylistDetailView: View {
         .padding(.horizontal, 44)
         .padding(.top, 26)
         .padding(.bottom, 40)
+        .onHover { _ in
+            if dragging != nil {
+                dragging = nil
+                dragOrigin = nil
+            }
+        }
     }
 
     // MARK: Empty / missing
@@ -784,12 +817,18 @@ private struct PlaylistDropDelegate: DropDelegate {
         }
     }
 
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
     func performDrop(info: DropInfo) -> Bool {
+        defer {
+            self.dragging = nil
+            self.dragOrigin = nil
+        }
         guard let dragging, let origin = dragOrigin,
               let final = entries.firstIndex(where: { $0.id == dragging.id }) else { return false }
         onDrop(origin, final)
-        self.dragging = nil
-        self.dragOrigin = nil
         return true
     }
 }

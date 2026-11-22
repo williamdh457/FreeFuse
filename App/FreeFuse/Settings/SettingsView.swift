@@ -227,7 +227,7 @@ private struct PlaybackSettings: View {
                 Picker("后退", selection: $model.prefs.backwardSkip) { ForEach([5.0, 10, 15, 30, 45, 60], id: \.self) { Text("\(Int($0)) 秒").tag($0) } }
                 Toggle("连续播放", isOn: $model.prefs.continuousPlay)
                 Picker("继续播放", selection: $model.prefs.resumeMode) { ForEach(ResumeMode.allCases, id: \.self) { Text($0.title).tag($0) } }
-                Picker("流媒体缓存", selection: $model.prefs.streamingCache) {
+                Picker("流媒体缓存（重开播放生效）", selection: $model.prefs.streamingCache) {
                     Text("自动").tag("automatic"); Text("有限").tag("limited"); Text("仅内存").tag("memoryOnly"); Text("旧版").tag("legacy")
                 }
                 Picker("默认速度", selection: $model.prefs.defaultSpeed) { ForEach([0.75, 1, 1.25, 1.5, 2], id: \.self) { Text(String(format: "%.2g×", $0)).tag($0) } }
@@ -249,6 +249,8 @@ private struct PlaybackSettings: View {
                 Picker("去隔行", selection: $model.prefs.deinterlace) { ForEach(DeinterlaceMode.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) } }
                 Toggle("硬件解码", isOn: $model.prefs.hardwareDecoding)
                 Toggle("全屏时黑屏其他显示器", isOn: $model.prefs.blankOtherDisplays)
+                Toggle("全屏时右上角显示时间与电量", isOn: $model.prefs.showFullScreenStatus)
+                Toggle("播放结束后自动退出全屏", isOn: $model.prefs.exitFullScreenOnEnd)
                 Picker("显示播放统计", selection: $model.prefs.hud) { Text("关").tag(HUDMode.off); Text("简单").tag(HUDMode.simple); Text("完整").tag(HUDMode.full) }
             }
             Section("服务器转码（Emby / Jellyfin / Plex）") {
@@ -289,6 +291,7 @@ private struct AudioSettings: View {
             Picker("音量增强", selection: $model.prefs.volumeBoost) { ForEach([1.0, 1.5, 2, 2.5, 3], id: \.self) { Text("最高 \(Int($0 * 100))%").tag($0) } }
             Picker("缩混音量", selection: $model.prefs.downmixVolume) { Text("原始").tag("original"); Text("标准化").tag("normalized") }
             Toggle("缩混时包含 LFE", isOn: $model.prefs.lfeInDownmix)
+            Toggle("夜间模式（压缩动态范围，降低爆炸声并突出对白）", isOn: $model.prefs.nightMode)
             Toggle("杜比全景声（Atmos）", isOn: $model.prefs.dolbyAtmos)
             Toggle("音频直通（AC3/E-AC3 至支持的设备）", isOn: $model.prefs.audioPassthrough)
             Text("直通取决于当前输出设备的格式能力；不可用时自动解码为 PCM。").font(.caption).foregroundStyle(.secondary)
@@ -414,20 +417,6 @@ struct PasscodePrompt: View {
     }
     private func check() {
         if code == ParentalLock.passcode { onUnlock() } else { wrong = true; code = "" }
-    }
-}
-
-private struct SecretField: View {
-    let title: String
-    let account: String
-    @State private var value = ""
-    @State private var saved = false
-    var body: some View {
-        HStack {
-            SecureField(saved ? "\(title)（已保存）" : title, text: $value)
-            Button("保存") { Secrets.set(account, value); saved = !value.isEmpty; value = "" }.disabled(value.isEmpty)
-        }
-        .onAppear { saved = Secrets.get(account) != nil }
     }
 }
 

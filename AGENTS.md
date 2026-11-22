@@ -301,3 +301,13 @@ Claude 会话日志目录：/Users/wang/.claude/projects/-Users-wang-Desktop-fre
 - App：`FolderView` 点视频改为 `AppModel.openEntryPage`，命中推 `.movie` / `.episode` 页面（介绍页里的播放按钮才开始，单集页会续排队后续集）；未入库、未扫描、花絮推新 `Page.fileEntry` → `FileEntryView`（解析文件名、文件信息、播放；entry 播放不记进度）。右键菜单保留“播放”直接播；行尾图标由 `play.fill` 改为 `chevron.right`。
 - 侧栏底栏：设置齿轮 16pt、加号 17pt（原约 13pt），26×24 命中区，边距 10。
 - 验证：新增 `testBrowsedFileResolvesToItsLibraryItem`（电影根目录、子目录、路径回退、未知文件、临时 S01E01 剧集）通过；`swift test --filter BackendTests` 22 项、2 项按设计跳过、0 失败（31.4 秒）；Mac App Debug 构建通过。CUA 服务不可用、无截屏权限，未做界面点测。
+
+## TV 电影封面滚动（2026-11-20）
+
+- 用户要求电影封面像 iPod Cover Flow：遥控左右加速滚动、松手吸附、封面形状可海报/方形、上方来源胶囊可选单个来源或“全部来源”。
+- 物理在 `App/FreeFuse/TV/CoverFlow.swift` 的 `TVCoverFlow`：每按一次=1 格；250–320ms 内连按按 2×/4×/8× 加速；速度上限 42、摩擦 5、回弹 0.18、吸附 16；静止 0.10s 后吸附到最近封面；`onCenter` 同步详情标题/背景。`TVMode.select(tab:)` 同步把焦点放到来源行，避免打开时焦点错位。
+- 几何参考 iCarousel（nicklockwood，MIT）的 `iCarouselTypeCoverFlow`：`x = (clamp(offset)*0.45 + offset*0.25)*itemWidth`、`z = -abs(clamp)*0.5*itemWidth`、`angle = -clamp*81°`、`m34 = -1/500`。SwiftUI `rotation3DEffect` 在这个 TV 窗口的 NSHostingView 里被拍平；CALayer 直接设 `CATransform3D` 能显示侧卡，但 z 后退不生效。最终采用 iCarousel 的 0.70·w / 0.45·w 间距 + 内边缘 2D 压缩（scaleX 0.80→0.42、scaleY 0.92→0.72，anchor trailing/leading），侧封面收在中间封面后面，不再出现“整张卡停在屏幕左边”。
+- 来源胶囊：`TVSourceBar`，聚焦白色、选中打勾，自动滚到选中项；“全部来源”与各来源共用 `LibraryScope`，`columnHints` 恢复选中。电影 tab = 来源行 + coverflow 行，`initialRow: 1`。
+- 设置 → 电视 → “电影封面形状”：海报 2:3（默认）/ 方形 1:1，`tv.coverShape` 持久化。
+- DEBUG 钩子：`FREEFUSE_TV=1`、`FREEFUSE_TV_TAB=movies`、`FREEFUSE_TV_START=22`、`FREEFUSE_TV_SHAPE=square`、`FREEFUSE_TV_KEYS=down,right,...,select`（2.0s 起每 0.18s 一条）、`FREEFUSE_TV_DEBUG=1`（左下角 pos/v/stage）、`FREEFUSE_SNAPSHOT_DIR`（PNG 快照）。测试实例用 `dev.freefuse.app.tvtest` + `/tmp/fftv-data`，不碰用户 `dev.freefuse.app`。
+- 验证：Debug 构建通过；快照确认海报 2:3、Jellyfin 4 部真海报、来源胶囊切到“Jellyfin 测试 · 全部”、The Matrix 居中、左侧 Dune/Inception/Interstellar 依次压缩到后面；用户遥控器实机手感尚未验收。未做真正的 3D 斜角；若要逐帧 iCarousel 的 z 透视，需要把封面条整体改成 AppKit/CALayer 渲染。

@@ -101,6 +101,8 @@ struct Preferences: Codable, Equatable {
     var ambient = AmbientMode.off.rawValue
     var deinterlace = DeinterlaceMode.bwdif.rawValue
     var blankOtherDisplays = false
+    var showFullScreenStatus = true
+    var exitFullScreenOnEnd = true
     var dolbyVision = true
     var hdrEnabled = true
     var hardwareDecoding = true
@@ -112,6 +114,7 @@ struct Preferences: Codable, Equatable {
     var volumeBoost: Double = 1          // 1…3 (Infuse: 最大 300%)
     var downmixVolume = "original"
     var lfeInDownmix = false
+    var nightMode = false
     var dolbyAtmos = true
     var audioPassthrough = true
     var audioOutputMode = AudioOutputMode.automatic.rawValue
@@ -229,11 +232,14 @@ struct KeyCombo: Codable, Equatable, Hashable {
     static func keyName(_ code: UInt16) -> String {
         switch code {
         case 49: return "Space"; case 123: return "←"; case 124: return "→"; case 125: return "↓"; case 126: return "↑"
-        case 53: return "Esc"; case 36: return "↩"; case 33: return "["; case 30: return "]"; case 48: return "⇥"
+        case 53: return "Esc"; case 36: return "↩"; case 76: return "⌤"; case 51: return "⌫"; case 33: return "["; case 30: return "]"; case 48: return "⇥"
+        case 42: return "\\"; case 43: return ","; case 47: return "."; case 44: return "/"
         default:
             let map: [UInt16: String] = [0: "A", 1: "S", 2: "D", 3: "F", 4: "H", 5: "G", 6: "Z", 7: "X", 8: "C", 9: "V", 11: "B", 12: "Q",
                                          13: "W", 14: "E", 15: "R", 16: "Y", 17: "T", 31: "O", 32: "U", 34: "I", 35: "P", 37: "L",
-                                         38: "J", 40: "K", 45: "N", 46: "M", 18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 27: "-", 24: "="]
+                                         38: "J", 40: "K", 45: "N", 46: "M",
+                                         18: "1", 19: "2", 20: "3", 21: "4", 23: "5", 22: "6", 26: "7", 28: "8", 25: "9", 29: "0",
+                                         27: "-", 24: "="]
             return map[code] ?? "#\(code)"
         }
     }
@@ -241,13 +247,14 @@ struct KeyCombo: Codable, Equatable, Hashable {
 
 enum HotkeyAction: String, CaseIterable, Identifiable {
     case playPause, stop, skipBack, skipForward, prevChapter, nextChapter, prevItem, nextItem, advancedOptions,
-         fullscreen, pip, floatOnTop, speedUp, speedDown, speedNormal,
+         fullscreen, pip, floatOnTop, windowHalf, windowNormal, windowDouble, windowFitScreen,
+         speedUp, speedDown, speedNormal,
          volumeUp, volumeDown, mute, cycleAudio, cycleSubtitle, toggleSubtitles, hud, exitFullscreen
     var id: String { rawValue }
     var group: String {
         switch self {
         case .playPause, .stop, .skipBack, .skipForward, .prevChapter, .nextChapter, .prevItem, .nextItem, .advancedOptions: "播放"
-        case .fullscreen, .pip, .floatOnTop, .speedUp, .speedDown, .speedNormal, .hud, .exitFullscreen: "视频"
+        case .fullscreen, .pip, .floatOnTop, .windowHalf, .windowNormal, .windowDouble, .windowFitScreen, .speedUp, .speedDown, .speedNormal, .hud, .exitFullscreen: "视频"
         case .volumeUp, .volumeDown, .mute, .cycleAudio: "音频"
         case .cycleSubtitle, .toggleSubtitles: "字幕"
         }
@@ -258,6 +265,7 @@ enum HotkeyAction: String, CaseIterable, Identifiable {
         case .prevChapter: "上一章"; case .nextChapter: "下一章"; case .prevItem: "上一个视频"; case .nextItem: "下一个视频"
         case .advancedOptions: "高级选项"
         case .volumeUp: "音量 +"; case .volumeDown: "音量 −"; case .mute: "静音"; case .fullscreen: "切换全屏"
+        case .windowHalf: "半倍大小 (50%)"; case .windowNormal: "原始大小 (100%)"; case .windowDouble: "双倍大小 (200%)"; case .windowFitScreen: "适应屏幕"
         case .cycleAudio: "切换音轨"; case .cycleSubtitle: "切换字幕轨"; case .toggleSubtitles: "显示 / 隐藏字幕"
         case .pip: "画中画"; case .floatOnTop: "窗口置顶"; case .hud: "播放统计"
         case .speedDown: "减速"; case .speedUp: "加速"; case .speedNormal: "正常速度"; case .exitFullscreen: "退出全屏"
@@ -272,6 +280,10 @@ enum HotkeyAction: String, CaseIterable, Identifiable {
             advancedOptions.rawValue: KeyCombo(keyCode: 1, modifiers: .command),
             volumeUp.rawValue: KeyCombo(keyCode: 126), volumeDown.rawValue: KeyCombo(keyCode: 125), mute.rawValue: KeyCombo(keyCode: 46),
             fullscreen.rawValue: KeyCombo(keyCode: 3, modifiers: [.control, .command]),
+            windowHalf.rawValue: KeyCombo(keyCode: 29, modifiers: .command),
+            windowNormal.rawValue: KeyCombo(keyCode: 18, modifiers: .command),
+            windowDouble.rawValue: KeyCombo(keyCode: 19, modifiers: .command),
+            windowFitScreen.rawValue: KeyCombo(keyCode: 20, modifiers: .command),
             cycleAudio.rawValue: KeyCombo(keyCode: 0, modifiers: [.control, .command]),
             cycleSubtitle.rawValue: KeyCombo(keyCode: 1, modifiers: [.control, .command]),
             toggleSubtitles.rawValue: KeyCombo(keyCode: 4, modifiers: [.control, .command]),

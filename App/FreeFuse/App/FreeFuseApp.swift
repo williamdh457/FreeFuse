@@ -97,17 +97,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // system restores saved state, so rely on whether a document open event arrived first.)
             if !self.openedFilesAtLaunch && !QuickPlayback.shared.hasOpened { MainWindow.show() }
             #if DEBUG
-            // Test hook: open TV mode straight into the cover flow for screenshots / remote-free checks.
+            // Test hook: open TV mode straight into the target tab for screenshots / remote-free checks.
             if ProcessInfo.processInfo.environment["FREEFUSE_TV"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     TVMode.shared.show()
+                    if let raw = ProcessInfo.processInfo.environment["FREEFUSE_TV_START"],
+                       let index = Int(raw) {
+                        TVMode.shared.pendingCoverIndex = index
+                    }
                     if let raw = ProcessInfo.processInfo.environment["FREEFUSE_TV_TAB"],
                        let tab = TVTab(rawValue: raw) {
-                        TVMode.shared.select(tab: tab)
+                        TVMode.shared.select(tab: tab, immediate: true)
                     }
                     if let raw = ProcessInfo.processInfo.environment["FREEFUSE_TV_SHAPE"],
                        let shape = TVCoverShape(rawValue: raw) {
                         TVMode.shared.coverShape = shape
+                    }
+                    if let raw = ProcessInfo.processInfo.environment["FREEFUSE_TV_KEYS"] {
+                        let commands = raw.split(separator: ",").compactMap {
+                            RemoteCommand(rawValue: $0.trimmingCharacters(in: .whitespaces))
+                        }
+                        for (i, command) in commands.enumerated() {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0 + Double(i) * 0.18) {
+                                Task { @MainActor in TVMode.shared.handle(command) }
+                            }
+                        }
                     }
                 }
             }
@@ -177,6 +191,11 @@ struct FreeFuseCommands: Commands {
             Button("高级选项") { run(.advancedOptions) }.keyboardShortcut("s", modifiers: .command)
         }
         CommandMenu("视频") {
+            Button("半倍大小 (50%)") { run(.windowHalf) }.keyboardShortcut("0", modifiers: .command)
+            Button("原始大小 (100%)") { run(.windowNormal) }.keyboardShortcut("1", modifiers: .command)
+            Button("双倍大小 (200%)") { run(.windowDouble) }.keyboardShortcut("2", modifiers: .command)
+            Button("适应屏幕") { run(.windowFitScreen) }.keyboardShortcut("3", modifiers: .command)
+            Divider()
             Button("切换全屏") { run(.fullscreen) }
             Button("画中画") { run(.pip) }
             Button("窗口置顶") { run(.floatOnTop) }
@@ -226,7 +245,9 @@ extension AppModel {
     private func openTMDB(movie tmdbID: Int) {
         Task {
             let movies = (try? await store.movies()) ?? []
-            if let m = movies.first(where: { $0.movie.tmdbID == tmdbID }) { route = .movies; path = [.movie(m.id)] }
+            if let m = movies.first(where: { $0.movie.tmdbID == tmdbID }) {
+                navigate(to: .movies, pushing: [.movie(m.id)])
+            }
         }
     }
 }
@@ -256,7 +277,15 @@ struct RootView: View {
         .alert("出错了", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("好") { model.lastError = nil }
         } message: { Text(model.lastError ?? "") }
-        .onChange(of: model.route) { _, _ in model.path = [] }
+        .alert("提示", isPresented: Binding(get: { model.noticeMessage != nil }, set: { if !$0 { model.noticeMessage = nil } })) {
+            Button("好") { model.noticeMessage = nil }
+        } message: { Text(model.noticeMessage ?? "") }
+        .onAppear {
+            if let err = model.startupError, model.lastError == nil { model.lastError = err }
+        }
+        .onChange(of: model.route) { _, _ in
+            if model.skipNextPathClear { model.skipNextPathClear = false } else { model.path = [] }
+        }
     }
 }
 
@@ -330,12 +359,20 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .top) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索", text: $model.searchText)
                     .textFieldStyle(.plain)
                     .onSubmit { model.route = .search }
-                    .onChange(of: model.searchText) { _, v in if !v.isEmpty { model.route = .search } }
+                    .onChange(of: model.searchText) { _, v in
+                        if !v.isEmpty { model.route = .search }
+                        else if model.route == .search { model.route = .home }
+                    }
+                if !model.searchText.isEmpty {
+                    Button { model.searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.plain)
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
             .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: Capsule())
@@ -364,8 +401,8 @@ struct SidebarView: View {
     /// Infuse sidebar item: orange line icon, indented under its parent.
     private func row(_ title: String, _ symbol: String, _ route: Route) -> some View {
         Button { select(route) } label: {
-            icon(title, symbol).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(.plain).padding(.leading, 16).tag(route)
+            icon(title, symbol).padding(.leading, 16).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).tag(route)
     }
 
     /// Clicking the already selected destination must also leave its pushed detail page.

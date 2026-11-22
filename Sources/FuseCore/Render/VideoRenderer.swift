@@ -86,6 +86,14 @@ public final class VideoRenderer: @unchecked Sendable {
 
     static let zeroDovi = Data(count: 3520)   // sizeof(DoviParams) in video.metal
 
+    struct VideoVertexParams {
+        var rect: SIMD4<Float>
+        var rotation: Int32
+        var pad0: Int32 = 0
+        var pad1: Int32 = 0
+        var pad2: Int32 = 0
+    }
+
     struct Uniforms {
         var yuv: simd_float4x4
         var gamut: simd_float4x4
@@ -145,8 +153,8 @@ public final class VideoRenderer: @unchecked Sendable {
         }
         let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
         enc.setRenderPipelineState(pipe)
-        var r = rect
-        enc.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+        var vp = VideoVertexParams(rect: rect, rotation: Int32(frame.rotation))
+        enc.setVertexBytes(&vp, length: MemoryLayout<VideoVertexParams>.stride, index: 0)
         for (i, t) in textures.enumerated() { enc.setFragmentTexture(t, index: i) }
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
         if let doviBytes {

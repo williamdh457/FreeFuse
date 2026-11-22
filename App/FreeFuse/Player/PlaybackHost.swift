@@ -83,5 +83,5 @@ extension AppModel: PlayerHost {
     }
     func sidecarSubtitles(for item: QueueItem) -> [URL] { [] }
     func openSubtitlesClient() -> OpenSubtitlesClient? { backend.openSubtitlesClient() }
-    func playerDidClose(_ player: PlayerController) { playerDidClose() }
+    func playerDidClose(_ closed: PlayerController) { playerDidClose(closed as PlayerController?) }
 }

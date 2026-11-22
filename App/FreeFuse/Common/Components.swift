@@ -169,7 +169,7 @@ struct LandscapeCard: View {
     private var image: some View {
             ArtworkImage(source: source, placeholderSymbol: "play.rectangle", blur: blur)
                 .frame(width: width, height: width * 9 / 16)
-                .overlay(alignment: .bottom) { if let p = progress, p > 0.01 { BottomProgress(progress: p) } }
+                .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
                 .overlay(alignment: .topLeading) {
                     if let badge { Text(badge).font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
                         .padding(.horizontal, 7).padding(.vertical, 3).background(Theme.accent, in: Capsule()).padding(10) }
@@ -254,13 +254,57 @@ struct LibraryItemMenu: View {
     var isFavorite: Bool = false
     /// Playlist rows add their own queue-aware play actions and hide these.
     var showsPlayback: Bool = true
+    var canManageFile: Bool = true
+    var onRemoveFromCollection: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
+
+    private var hasManageableSource: Bool {
+        model.sources.contains { s in
+            !s.kind.isMediaServer && s.kind != .upnp && s.kind != .cloud && model.availability[s.id]?.isOffline != true
+        }
+    }
 
     var body: some View {
         if showsPlayback {
-            if case .series = ref {} else {
-                Button("播放") { model.play(ref) }
-                Button("从头播放") { model.play(ref, startOverride: 0) }
+            if case .series(let seriesID) = ref {
+                Button("播放") {
+                    Task {
+                        if let next = await model.nextEpisodeToPlay(seriesID: seriesID) {
+                            let queue = await model.followingEpisodes(after: next.id)
+                            model.play(.episode(next.id), queue: queue)
+                        }
+                    }
+                }
+                Button("从头播放") {
+                    Task {
+                        if let next = await model.nextEpisodeToPlay(seriesID: seriesID) {
+                            let queue = await model.followingEpisodes(after: next.id)
+                            model.play(.episode(next.id), startOverride: 0, queue: queue)
+                        }
+                    }
+                }
+                Divider()
+            } else {
+                Button("播放") {
+                    if case .episode(let episodeID) = ref {
+                        Task {
+                            let queue = await model.followingEpisodes(after: episodeID)
+                            model.play(ref, queue: queue)
+                        }
+                    } else {
+                        model.play(ref)
+                    }
+                }
+                Button("从头播放") {
+                    if case .episode(let episodeID) = ref {
+                        Task {
+                            let queue = await model.followingEpisodes(after: episodeID)
+                            model.play(ref, startOverride: 0, queue: queue)
+                        }
+                    } else {
+                        model.play(ref, startOverride: 0)
+                    }
+                }
                 Divider()
             }
         }
@@ -271,7 +315,11 @@ struct LibraryItemMenu: View {
             Divider()
             Button("编辑资料 / 重新匹配…") { model.rematchTarget = ref }
         }
-        if model.prefs.fileManagement, !(ref.isSeries) {
+        if let onRemoveFromCollection {
+            Divider()
+            Button("从合集移除", role: .destructive, action: onRemoveFromCollection)
+        }
+        if model.prefs.fileManagement, !ref.isSeries, canManageFile, hasManageableSource {
             Divider()
             Button("重命名文件…") { Task { await model.manageLibraryFile(ref, delete: false) } }
             Button("删除文件…", role: .destructive) { Task { await model.manageLibraryFile(ref, delete: true) } }

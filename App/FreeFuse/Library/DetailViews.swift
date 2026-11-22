@@ -26,6 +26,7 @@ struct MovieDetailView: View {
                                 overview: d.movie.overview, ratings: ratings(d),
                                 playTitle: offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
                                 progress: resume.flatMap { r in currentVersion(d)?.file.duration.map { r / max($0, 1) } },
+                                playDisabled: offline != nil,
                                 restart: resume == nil || offline != nil ? nil : { model.play(.movie(movieID), fileID: selectedVersion, startOverride: 0) },
                                 play: { if let offline { model.lastError = offline + "。接回硬盘或恢复连接后即可播放。" } else { model.play(.movie(movieID), fileID: selectedVersion) } }) {
                         actions(d, resuming: resume != nil)
@@ -58,9 +59,9 @@ struct MovieDetailView: View {
         .toolbar {
             if let d = detail {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button { model.setFavorite(.movie(movieID), !d.isFavorite) } label: { Image(systemName: d.isFavorite ? "bookmark.fill" : "bookmark") }
+                    Button { model.setFavorite(.movie(movieID), !d.isFavorite) } label: { Image(systemName: d.isFavorite ? "star.fill" : "star") }
                         .help(d.isFavorite ? "取消收藏" : "收藏")
-                    Menu { LibraryItemMenu(ref: .movie(movieID), watched: d.playback?.isWatched ?? false, isFavorite: d.isFavorite) } label: { Image(systemName: "ellipsis") }
+                    Menu { LibraryItemMenu(ref: .movie(movieID), watched: d.playback?.isWatched ?? false, isFavorite: d.isFavorite, canManageFile: allVersions(d).contains(where: \.isPlayable)) } label: { Image(systemName: "ellipsis") }
                         .help("更多")
                 }
             }
@@ -72,6 +73,8 @@ struct MovieDetailView: View {
         }
         .task(id: movieID) {
             if await model.backend.enrichPresentation(.movie(movieID)) { detail = try? await model.store.movieDetail(id: movieID) }
+        }
+        .task(id: "\(movieID)-\(model.prefs.showExternalRatings)-\(model.prefs.ratingSources.joined(separator: ","))") {
             if model.prefs.showsRatings(series: false), let q = await model.backend.ratingQuery(for: .movie(movieID)) { external = await model.backend.externalRatings(q, sources: Set(model.prefs.ratingSources)) }
         }
     }
@@ -116,12 +119,6 @@ struct MovieDetailView: View {
         let watched = d.playback?.isWatched ?? false
         HeroActionButtons(ref: .movie(movieID), watched: watched, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
                           localTrailer: d.extras.first(where: { $0.kind == .trailer }), onlineTrailer: d.movie.trailerURL.flatMap(URL.init(string:)))
-    }
-
-    private func playExtra(_ e: Extra) {
-        Task {
-            if let playable = try? await model.backend.resolve(fileID: e.mediaFileID) { model.playURL(playable.url) }
-        }
     }
 }
 
@@ -250,9 +247,9 @@ struct SeriesDetailView: View {
         .toolbar {
             if let d = detail {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button { model.setFavorite(.series(seriesID), !d.isFavorite) } label: { Image(systemName: d.isFavorite ? "bookmark.fill" : "bookmark") }
+                    Button { model.setFavorite(.series(seriesID), !d.isFavorite) } label: { Image(systemName: d.isFavorite ? "star.fill" : "star") }
                         .help(d.isFavorite ? "取消收藏" : "收藏")
-                    Menu { LibraryItemMenu(ref: .series(seriesID), watched: false, isFavorite: d.isFavorite) } label: { Image(systemName: "ellipsis") }
+                    Menu { LibraryItemMenu(ref: .series(seriesID), watched: allWatched(d), isFavorite: d.isFavorite, canManageFile: false) } label: { Image(systemName: "ellipsis") }
                         .help("更多")
                 }
             }
@@ -267,15 +264,19 @@ struct SeriesDetailView: View {
         .task(id: seriesID) {
             if await model.backend.enrichPresentation(.series(seriesID)) { detail = try? await model.store.seriesDetail(id: seriesID) }
         }
-        .task(id: "\(seriesID)-\(season ?? -1)") {
+        .task(id: "\(seriesID)-\(season ?? -1)-\(model.prefs.showExternalRatings)-\(model.prefs.ratingSources.joined(separator: ","))") {
             // Douban rates every season separately: follow the season pill.
             guard model.prefs.showsRatings(series: true), let season else { return }
             if let q = await model.backend.ratingQuery(for: .series(seriesID), season: season) { external = await model.backend.externalRatings(q, sources: Set(model.prefs.ratingSources)) }
         }
     }
 
+    private func allWatched(_ d: SeriesDetail) -> Bool {
+        !d.seasons.isEmpty && d.seasons.allSatisfy { $0.watchedEpisodeCount == $0.episodeCount }
+    }
+
     @ViewBuilder private func hero(_ d: SeriesDetail) -> some View {
-        let allWatched = d.seasons.allSatisfy { $0.watchedEpisodeCount == $0.episodeCount }
+        let watchedAll = allWatched(d)
         let resume = next?.playback.flatMap { $0.position > 5 && !$0.isWatched ? $0.position : nil }
         let duration = next?.versions.first?.file.duration
         let offline = next == nil && episodes.contains(where: \.isOffline) ? model.offlineReason(episodes.flatMap(\.versions)) : nil
@@ -286,10 +287,11 @@ struct SeriesDetailView: View {
                     ratings: ratings(d),
                     playTitle: offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: resume.map(formatTime),
                     progress: resume.flatMap { r in duration.map { r / max($0, 1) } },
+                    playDisabled: next == nil || offline != nil,
                     spoiler: model.prefs.hideSpoilers && next?.episode.overview != nil && !(next?.isWatched ?? true) && resume == nil,
-                    restart: next.flatMap { n in resume == nil ? nil : { model.play(.episode(n.id), startOverride: 0) } },
-                    play: { if let next { playEpisode(next, in: episodes) } else if let offline { model.lastError = offline } }) {
-            HeroActionButtons(ref: .series(seriesID), watched: allWatched, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
+                    restart: next.flatMap { n in resume == nil ? nil : { playEpisode(n, start: 0) } },
+                    play: { if let next { playEpisode(next) } else if let offline { model.lastError = offline } }) {
+            HeroActionButtons(ref: .series(seriesID), watched: watchedAll, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
                               localTrailer: d.extras.first(where: { $0.kind == .trailer }), onlineTrailer: d.series.trailerURL.flatMap(URL.init(string:)))
         }
     }
@@ -331,9 +333,11 @@ struct SeriesDetailView: View {
         episodes = (try? await model.store.episodes(seriesID: seriesID, season: season)) ?? []
     }
 
-    private func playEpisode(_ e: EpisodeListItem, in list: [EpisodeListItem]) {
-        let rest = list.drop(while: { $0.id != e.id }).dropFirst().filter { $0.isAvailable && !$0.isOffline }.map { QueueItem.library(.episode($0.id), fileID: nil) }
-        model.play(.episode(e.id), queue: rest)
+    private func playEpisode(_ e: EpisodeListItem, start: Double? = nil) {
+        Task {
+            let rest = await model.followingEpisodes(after: e.id)
+            model.play(.episode(e.id), startOverride: start, queue: rest)
+        }
     }
 
     private func episodeCard(_ e: EpisodeListItem) -> some View {
@@ -341,8 +345,8 @@ struct SeriesDetailView: View {
                     meta: [formatRuntime(minutes: e.episode.runtime) ?? e.versions.first?.file.duration.map(formatTime), e.episode.airDate].compactMap { $0 }.joined(separator: " · "),
                     overview: e.episode.overview, progress: e.playback?.progress, watched: e.isWatched, available: e.isAvailable, offline: e.isOffline,
                     spoiler: model.prefs.hideSpoilers && !e.isWatched, isNext: e.id == next?.id,
-                    onPlay: { playEpisode(e, in: episodes) }, onInfo: { model.path.append(.episode(e.id)) })
-        .contextMenu { LibraryItemMenu(ref: .episode(e.id), watched: e.isWatched) }
+                    onPlay: { playEpisode(e) }, onInfo: { model.path.append(.episode(e.id)) })
+        .contextMenu { LibraryItemMenu(ref: .episode(e.id), watched: e.isWatched, canManageFile: !e.isOffline) }
     }
 
     private func seasonBar(_ d: SeriesDetail) -> some View {
@@ -359,48 +363,6 @@ struct SeriesDetailView: View {
                 Text("\(s.watchedEpisodeCount)/\(s.episodeCount) 已观看").font(.system(size: 12)).foregroundStyle(.secondary)
             }
         }
-    }
-}
-
-struct EpisodeRow: View {
-    let item: EpisodeListItem
-    let allEpisodes: [EpisodeListItem]
-    @EnvironmentObject var model: AppModel
-    @State private var hover = false
-
-    var body: some View {
-        let spoiler = model.prefs.hideSpoilers && !item.isWatched
-        Button {
-            guard item.isAvailable && !item.isOffline else { return }
-            let rest = allEpisodes.drop(while: { $0.id != item.id }).dropFirst().filter { $0.isAvailable && !$0.isOffline }.map { QueueItem.library(.episode($0.id), fileID: nil) }
-            model.play(.episode(item.id), queue: rest)
-        } label: {
-            HStack(alignment: .top, spacing: 18) {
-                ZStack(alignment: .topTrailing) {
-                    ArtworkImage(source: item.episode.stillSource, placeholderSymbol: "play.rectangle", blur: spoiler)
-                        .frame(width: 230, height: 130).clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(alignment: .bottom) { if let p = item.playback?.progress, p > 0.01, p < 0.99 { ProgressStrip(progress: p).padding(8) } }
-                        .overlay { if hover && item.isAvailable { Image(systemName: "play.circle.fill").font(.system(size: 38)).foregroundStyle(.white) } }
-                    if model.prefs.watchedIndicators { WatchBadge(watched: item.isWatched) }
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("\(item.episode.episodeNumber). \(item.episode.title ?? item.episode.code)").font(.headline)
-                        if !item.isAvailable { Text("不可用").font(.caption).foregroundStyle(.red) }
-                        else if item.isOffline { Text("离线").font(.caption).foregroundStyle(.secondary) }
-                    }
-                    Text([item.episode.airDate, formatRuntime(minutes: item.episode.runtime) ?? item.versions.first?.file.duration.map(formatTime)].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let o = item.episode.overview, !o.isEmpty {
-                        Text(spoiler ? "简介已隐藏（防剧透）" : o).font(.callout).foregroundStyle(spoiler ? .tertiary : .secondary).lineLimit(3)
-                    }
-                }
-                Spacer()
-            }.padding(.vertical, 10).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .contextMenu { LibraryItemMenu(ref: .episode(item.id), watched: item.isWatched) }
     }
 }
 

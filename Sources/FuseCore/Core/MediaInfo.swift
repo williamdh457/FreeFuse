@@ -62,6 +62,23 @@ public struct StreamInfo: Sendable, Identifiable {
     public var pixelFormat: String?
     public var isInterlaced = false
     public var color = ColorInfo()
+
+    /// Clockwise rotation in degrees (0, 90, 180, 270) needed to orient the frame upright.
+    /// FFmpeg `av_display_rotation_get` returns counterclockwise degrees in [-180, 180].
+    public var clockwiseRotation: Int {
+        Self.normalizeClockwiseRotation(fromCounterClockwise: rotation)
+    }
+
+    public static func normalizeClockwiseRotation(fromCounterClockwise ccw: Double) -> Int {
+        guard ccw.isFinite else { return 0 }
+        let cw = ((Int((-ccw).rounded()) % 360) + 360) % 360
+        switch (cw + 45) / 90 % 4 {
+        case 1: return 90
+        case 2: return 180
+        case 3: return 270
+        default: return 0
+        }
+    }
     // audio
     public var sampleRate = 0
     public var channels = 0

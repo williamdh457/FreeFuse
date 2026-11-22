@@ -38,6 +38,7 @@ public final class VideoDecoder: @unchecked Sendable {
     private let timeBase: AVRational
     private let startTime: Double
     private var streamColor: ColorInfo
+    private let rotation: Int
     private let lock = NSLock()
     private var dropBefore: Double?
     private var pendingTarget: (t: Double, minSerial: Int)?
@@ -60,7 +61,7 @@ public final class VideoDecoder: @unchecked Sendable {
         didSet { lock.lock(); deinterlacer = nil; lock.unlock() }
     }
 
-    public init(demuxer: Demuxer, streamIndex: Int, preferHardware: Bool = true, capacity: Int = 6, preference: DecoderPreference = .automatic) throws {
+    public init(demuxer: Demuxer, streamIndex: Int, preferHardware: Bool = true, capacity: Int = 12, preference: DecoderPreference = .automatic) throws {
         self.streamIndex = streamIndex
         self.preference = preferHardware ? preference : .software
         let st = demuxer.stream(streamIndex)
@@ -68,6 +69,7 @@ public final class VideoDecoder: @unchecked Sendable {
         let fs = demuxer.ctx!.pointee.start_time
         startTime = fs == AV_NOPTS ? 0 : Double(fs) / Double(AV_TIME_BASE)
         streamColor = demuxer.info.streams[streamIndex].color
+        rotation = demuxer.info.streams[streamIndex].clockwiseRotation
         input = demuxer.queue(for: streamIndex)
         output = FrameQueue(capacity: capacity)
         input.onFlush = { [weak self] s in self?.output.flush(serial: s) }
@@ -265,7 +267,7 @@ public final class VideoDecoder: @unchecked Sendable {
         }
         stats.decodedFrames += 1
         if VideoDecoder.debug && stats.decodedFrames < 16 { NSLog("vdec pts=%.4f dur=%.4f ts=%lld", pts, dur, ts) }
-        let vf = VideoFrame(frame: f, pts: pts, duration: dur, serial: serial, streamColor: streamColor)
+        let vf = VideoFrame(frame: f, pts: pts, duration: dur, serial: serial, streamColor: streamColor, rotation: rotation)
         output.put(vf, serial: serial)
     }
 }

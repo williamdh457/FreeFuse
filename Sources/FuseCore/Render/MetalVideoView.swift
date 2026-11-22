@@ -92,6 +92,7 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         l.isOpaque = true
         l.backgroundColor = NSColor.black.cgColor
         l.maximumDrawableCount = 3
+        l.displaySyncEnabled = true
         l.delegate = self
         return l
     }
@@ -168,7 +169,8 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         if l.duration > 0 { displayFPS = 1 / l.duration }
         let lead = max(0, l.targetTimestamp - CACurrentMediaTime())
         let t = engine.clock.time + lead * Double(engine.clock.rate)
-        let (frame, changed) = engine.presenter.frame(for: t, force: !engine.clock.isRunning)
+        let tol = l.duration > 0 ? min(0.008, l.duration * 0.45) : 0.002
+        let (frame, changed) = engine.presenter.frame(for: t, force: !engine.clock.isRunning, tolerance: tol)
         engine.tick()
         hostSystemLayer(engine.systemVideo)
         guard let frame else { return }

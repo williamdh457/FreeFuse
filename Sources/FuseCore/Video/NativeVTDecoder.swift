@@ -128,6 +128,7 @@ final class NativeVTDecoder {
     private let width: Int32, height: Int32
     private let color: ColorInfo
     private let aspect: Double
+    private let rotation: Int
     private let timeBase: AVRational
     private let startTime: Double
     private let frameDuration: Double
@@ -157,6 +158,7 @@ final class NativeVTDecoder {
         }
         color = resolvedColor
         aspect = demuxer.info.streams[streamIndex].sampleAspect
+        rotation = demuxer.info.streams[streamIndex].clockwiseRotation
         timeBase = stream.time_base
         startTime = demuxer.ctx!.pointee.start_time == AV_NOPTS ? 0 : Double(demuxer.ctx!.pointee.start_time) / Double(AV_TIME_BASE)
         frameDuration = 1 / max(1, demuxer.info.streams[streamIndex].frameRate)
@@ -237,7 +239,14 @@ final class NativeVTDecoder {
             }
             if codec == AV_CODEC_ID_HEVC {
                 hdr = HDR10PlusMetadata.fromHEVC(units)
-                if color.dolbyVision?.profile != 7, let rpu = units.first(where: { (($0.first ?? 0) >> 1) & 63 == 62 }) { dovi = try rpuParser.parse(rpu) }
+                if let dv = color.dolbyVision, dv.profile != 7, let rpu = units.first(where: { (($0.first ?? 0) >> 1) & 63 == 62 }) {
+                    if dv.profile == 8 {
+                        do { dovi = try rpuParser.parse(rpu) }
+                        catch { NSLog("FuseCore: DV P8 RPU parse failed, falling back to HDR10/HLG base layer: %@", "\(error)"); dovi = nil }
+                    } else {
+                        dovi = try rpuParser.parse(rpu)
+                    }
+                }
                 if color.dolbyVision?.profile == 5 && dovi == nil { throw FFError(code: -1, context: "DV P5 frame has no valid RPU") }
             }
             // Metal owns DV reconstruction, so give VT an ordinary HEVC base-layer description.
@@ -268,7 +277,7 @@ final class NativeVTDecoder {
             if status != noErr { self.failure = FFError(code: status, context: "native VT decode"); return }
             if let image {
                 self.ready.append(VideoFrame(pixelBuffer: image, pts: timestamp.isValid ? timestamp.seconds : pts,
-                    duration: duration, serial: serial, color: capturedColor, aspect: self.aspect, dovi: capturedDovi, hdr: capturedHDR))
+                    duration: duration, serial: serial, color: capturedColor, aspect: self.aspect, rotation: self.rotation, dovi: capturedDovi, hdr: capturedHDR))
             }
         }
         if result != noErr {

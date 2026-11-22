@@ -68,8 +68,11 @@ final class RemoteInput: ObservableObject {
             _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         }
         let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let match: [String: Any] = [kIOHIDVendorIDKey: Self.vendorID, kIOHIDProductIDKey: Self.productID]
-        IOHIDManagerSetDeviceMatching(m, match as CFDictionary)
+        let matches: [[String: Any]] = [
+            [kIOHIDVendorIDKey: Self.vendorID, kIOHIDProductIDKey: Self.productID],
+            [kIOHIDDeviceUsagePageKey: 0x0C, kIOHIDDeviceUsageKey: 0x01],
+        ]
+        IOHIDManagerSetDeviceMatchingMultiple(m, matches as CFArray)
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterInputValueCallback(m, { ctx, _, _, value in
             guard let ctx else { return }

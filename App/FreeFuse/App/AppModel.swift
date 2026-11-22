@@ -54,7 +54,9 @@ final class AppModel: ObservableObject {
     /// Bumped whenever library contents change (scan, watched state, playback progress).
     @Published var refreshToken = 0
     @Published var scanning: [UUID: String] = [:]
+    @Published var refreshingMetadata = false
     @Published var lastError: String?
+    @Published var noticeMessage: String?
     @Published var showAddShare = false
     @Published var unlocked = true
     @Published var downloadItems: [DownloadItem] = []
@@ -173,7 +175,8 @@ final class AppModel: ObservableObject {
         if prefs.metadataSettings != old.metadataSettings { applyMetadataSettings() }
         if prefs.groupMoviesIntoCollections != old.groupMoviesIntoCollections || prefs.customCollections != old.customCollections
             || prefs.smartGroups != old.smartGroups || prefs.ratingSources != old.ratingSources || prefs.ratingScope != old.ratingScope { refreshToken += 1 }
-        if prefs.hideSpoilers != old.hideSpoilers || prefs.watchedIndicators != old.watchedIndicators || prefs.picksOfTheDay != old.picksOfTheDay { refreshToken += 1 }
+        if prefs.hideSpoilers != old.hideSpoilers || prefs.watchedIndicators != old.watchedIndicators || prefs.picksOfTheDay != old.picksOfTheDay
+            || prefs.sortOrder != old.sortOrder || prefs.showPosterTitles != old.showPosterTitles || prefs.showFilenames != old.showFilenames { refreshToken += 1 }
     }
 
     // MARK: Personal rating
@@ -383,10 +386,13 @@ final class AppModel: ObservableObject {
             do { try await addSource(.local(url), password: nil, token: nil, libraryMode: true) }
             catch { failures.append("\(url.lastPathComponent)（\(Self.describe(error))）") }
         }
-        var notes: [String] = []
-        if skipped > 0 { notes.append("已跳过 \(skipped) 个已在资料库中的文件夹") }
-        if !failures.isEmpty { notes.append("\(failures.count) 个文件夹添加失败：\(failures.joined(separator: "、"))") }
-        lastError = notes.isEmpty ? nil : notes.joined(separator: "；")
+        if !failures.isEmpty {
+            var notes = failures
+            if skipped > 0 { notes.insert("已跳过 \(skipped) 个已在资料库中的文件夹", at: 0) }
+            lastError = "\(failures.count) 个文件夹添加失败：\(notes.joined(separator: "；"))"
+        } else if skipped > 0 {
+            noticeMessage = "已跳过 \(skipped) 个已在资料库中的文件夹"
+        }
     }
 
     /// Adds a share / server. Media servers start in Direct Mode unless `libraryMode` is set (Infuse 默认 Direct Mode)。
@@ -449,10 +455,11 @@ final class AppModel: ObservableObject {
     func scanAll() { for s in sources where s.includedInLibrary && availability[s.id]?.isOffline != true { scan(s.id) } }
 
     func refreshMetadata() {
+        guard !refreshingMetadata else { return }
+        refreshingMetadata = true
         Task {
-            scanning[UUID(uuidString: "00000000-0000-0000-0000-00000000F00D")!] = "正在刷新元数据…"
+            defer { refreshingMetadata = false }
             _ = await backend.metadata.refreshAll()
-            scanning[UUID(uuidString: "00000000-0000-0000-0000-00000000F00D")!] = nil
             bump()
         }
     }
@@ -577,9 +584,19 @@ final class AppModel: ObservableObject {
         player?.open(item, start: start, queue: queue)
     }
 
-    func playerDidClose() {
+    var skipNextPathClear = false
+
+    func navigate(to target: Route, pushing pages: [Page]) {
+        if route != target { skipNextPathClear = true }
+        route = target
+        path = pages
+    }
+
+    func playerDidClose(_ closed: PlayerController? = nil) {
+        if let closed, player !== closed { return }
         player = nil; bump()
         if TVMode.shared.isActive { TVMode.shared.playerClosed() }
+        else if MainWindow.isLoaded { MainWindow.show() }
     }
 
     /// Episodes after `episodeID` in the same series (season order), for continuous play / Up Next.

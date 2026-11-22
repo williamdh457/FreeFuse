@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SceneKit
 
 /// Launch timing probe: milliseconds since the process was created (kernel start time, so it includes dyld and
 /// everything before `main`). Written to ~/Library/Logs/FreeFuse/launch.log, one line per mark, so cold-open
@@ -62,6 +63,20 @@ enum LaunchMetrics {
         for (i, w) in NSApp.windows.enumerated() where w.isVisible {
             guard let view = w.contentView?.superview ?? w.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
             view.cacheDisplay(in: view.bounds, to: rep)
+            func findSCNViews(_ v: NSView) -> [SCNView] {
+                let selfList = (v as? SCNView).map { [$0] } ?? []
+                return selfList + v.subviews.flatMap(findSCNViews)
+            }
+            let scnViews = findSCNViews(view).filter { !$0.isHidden && $0.bounds.width > 0 && $0.bounds.height > 0 }
+            if !scnViews.isEmpty, let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = ctx
+                for scn in scnViews {
+                    let rect = scn.convert(scn.bounds, to: view)
+                    scn.snapshot().draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+                }
+                NSGraphicsContext.restoreGraphicsState()
+            }
             func tables(_ v: NSView) -> [NSTableView] { (v as? NSTableView).map { [$0] } ?? [] + v.subviews.flatMap(tables) }
             let rows = tables(view).map { "\($0.numberOfRows)rows@\(Int($0.frame.width))x\(Int($0.frame.height))" }
             mark("snapshot-\(prefix)\(i)", detail: "title=\(w.title) frame=\(w.frame) tables=\(rows)")

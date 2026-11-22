@@ -1,134 +1,247 @@
 import AppKit
 import AVKit
 import FuseCore
+import IOKit.ps
 import SwiftUI
 
-/// SwiftUI chrome drawn above the Metal video layer, laid out like Infuse 8 for macOS:
-/// "✕" close top-left, a floating glass transport bar at the bottom center, and the
-/// two-pane dark Advanced Options panel (⌘S).
+/// IINA 1.5.1-style SwiftUI chrome drawn above `PlayerInteractionView`:
+/// overlay gradient titlebar, floating glass OSC dock, top-right OSD, and slide-in right sidebar.
 struct PlayerOverlay: View {
     @EnvironmentObject var player: PlayerController
-    @State private var hovering = false
+
+    private var chromeVisible: Bool {
+        player.controlsVisible || !player.isPlaying || player.sidebar != .none
+    }
 
     var body: some View {
         ZStack {
-            // Click to toggle play, double-click for full screen (Infuse behaviour).
-            Color.clear.contentShape(Rectangle())
-                .onTapGesture(count: 2) { player.toggleFullScreen() }
-                .onTapGesture { if player.showSettings { withAnimation { player.showSettings = false } } else { player.togglePlay() } }
-
             if player.isBuffering && player.errorMessage == nil {
                 ProgressView().controlSize(.large).tint(.white)
+                    .allowsHitTesting(false)
             }
+
             if let err = player.errorMessage {
                 VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 40)).foregroundStyle(.yellow)
-                    Text(err).foregroundStyle(.white).multilineTextAlignment(.center).frame(maxWidth: 520)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.yellow)
+                    Text(err)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 520)
                     if !player.alternatives.isEmpty {
                         Text("改用其他来源").font(.headline).foregroundStyle(.white).padding(.top, 4)
                         ForEach(player.alternatives, id: \.0.id) { pair in
-                            Button { player.playAlternative(pair.0) } label: { Label(pair.1, systemImage: "play.fill").frame(minWidth: 260) }
-                                .buttonStyle(.borderedProminent).tint(Theme.accent)
+                            Button { player.playAlternative(pair.0) } label: {
+                                Label(pair.1, systemImage: "play.fill").frame(minWidth: 260)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
                         }
                     }
                     Button("关闭") { player.close() }.keyboardShortcut(.cancelAction)
                 }
-                .padding(30).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
+                .padding(30)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
             }
 
             VStack(spacing: 0) {
-                // Windowed mode has the persistent status strip above; full screen floats the same info.
-                if player.isFullScreen, player.controlsVisible || !player.isPlaying {
-                    TopBar().transition(.opacity)
+                if chromeVisible {
+                    PlayerTitleBar()
+                        .transition(.opacity)
                 }
-                Spacer()
+                Spacer(minLength: 0)
                 HStack(alignment: .bottom) {
-                    Spacer()
+                    Spacer(minLength: 0)
                     VStack(alignment: .trailing, spacing: 10) {
-                        if let seg = player.skipSegment { SkipButton(offer: seg) }
-                        if let countdown = player.upNextCountdown, let title = player.upNextTitle { UpNextCard(title: title, seconds: countdown) }
+                        if let seg = player.skipSegment {
+                            SkipButton(offer: seg)
+                                .onHover { player.setHovering("skip", $0) }
+                        }
+                        if let countdown = player.upNextCountdown, let title = player.upNextTitle {
+                            UpNextCard(title: title, seconds: countdown)
+                                .onHover { player.setHovering("upnext", $0) }
+                        }
                     }
                 }
-                .padding(.horizontal, 30).padding(.bottom, player.controlsVisible ? 12 : 40)
+                .padding(.trailing, player.sidebar != .none ? 336 : 24)
+                .padding(.bottom, player.controlsVisible ? 128 : 28)
             }
 
-            // The transport is a free-floating dock: drag it anywhere in the window (position remembered),
-            // double-click its background to bring it back to the default spot.
             GeometryReader { geo in
-                if player.controlsVisible || !player.isPlaying {
-                    let width = min(560, max(320, geo.size.width - 120))
-                    let centre = ControlBar.centre(for: player.dockAnchor, size: geo.size, width: width)
-                    ControlBar(size: geo.size, width: width)
+                if chromeVisible {
+                    let maxW = max(320, geo.size.width - (player.sidebar != .none ? 368 : 64))
+                    let width = min(620, max(min(400, maxW), maxW))
+                    let centre = PlayerControlBar.centre(for: player.dockAnchor, size: geo.size, width: width)
+                    PlayerControlBar(size: geo.size, width: width, flipPreviewBelow: centre.y < 210)
                         .position(centre)
                         .transition(.opacity)
                 }
             }
 
+            if let osd = player.osd {
+                VStack {
+                    HStack {
+                        Spacer(minLength: 0)
+                        PlayerOSDView(osd: osd)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 56)
+                .padding(.trailing, player.sidebar != .none ? 336 : 20)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
+
             if let toast = player.toast {
                 VStack {
-                    Text(toast).font(.callout.weight(.medium)).foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 9)
-                        .background(.black.opacity(0.55), in: Capsule()).background(.ultraThinMaterial, in: Capsule()).padding(.top, 70)
+                    Text(toast)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 64)
                     Spacer()
-                }.transition(.opacity).allowsHitTesting(false)
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
             }
-            if player.showHUD { HStack { HUDView(); Spacer() }.frame(maxHeight: .infinity, alignment: .top).padding(.top, 60).padding(.leading, 20) }
 
-            if player.showSettings {
-                // Sized to the window: never covers the transport bar, never wider than the video.
-                GeometryReader { geo in
-                    AdvancedOptionsPanel()
-                        .frame(width: min(640, geo.size.width - 48), height: max(240, min(560, geo.size.height - (player.controlsVisible ? 200 : 110))))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(.top, player.isFullScreen ? 24 : 56).padding(.trailing, 24)
+            if player.showHUD {
+                HStack {
+                    HUDView()
+                    Spacer()
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(.top, 56)
+                .padding(.leading, 20)
+                .allowsHitTesting(false)
+            }
+
+            if player.sidebar != .none {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    PlayerSidebarView()
+                        .padding(.top, 44)
+                        .onHover { player.setHovering("sidebar", $0) }
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.2), value: player.controlsVisible)
-        .onContinuousHover { phase in
-            if case .active = phase { player.flashControls() }
-        }
-        // The picture (and its chrome) runs under the titlebar: no white strip above the video.
+        .animation(.easeInOut(duration: 0.2), value: player.sidebar)
         .ignoresSafeArea()
         .coordinateSpace(name: "playerRoot")
         .preferredColorScheme(.dark)
     }
 }
 
-private struct TopBar: View {
+// MARK: - Overlay Titlebar
+
+private struct PlayerTitleBar: View {
     @EnvironmentObject var player: PlayerController
+
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            // Full screen hides the traffic lights, so Infuse's "✕ 关闭" capsule appears instead.
-            Button { player.close() } label: {
-                Label("关闭", systemImage: "xmark").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 12).padding(.vertical, 6)
+        HStack(spacing: 10) {
+            if player.isFullScreen {
+                Button { player.close() } label: {
+                    Label("关闭", systemImage: "xmark")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.16)))
             }
-            .buttonStyle(.plain).background(.ultraThinMaterial, in: Capsule())
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 7) {
                     if let b = player.episodeBadge {
-                        Text(b.code).font(.system(size: 12, weight: .bold, design: .rounded)).monospacedDigit()
+                        Text(b.code)
+                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(.white.opacity(0.14), in: Capsule())
                         if let total = b.total {
-                            Text("\(b.episode)/\(total)").font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.55)).monospacedDigit()
+                            Text("\(b.episode)/\(total)")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.6))
+                                .monospacedDigit()
                         }
-                        Text("·").foregroundStyle(.white.opacity(0.3))
                     }
-                    Text(player.title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    Text(player.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 if let line = secondLine {
-                    Text(line).font(.system(size: 10.5)).foregroundStyle(.white.opacity(0.55)).lineLimit(1).truncationMode(.middle)
+                    Text(line)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
-            Spacer()
+
+            Spacer(minLength: 12)
+
             if !player.playMethod.isEmpty && player.playMethod != "DirectPlay" {
-                Text(player.playMethod == "Transcode" ? "转码" : player.playMethod).font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(.orange.opacity(0.8), in: Capsule())
+                Text(player.playMethod == "Transcode" ? "转码" : player.playMethod)
+                    .font(.caption.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.orange.opacity(0.85), in: Capsule())
             }
-            if player.rate != 1 { Text(String(format: "%.2g×", player.rate)).font(.caption.bold().monospacedDigit()) }
+            if abs(player.rate - 1) >= 0.01 {
+                Text(String(format: "%.2g×", player.rate))
+                    .font(.caption.bold().monospacedDigit())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.white.opacity(0.15), in: Capsule())
+            }
+
+            if player.isFullScreen && player.prefs.showFullScreenStatus {
+                FullScreenStatusView()
+            }
+
+            Button { player.toggleFloat() } label: {
+                Image(systemName: player.floatOnTop ? "pin.fill" : "pin")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(player.floatOnTop ? Theme.accent : .white.opacity(0.85))
+                    .frame(width: 26, height: 26)
+                    .background(.white.opacity(player.floatOnTop ? 0.16 : 0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("窗口置顶")
+
+            Button { player.perform(.hud) } label: {
+                Image(systemName: player.showHUD ? "info.circle.fill" : "info.circle")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(player.showHUD ? Theme.accent : .white.opacity(0.85))
+                    .frame(width: 26, height: 26)
+                    .background(.white.opacity(player.showHUD ? 0.16 : 0.08), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("播放统计")
         }
         .foregroundStyle(.white)
-        .padding(.top, 34).padding(.leading, 20).padding(.trailing, 20).padding(.bottom, 30)
-        .background(LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .top, endPoint: .bottom).allowsHitTesting(false))
+        .padding(.leading, player.isFullScreen ? 20 : 78)
+        .padding(.trailing, 16)
+        .padding(.top, player.isFullScreen ? 14 : 9)
+        .padding(.bottom, 18)
+        .background(
+            LinearGradient(
+                colors: [.black.opacity(0.7), .black.opacity(0.28), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        )
+        .onHover { player.setHovering("titlebar", $0) }
     }
 
     private var secondLine: String? {
@@ -141,182 +254,286 @@ private struct TopBar: View {
     }
 }
 
-/// Persistent strip at the top of the player window (windowed mode): the traffic lights sit on its left,
-/// episode code / title follow, and the file name appears on the right for a few seconds.
-struct PlayerStatusBar: View {
-    @EnvironmentObject var player: PlayerController
-    var body: some View {
-        HStack(spacing: 9) {
-            if let b = player.episodeBadge {
-                Text(b.code).font(.system(size: 11, weight: .bold, design: .rounded)).monospacedDigit()
-                if let total = b.total {
-                    Text("\(b.episode)/\(total)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).monospacedDigit()
-                }
-                Text("·").foregroundStyle(.tertiary)
-            }
-            Text(player.title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1).truncationMode(.middle)
-            if let episodeTitle {
-                Text(episodeTitle).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 12)
-            if player.showFileName, let f = player.fileName, !f.isEmpty, f != player.title {
-                Text(f).font(.system(size: 10.5)).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
-            }
-            if player.rate != 1 {
-                Text(String(format: "%.2g×", player.rate)).font(.system(size: 10.5).bold().monospacedDigit()).foregroundStyle(.secondary)
-            }
-        }
-        .foregroundStyle(.white)
-        .padding(.leading, 78).padding(.trailing, 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(Color(white: 0.10))
-        .overlay(alignment: .bottom) { Rectangle().fill(.red).frame(height: 2) }
-        .overlay(alignment: .top) { Rectangle().fill(.green).frame(height: 2) }
-    }
+// MARK: - IINA Floating OSC
 
-    private var episodeTitle: String? {
-        if player.episodeBadge != nil {
-            let tail = player.subtitle.split(separator: "·").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-            return tail.isEmpty ? nil : tail
-        }
-        return player.subtitle.isEmpty ? nil : player.subtitle
-    }
-}
-
-/// Floating transport dock: scrubber, previous / play / next, settings. The whole dock can be dragged
-/// anywhere in the window; its centre is stored as a fraction of the window size.
-struct ControlBar: View {
+struct PlayerControlBar: View {
     @EnvironmentObject var player: PlayerController
     let size: CGSize
     let width: CGFloat
-    /// Pointer offset from the dock centre, captured once per drag so the dock follows the cursor 1:1.
+    let flipPreviewBelow: Bool
     @State private var grab: CGSize?
 
+    private var maxVolume: Double {
+        max(1, player.usesSystemVideoOutput ? 1 : player.prefs.volumeBoost)
+    }
+
+    private var volumeIcon: String {
+        if player.muted || player.volume <= 0.001 { return "speaker.slash.fill" }
+        if player.volume < 0.35 { return "speaker.wave.1.fill" }
+        if player.volume < 0.75 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
     var body: some View {
-        VStack(spacing: 9) {
-            // Grab strip across the dock's top edge: the whole width is draggable, not just the 4 pt bar.
-            Capsule().fill(.white.opacity(0.22)).frame(width: 32, height: 4)
-                .frame(maxWidth: .infinity)
-                .frame(height: 12)
-                .contentShape(Rectangle())
-                .gesture(drag)
-                .onTapGesture(count: 2) { player.resetDock() }
-                .help("拖动这个 dock；双击回到默认位置")
-            Scrubber()
-            ZStack {
-                // Transport sits on the dock's centre line; settings hugs the trailing edge.
-                HStack(spacing: 38) {
-                    barButton("backward.end.fill") { player.previous() }
-                    barButton(player.isPlaying ? "pause.fill" : "play.fill", size: 24) { player.togglePlay() }
-                    barButton("forward.end.fill") { player.next() }
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                // Left: Mute + Volume slider
+                HStack(spacing: 6) {
+                    barButton(volumeIcon, size: 14) { player.toggleMute() }
+                        .help("静音")
+                    Slider(
+                        value: Binding(
+                            get: { player.muted ? 0 : player.volume },
+                            set: { player.setVolume($0) }
+                        ),
+                        in: 0...maxVolume
+                    )
+                    .controlSize(.mini)
+                    .tint(.white)
+                    .frame(width: 72)
                 }
-                HStack {
-                    Spacer(minLength: 0)
-                    barButton("gearshape.fill") { withAnimation { player.showSettings.toggle() } }
+                .frame(minWidth: 104, alignment: .leading)
+
+                Spacer(minLength: 4)
+
+                // Center: Previous, Gobackward 10s, Play/Pause, Goforward 10s, Next
+                HStack(spacing: 14) {
+                    barButton("backward.end.fill", size: 14, enabled: player.hasPrevious || player.position > 5) {
+                        player.previous()
+                    }
+                    .help("上一个")
+                    barButton("gobackward.10", size: 15) { player.skip(false) }
+                        .help("后退 10 秒")
+                    barButton(player.isPlaying ? "pause.fill" : "play.fill", size: 22) {
+                        player.togglePlay()
+                    }
+                    .help(player.isPlaying ? "暂停" : "播放")
+                    barButton("goforward.10", size: 15) { player.skip(true) }
+                        .help("快进 10 秒")
+                    barButton("forward.end.fill", size: 14, enabled: player.hasNext) {
+                        player.next()
+                    }
+                    .help("下一个")
                 }
+
+                Spacer(minLength: 4)
+
+                // Right: Settings, Playlist/Chapters, PiP, AirPlay, Fullscreen
+                HStack(spacing: 6) {
+                    barButton("gearshape.fill", size: 14, active: player.sidebar == .settings) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            player.sidebar = player.sidebar == .settings ? .none : .settings
+                        }
+                    }
+                    .help("设置侧边栏")
+                    barButton("list.bullet", size: 14, active: player.sidebar == .playlist) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            player.sidebar = player.sidebar == .playlist ? .none : .playlist
+                        }
+                    }
+                    .help("播放列表与章节")
+                    barButton("pip", size: 14, active: player.pictureInPictureActive) {
+                        player.togglePiP()
+                    }
+                    .help("画中画")
+                    RoutePicker(controller: player.airPlay)
+                        .frame(width: 22, height: 22)
+                        .help("AirPlay")
+                    barButton(player.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", size: 13) {
+                        player.toggleFullScreen()
+                    }
+                    .help(player.isFullScreen ? "退出全屏" : "全屏")
+                }
+                .frame(minWidth: 132, alignment: .trailing)
             }
-            .frame(maxWidth: .infinity)
+
+            PlayerScrubber(flipPreviewBelow: flipPreviewBelow)
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 18).padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
         .frame(width: width)
         .background {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(.ultraThinMaterial)
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(.white.opacity(0.12)))
-                .shadow(radius: 18)
-                .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(.black.opacity(0.32))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(.white.opacity(0.14), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.45), radius: 20, y: 6)
+                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .gesture(drag)
                 .onTapGesture(count: 2) { player.resetDock() }
         }
+        .onHover { player.setHovering("osc", $0) }
     }
 
-    /// Dragging the grip or any empty part of the dock moves it; the scrubber keeps its own drag.
-    /// The gesture lives in the window's coordinate space: reading it in the dock's own space made the
-    /// dock chase its own movement and jitter.
     private var drag: some Gesture {
-        DragGesture(minimumDistance: 0, coordinateSpace: .named("playerRoot"))
+        DragGesture(minimumDistance: 2, coordinateSpace: .named("playerRoot"))
             .onChanged { v in
-                let centre = ControlBar.centre(for: player.dockAnchor, size: size, width: width)
-                if grab == nil { grab = CGSize(width: v.startLocation.x - centre.x, height: v.startLocation.y - centre.y) }
+                let centre = PlayerControlBar.centre(for: player.dockAnchor, size: size, width: width)
+                if grab == nil {
+                    grab = CGSize(width: v.startLocation.x - centre.x, height: v.startLocation.y - centre.y)
+                }
                 guard let grab else { return }
-                let target = CGPoint(x: (v.location.x - grab.width) / max(size.width, 1),
-                                     y: (v.location.y - grab.height) / max(size.height, 1))
-                player.moveDock(to: clamp(target))
+                var normX = (v.location.x - grab.width) / max(size.width, 1)
+                let normY = (v.location.y - grab.height) / max(size.height, 1)
+                if abs(normX - 0.5) * size.width < 18 { normX = 0.5 }
+                player.moveDock(to: clamp(CGPoint(x: normX, y: normY)))
             }
-            .onEnded { _ in grab = nil }
+            .onEnded { _ in
+                grab = nil
+                player.commitDock()
+            }
     }
 
-    /// Where the dock actually sits for an anchor, clamped so the whole dock stays on screen.
     static func centre(for anchor: CGPoint, size: CGSize, width: CGFloat) -> CGPoint {
-        let half = width / 2 + 16
-        let x = min(max(anchor.x * size.width, half), max(half, size.width - half))
-        let y = min(max(anchor.y * size.height, 46), max(46, size.height - 46))
+        let halfW = width / 2 + 16
+        let minY: CGFloat = 96
+        let maxY: CGFloat = max(minY, size.height - 54)
+        let x = min(max(anchor.x * size.width, halfW), max(halfW, size.width - halfW))
+        let y = min(max(anchor.y * size.height, minY), maxY)
         return CGPoint(x: x, y: y)
     }
 
     private func clamp(_ p: CGPoint) -> CGPoint {
-        let half = (width / 2 + 16) / max(size.width, 1)
-        let marginY = 60 / max(size.height, 1)
-        return CGPoint(x: min(max(p.x, half), max(half, 1 - half)),
-                       y: min(max(p.y, marginY), max(marginY, 1 - marginY)))
+        let halfW = (width / 2 + 16) / max(size.width, 1)
+        let minY = 96 / max(size.height, 1)
+        let maxY = max(minY, (size.height - 54) / max(size.height, 1))
+        return CGPoint(
+            x: min(max(p.x, halfW), max(halfW, 1 - halfW)),
+            y: min(max(p.y, minY), maxY)
+        )
     }
 
-    private func barButton(_ symbol: String, size: CGFloat = 17, enabled: Bool = true, action: @escaping () -> Void) -> some View {
+    private func barButton(_ symbol: String, size: CGFloat = 15, enabled: Bool = true, active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) == nil ? "questionmark" : symbol)
-                .font(.system(size: size, weight: .semibold)).frame(width: size + 10, height: size + 10).contentShape(Rectangle())
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(active ? Theme.accent : .white)
+                .frame(width: max(24, size + 10), height: max(24, size + 10))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(!enabled).opacity(enabled ? 1 : 0.35)
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
     }
 }
 
-/// Scrub bar with chapter ticks and live preview thumbnails (Infuse FCLivePreview).
-struct Scrubber: View {
+// MARK: - Scrubber
+
+struct PlayerScrubber: View {
     @EnvironmentObject var player: PlayerController
+    let flipPreviewBelow: Bool
     @State private var hoverX: CGFloat?
     @State private var dragging: Double?
     @State private var previewImage: CGImage?
     @State private var previewTime: Double = 0
+    @State private var showRemaining = true
 
     var body: some View {
-        HStack(spacing: 12) {
-            Text(formatTime(dragging ?? player.position)).font(.caption.monospacedDigit()).frame(minWidth: 52, alignment: .trailing)
+        HStack(spacing: 10) {
+            Text(formatTime(dragging ?? player.position))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
+                .frame(minWidth: 48, alignment: .trailing)
+
             GeometryReader { geo in
-                let w = geo.size.width
-                let frac = player.duration > 0 ? (dragging ?? player.position) / player.duration : 0
+                let w = max(1, geo.size.width)
+                let currentPos = dragging ?? player.position
+                let frac = player.duration > 0 ? min(1, max(0, currentPos / player.duration)) : 0
+                let bufferedFrac = player.duration > 0 ? min(1, max(frac, (currentPos + player.stats.bufferedSeconds) / player.duration)) : 0
+
                 ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.25)).frame(height: 5)
-                    Capsule().fill(.white).frame(width: max(0, min(w, w * frac)), height: 5)
-                    ForEach(player.chapters.dropFirst()) { c in
-                        if player.duration > 0 {
-                            Rectangle().fill(.black.opacity(0.6)).frame(width: 2, height: 5).offset(x: w * c.start / player.duration)
+                    Capsule()
+                        .fill(.white.opacity(0.22))
+                        .frame(height: 5)
+                    if bufferedFrac > frac {
+                        Capsule()
+                            .fill(.white.opacity(0.36))
+                            .frame(width: w * bufferedFrac, height: 5)
+                    }
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: w * frac, height: 5)
+                    if let hoverX, player.duration > 0, player.chapters.count > 1 {
+                        let hoverT = Double(min(max(0, hoverX), w) / w) * player.duration
+                        if let ch = player.chapters.last(where: { $0.start <= hoverT }) {
+                            let sFrac = min(1, max(0, ch.start / player.duration))
+                            let eFrac = min(1, max(sFrac, (ch.end > ch.start ? ch.end : player.duration) / player.duration))
+                            Capsule()
+                                .fill(Theme.accent.opacity(0.45))
+                                .frame(width: max(2, w * (eFrac - sFrac)), height: 5)
+                                .offset(x: w * sFrac)
                         }
                     }
-                    Circle().fill(.white).frame(width: 13, height: 13).offset(x: max(0, min(w, w * frac)) - 6.5)
+                    ForEach(player.chapters.dropFirst()) { c in
+                        if player.duration > 0 {
+                            Rectangle()
+                                .fill(.black.opacity(0.6))
+                                .frame(width: 2, height: 5)
+                                .offset(x: w * min(1, max(0, c.start / player.duration)))
+                        }
+                    }
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 13, height: 13)
+                        .shadow(color: .black.opacity(0.4), radius: 2)
+                        .offset(x: w * frac - 6.5)
                         .opacity(hoverX != nil || dragging != nil ? 1 : 0)
+
                     if let x = hoverX ?? dragging.map({ CGFloat($0 / max(1, player.duration)) * w }) {
                         PreviewBubble(image: previewImage, time: previewTime, chapter: chapterTitle(at: previewTime))
-                            .offset(x: min(max(0, x - 100), w - 200), y: -100)
+                            .offset(
+                                x: min(max(0, x - 100), max(0, w - 200)),
+                                y: flipPreviewBelow ? 90 : -100
+                            )
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(height: 16).contentShape(Rectangle())
+                .frame(height: 16)
+                .contentShape(Rectangle())
                 .onContinuousHover { phase in
                     switch phase {
-                    case .active(let p): hoverX = p.x; requestPreview(Double(p.x / w) * player.duration)
-                    case .ended: hoverX = nil
+                    case .active(let p):
+                        hoverX = p.x
+                        let t = Double(min(max(0, p.x), w) / w) * player.duration
+                        requestPreview(t)
+                    case .ended:
+                        hoverX = nil
                     }
                 }
-                .gesture(DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        let t = Double(min(max(0, v.location.x), w) / w) * player.duration
-                        dragging = t; requestPreview(t); player.flashControls()
-                    }
-                    .onEnded { _ in if let t = dragging { player.seek(to: t) }; dragging = nil })
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            let t = Double(min(max(0, v.location.x), w) / w) * player.duration
+                            dragging = t
+                            requestPreview(t)
+                            player.flashControls()
+                        }
+                        .onEnded { _ in
+                            if let t = dragging { player.seek(to: t) }
+                            dragging = nil
+                        }
+                )
             }
             .frame(height: 16)
-            Text("-" + formatTime(max(0, player.duration - (dragging ?? player.position)))).font(.caption.monospacedDigit()).frame(minWidth: 58, alignment: .leading)
+
+            Button { showRemaining.toggle() } label: {
+                let text = showRemaining
+                    ? "-" + formatTime(max(0, player.duration - (dragging ?? player.position)))
+                    : formatTime(player.duration)
+                Text(text)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(minWidth: 54, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .help("点击切换剩余时间 / 总时长")
         }
     }
 
@@ -338,24 +555,129 @@ private struct PreviewBubble: View {
     let image: CGImage?
     let time: Double
     let chapter: String?
+
     var body: some View {
         VStack(spacing: 4) {
             Group {
                 if let image { Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fill) }
                 else { Rectangle().fill(.black.opacity(0.6)) }
             }
-            .frame(width: 200, height: 112).clipShape(RoundedRectangle(cornerRadius: 8))
+            .frame(width: 200, height: 112)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.4)))
-            Text([formatTime(time), chapter].compactMap { $0 }.joined(separator: " · ")).font(.caption2.bold().monospacedDigit())
-                .padding(.horizontal, 6).padding(.vertical, 2).background(.black.opacity(0.6), in: Capsule())
+
+            Text([formatTime(time), chapter].compactMap { $0 }.joined(separator: " · "))
+                .font(.caption2.bold().monospacedDigit())
+                .lineLimit(1)
+                .frame(maxWidth: 220)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(.black.opacity(0.65), in: Capsule())
         }
         .frame(width: 200)
     }
 }
 
+private struct FullScreenStatusView: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            HStack(spacing: 8) {
+                Text(Self.timeFormatter.string(from: ctx.date))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                if let battery = Self.batteryInfo() {
+                    HStack(spacing: 3) {
+                        Image(systemName: battery.symbol)
+                            .font(.system(size: 11.5))
+                        Text("\(battery.percent)%")
+                            .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                    }
+                }
+            }
+            .foregroundStyle(.white.opacity(0.85))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(.white.opacity(0.1), in: Capsule())
+        }
+    }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static func batteryInfo() -> (percent: Int, symbol: String)? {
+        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
+        }
+        for ps in list {
+            guard let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any],
+                  let type = desc[kIOPSTypeKey] as? String, type == kIOPSInternalBatteryType,
+                  let capacity = desc[kIOPSCurrentCapacityKey] as? Int else {
+                continue
+            }
+            let charging = (desc[kIOPSIsChargingKey] as? Bool) ?? false
+            let plugged = (desc[kIOPSPowerSourceStateKey] as? String) == kIOPSACPowerValue
+            let symbol: String
+            if charging || plugged {
+                symbol = "battery.100percent.bolt"
+            } else if capacity > 75 {
+                symbol = "battery.100percent"
+            } else if capacity > 50 {
+                symbol = "battery.75percent"
+            } else if capacity > 25 {
+                symbol = "battery.50percent"
+            } else {
+                symbol = "battery.25percent"
+            }
+            return (capacity, symbol)
+        }
+        return nil
+    }
+}
+
+// MARK: - Top-Right OSD
+
+private struct PlayerOSDView: View {
+    let osd: PlayerOSD
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: osd.symbol)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text(osd.text)
+                    .font(.system(size: 13, weight: .medium))
+                    .monospacedDigit()
+            }
+            if let progress = osd.progress {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.2))
+                        Capsule().fill(Theme.accent).frame(width: geo.size.width * min(1, max(0, progress)))
+                    }
+                }
+                .frame(height: 3)
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(minWidth: 140, maxWidth: 260)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.black.opacity(0.3)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.white.opacity(0.14)))
+    }
+}
+
+// MARK: - Skip / UpNext / HUD
+
 private struct SkipButton: View {
     @EnvironmentObject var player: PlayerController
     let offer: SkipOffer
+
     var body: some View {
         HStack(spacing: 8) {
             Button { player.performSkip() } label: {
@@ -383,6 +705,7 @@ private struct UpNextCard: View {
     @EnvironmentObject var player: PlayerController
     let title: String
     let seconds: Int
+
     var body: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
@@ -400,6 +723,7 @@ private struct UpNextCard: View {
 /// Playback statistics overlay (Infuse PlaybackHUDStatistics, ⌃⌘I).
 private struct HUDView: View {
     @EnvironmentObject var player: PlayerController
+
     var body: some View {
         let s = player.stats
         VStack(alignment: .leading, spacing: 3) {
@@ -426,6 +750,7 @@ private struct HUDView: View {
         .padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
         .frame(maxWidth: 560, alignment: .leading)
     }
+
     private func row(_ k: String, _ v: String) -> some View {
         HStack(alignment: .top) { Text(k).foregroundStyle(.orange).frame(width: 64, alignment: .leading); Text(v).lineLimit(2) }
     }

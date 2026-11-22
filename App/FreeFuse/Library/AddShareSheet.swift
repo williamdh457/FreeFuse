@@ -40,7 +40,7 @@ struct AddShareSheet: View {
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack { Button { dismiss() } label: { Image(systemName: "xmark").padding(8).background(.quaternary, in: Circle()) }.buttonStyle(.plain); Spacer() }
+                HStack { Button { dismiss() } label: { Image(systemName: "xmark").padding(8).background(.quaternary, in: Circle()) }.buttonStyle(.plain).keyboardShortcut(.cancelAction); Spacer() }
                     .padding(.bottom, 12)
                 Button { directURL() } label: { Label("通过直接 URL", systemImage: "network") }.buttonStyle(.plain).padding(.vertical, 5)
                 Button { model.route = .downloads; dismiss() } label: { Label("下载", systemImage: "icloud.and.arrow.down") }.buttonStyle(.plain).padding(.vertical, 5)
@@ -84,7 +84,20 @@ struct AddShareSheet: View {
                     Text("在局域网中发现").font(.caption).foregroundStyle(.secondary)
                     CardGroup {
                         ForEach(discovered) { d in
-                            Button { kind = d.kind == .smb ? .smb : d.kind == .webdav ? .webdav : d.kind == .upnp ? .upnp : .jellyfin; ShareForm.prefill = d } label: {
+                            Button {
+                                switch d.kind {
+                                case .smb: kind = .smb
+                                case .webdav: kind = .webdav
+                                case .upnp: kind = .upnp
+                                case .ftp: kind = .ftp
+                                case .nfs: kind = .nfs
+                                case .emby: kind = .emby
+                                case .plex: kind = .plex
+                                case .jellyfin: kind = .jellyfin
+                                default: kind = .jellyfin
+                                }
+                                ShareForm.prefill = d
+                            } label: {
                                 HStack {
                                     Label(d.name, systemImage: "wifi")
                                     if d.kind == .upnp, d.serverID?.localizedCaseInsensitiveContains("plex") == true {
@@ -218,7 +231,7 @@ struct ShareForm: View {
                         Text("开启“在全部中显示”后，同一部影片在本地硬盘和各服务器上的副本会合并为一项，点开即可选择从哪里播放。").font(.caption).foregroundStyle(.secondary)
                     } else {
                         Toggle("在资料库中显示（扫描并识别海报元数据）", isOn: $showInLibrary)
-                        Text("关闭时为直连模式：按需读取服务器资料，启动快、占用少，适合大型媒体库。").font(.caption).foregroundStyle(.secondary)
+                        Text("关闭后只在“文件”中按文件夹浏览，不会自动扫描海报和剧集信息到资料库。").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if let error { Text(error).foregroundStyle(.red).font(.callout) }
@@ -227,7 +240,7 @@ struct ShareForm: View {
             HStack {
                 Spacer()
                 Button { add() } label: { (busy ? Text("正在连接…") : Text("添加")).frame(width: 110) }
-                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(busy || address.isEmpty)
+                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(busy || address.isEmpty).keyboardShortcut(.defaultAction)
                 Spacer()
             }.padding(.bottom, 22)
         }

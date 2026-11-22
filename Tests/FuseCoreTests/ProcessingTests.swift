@@ -105,4 +105,46 @@ final class ProcessingTests: XCTestCase {
         XCTAssertEqual(samples.count, 300)
         for value in samples { XCTAssertEqual(value, 0.1, accuracy: 0.00001) }
     }
+
+    func testNightModeCompressesLoudTransientsAndRespectsLimiter() throws {
+        let processor = PCMProcessor()
+        var settings = AudioProcessingSettings()
+        settings.nightMode = true
+        // Feed 0.4s quiet (0.04) followed by 0.4s loud (0.9) at 48kHz stereo
+        let quiet = [Float](repeating: 0.04, count: 4800 * 2)
+        let loud = [Float](repeating: 0.90, count: 4800 * 2)
+        var out: [(Data, Double)] = []
+        for _ in 0..<4 {
+            out += try processor.process(quiet.withUnsafeBytes { Data($0) }, rate: 48000, channels: 2, pts: 0, settings: settings)
+        }
+        for _ in 0..<4 {
+            out += try processor.process(loud.withUnsafeBytes { Data($0) }, rate: 48000, channels: 2, pts: 0.4, settings: settings)
+        }
+        out += processor.finish()
+        let samples = out.flatMap { $0.0.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } }
+        XCTAssertEqual(samples.count, 8 * 4800 * 2)
+        let peak = samples.map(abs).max() ?? 0
+        XCTAssertLessThanOrEqual(peak, 1.0)
+        // Quiet tail should be boosted / loud tail compressed relative to raw 0.90/0.04 = 22.5x
+        let quietAvg = samples.prefix(4800 * 2).map(abs).reduce(0, +) / Float(4800 * 2)
+        let loudAvg = samples.suffix(4800 * 2).map(abs).reduce(0, +) / Float(4800 * 2)
+        XCTAssertGreaterThan(quietAvg, 0.04)
+        XCTAssertLessThan(loudAvg / max(quietAvg, 1e-5), 22.5)
+    }
+
+    func testNativeChannelLayoutPreservation() throws {
+        var layout = AVChannelLayout()
+        XCTAssertGreaterThanOrEqual(av_channel_layout_from_string(&layout, "5.1"), 0)
+        defer { av_channel_layout_uninit(&layout) }
+        let labels = AudioChannelMapping.labels(for: layout)
+        XCTAssertEqual(labels, [kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+                                kAudioChannelLabel_LFEScreen, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround])
+        let processor = PCMProcessor()
+        var settings = AudioProcessingSettings()
+        settings.nightMode = true
+        let input = (0..<(4800 * 6)).map { Float($0 % 6) * 0.1 }
+        let result = try processor.process(input.withUnsafeBytes { Data($0) }, rate: 48000, channels: 6, pts: 0, settings: settings, layoutName: "5.1") + processor.finish()
+        let count = result.reduce(0) { $0 + $1.0.count / (4 * 6) }
+        XCTAssertEqual(count, 4800)
+    }
 }

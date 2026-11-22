@@ -163,7 +163,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
                     needsComposition: req.subtitle != nil || req.requiresVideoComposition, interlaced: st.isInterlaced,
-                    dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
+                    rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
                 if route.path == .system {
                     do { systemVideo = try SystemVideoRenderer(demuxer: d, streamIndex: Int(v), clock: clock) }
@@ -178,7 +178,13 @@ public final class PlayerEngine: @unchecked Sendable {
                 }
             }
             if a >= 0 { try startAudio(Int(a)) }
-            if let v = tracks.video { let st = d.info.streams[v]; subtitles.storageSize = CGSize(width: st.width, height: st.height) }
+            if let v = tracks.video {
+                let st = d.info.streams[v]
+                let rot = st.clockwiseRotation
+                subtitles.storageSize = (rot == 90 || rot == 270)
+                    ? CGSize(width: st.height, height: st.width)
+                    : CGSize(width: st.width, height: st.height)
+            }
             if let s = req.subtitle { try? attachSubtitle(s, refresh: false) }
             clock.setTime(req.startTime, running: false)
             wantsPlay = req.autoplay
@@ -319,6 +325,7 @@ public final class PlayerEngine: @unchecked Sendable {
     /// Waits (off the caller's thread) until the first frame after a seek/open is decoded, then starts the clock.
     private func prerollThenStart(at t: Double, generation gen: Int, minVideoSerial: Int = 0, minAudioSerial: Int = 0) {
         let deadline = Date().addingTimeInterval(10)
+        var firstVideoAt: Date?
         func poll() {
             guard gen == seekGeneration else { return }
             if let failure = audioOutput?.failure { handleAudioOutputFailure(failure); return }
@@ -328,7 +335,14 @@ public final class PlayerEngine: @unchecked Sendable {
                 if !fallbackToSoftware(failure) { fail(failure) }; return
             }
             let frame = videoDecoder?.output.peek()
-            let videoReady = systemVideo.map { $0.bufferedAhead > 0.05 || $0.reachedEOF } ?? (videoDecoder == nil || (frame.map { $0.serial >= minVideoSerial } ?? false) || videoDecoder?.output.headIsEOF == true)
+            let hasValidFrame = frame.map { $0.serial >= minVideoSerial } ?? false
+            if hasValidFrame && firstVideoAt == nil { firstVideoAt = Date() }
+            let videoReady = systemVideo.map { $0.bufferedAhead > 0.05 || $0.reachedEOF } ?? (
+                videoDecoder == nil
+                || videoDecoder?.output.headIsEOF == true
+                || (hasValidFrame && ((videoDecoder?.output.count ?? 0) >= 3
+                    || (firstVideoAt.map { Date().timeIntervalSince($0) >= 0.08 } ?? false)))
+            )
             let audioReady = (audioDecoder == nil && passthrough == nil)
                 || (audioOutput?.bufferedAhead ?? 0) > 0.2 || audioOutput?.reachedEOF == true
                 || (audioDecoder?.output.count ?? passthrough?.output.count ?? 0) >= 3
@@ -460,7 +474,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
             needsComposition: requiresComposition || subtitleSource != nil, interlaced: st.isInterlaced,
-            dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
+            rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
         let position = currentTime; clock.pause()
         systemVideo?.stop(); systemVideo = nil; videoDecoder?.stop(); videoDecoder = nil

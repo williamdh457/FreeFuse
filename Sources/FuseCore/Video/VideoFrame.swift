@@ -13,6 +13,7 @@ public final class VideoFrame: @unchecked Sendable {
     public let width: Int
     public let height: Int
     public let sampleAspect: Double
+    public let rotation: Int
     public let pixelFormat: AVPixelFormat
     public let isHardware: Bool
     /// Per-frame HDR10+ / dynamic peak if present (nits).
@@ -22,10 +23,11 @@ public final class VideoFrame: @unchecked Sendable {
     public let doviMetadata: UnsafePointer<AVDOVIMetadata>?
     public let isInterlaced: Bool
 
-    init(frame: Frame, pts: Double, duration: Double, serial: Int, streamColor: ColorInfo) {
+    init(frame: Frame, pts: Double, duration: Double, serial: Int, streamColor: ColorInfo, rotation: Int = 0) {
         nativeBuffer = nil; nativeDovi = nil
         self.frame = frame
         self.pts = pts; self.duration = duration; self.serial = serial
+        self.rotation = rotation
         let f = frame.ptr.pointee
         width = Int(f.width); height = Int(f.height)
         sampleAspect = f.sample_aspect_ratio.num > 0 ? f.sample_aspect_ratio.double : 1
@@ -78,11 +80,11 @@ public final class VideoFrame: @unchecked Sendable {
         color = c
     }
 
-    init(pixelBuffer: CVPixelBuffer, pts: Double, duration: Double, serial: Int, color: ColorInfo, aspect: Double, dovi: DoviRenderMetadata?, hdr: HDR10PlusMetadata? = nil) {
+    init(pixelBuffer: CVPixelBuffer, pts: Double, duration: Double, serial: Int, color: ColorInfo, aspect: Double, rotation: Int = 0, dovi: DoviRenderMetadata?, hdr: HDR10PlusMetadata? = nil) {
         nativeBuffer = pixelBuffer; nativeDovi = dovi; frame = nil
         self.pts = pts; self.duration = duration; self.serial = serial; self.color = color
         width = CVPixelBufferGetWidth(pixelBuffer); height = CVPixelBufferGetHeight(pixelBuffer)
-        sampleAspect = aspect; pixelFormat = AV_PIX_FMT_VIDEOTOOLBOX; isHardware = true
+        sampleAspect = aspect; self.rotation = rotation; pixelFormat = AV_PIX_FMT_VIDEOTOOLBOX; isHardware = true
         hdr10Plus = hdr
         dynamicPeak = dovi?.maximumNits ?? hdr?.peak; doviMetadata = nil; isInterlaced = false
     }
@@ -93,5 +95,9 @@ public final class VideoFrame: @unchecked Sendable {
         return Unmanaged<CVPixelBuffer>.fromOpaque(UnsafeRawPointer(raw)).takeUnretainedValue()
     }
 
-    public var displaySize: CGSize { CGSize(width: Double(width) * sampleAspect, height: Double(height)) }
+    public var displaySize: CGSize {
+        let w = Double(width) * sampleAspect
+        let h = Double(height)
+        return (rotation == 90 || rotation == 270) ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+    }
 }

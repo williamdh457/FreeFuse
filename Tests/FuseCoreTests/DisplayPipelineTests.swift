@@ -57,4 +57,176 @@ final class DisplayPipelineTests: XCTestCase {
         XCTAssertTrue(limited.wantsEDR)
         XCTAssertFalse(renderer.outputConfig(for: c, display: .init(headroom: 1, edrAllowed: false)).wantsEDR)
     }
+
+    private func quadrantFrame(rotation: Int) throws -> VideoFrame {
+        // 64x32 full-range YUV420P:
+        //   TL (x<32, y<16) = Red   (R=235, G=16,  B=16)  -> Y=76,  U=90,  V=240
+        //   TR (x>=32,y<16) = Green (R=16,  G=235, B=16)  -> Y=150, U=54,  V=34
+        //   BL (x<32, y>=16)= Blue  (R=16,  G=16,  B=235) -> Y=29,  U=240, V=110
+        //   BR (x>=32,y>=16)= White (R=235, G=235, B=235) -> Y=235, U=128, V=128
+        let f = Frame()
+        f.ptr.pointee.width = 64; f.ptr.pointee.height = 32
+        f.ptr.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        XCTAssertEqual(av_frame_get_buffer(f.ptr, 0), 0)
+        let yBase = try XCTUnwrap(f.ptr.pointee.data_ptr(0))
+        let uBase = try XCTUnwrap(f.ptr.pointee.data_ptr(1))
+        let vBase = try XCTUnwrap(f.ptr.pointee.data_ptr(2))
+        let yLS = Int(f.ptr.pointee.linesize_at(0))
+        let uLS = Int(f.ptr.pointee.linesize_at(1))
+        let vLS = Int(f.ptr.pointee.linesize_at(2))
+        for y in 0..<32 {
+            for x in 0..<64 {
+                let val: UInt8 = (y < 16) ? (x < 32 ? 76 : 150) : (x < 32 ? 29 : 235)
+                yBase[y * yLS + x] = val
+            }
+        }
+        for y in 0..<16 {
+            for x in 0..<32 {
+                let u: UInt8 = (y < 8) ? (x < 16 ? 90 : 54) : (x < 16 ? 240 : 128)
+                let v: UInt8 = (y < 8) ? (x < 16 ? 240 : 34) : (x < 16 ? 110 : 128)
+                uBase[y * uLS + x] = u
+                vBase[y * vLS + x] = v
+            }
+        }
+        var c = ColorInfo(); c.primaries = .bt709; c.matrix = .bt709; c.fullRange = true
+        return VideoFrame(frame: f, pts: 0, duration: 1 / 24, serial: 0, streamColor: c, rotation: rotation)
+    }
+
+    private func sampleRGBA(_ img: CGImage, x: Int, y: Int) throws -> (r: Int, g: Int, b: Int) {
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let ctx = try XCTUnwrap(CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(img, in: CGRect(x: -x, y: -(img.height - 1 - y), width: img.width, height: img.height))
+        return (Int(pixel[0]), Int(pixel[1]), Int(pixel[2]))
+    }
+
+    func testRotationDisplaySizeAndPixelOrientation() throws {
+        let offscreen = OffscreenRenderer()
+        let img0 = try offscreen.render(try quadrantFrame(rotation: 0))
+        XCTAssertEqual(img0.width, 64); XCTAssertEqual(img0.height, 32)
+        // 0 deg: TL=Red, TR=Green, BL=Blue, BR=White
+        let tl0 = try sampleRGBA(img0, x: 8, y: 4)
+        let tr0 = try sampleRGBA(img0, x: 56, y: 4)
+        let bl0 = try sampleRGBA(img0, x: 8, y: 28)
+        let br0 = try sampleRGBA(img0, x: 56, y: 28)
+        XCTAssertGreaterThan(tl0.r, 180); XCTAssertLessThan(tl0.g, 80); XCTAssertLessThan(tl0.b, 80)
+        XCTAssertGreaterThan(tr0.g, 180); XCTAssertLessThan(tr0.r, 80)
+        XCTAssertGreaterThan(bl0.b, 180); XCTAssertLessThan(bl0.r, 80)
+        XCTAssertGreaterThan(br0.r, 200); XCTAssertGreaterThan(br0.g, 200); XCTAssertGreaterThan(br0.b, 200)
+
+        // 90 deg CW: TL->TR (Red), TR->BR (Green), BR->BL (White), BL->TL (Blue)
+        let img90 = try offscreen.render(try quadrantFrame(rotation: 90))
+        XCTAssertEqual(img90.width, 32); XCTAssertEqual(img90.height, 64)
+        let tl90 = try sampleRGBA(img90, x: 6, y: 8)
+        let tr90 = try sampleRGBA(img90, x: 26, y: 8)
+        let bl90 = try sampleRGBA(img90, x: 6, y: 56)
+        let br90 = try sampleRGBA(img90, x: 26, y: 56)
+        XCTAssertGreaterThan(tl90.b, 180); XCTAssertLessThan(tl90.r, 80) // Blue
+        XCTAssertGreaterThan(tr90.r, 180); XCTAssertLessThan(tr90.g, 80) // Red
+        XCTAssertGreaterThan(bl90.r, 200); XCTAssertGreaterThan(bl90.g, 200); XCTAssertGreaterThan(bl90.b, 200) // White
+        XCTAssertGreaterThan(br90.g, 180); XCTAssertLessThan(br90.r, 80) // Green
+
+        // 180 deg CW: TL=White, TR=Blue, BL=Green, BR=Red
+        let img180 = try offscreen.render(try quadrantFrame(rotation: 180))
+        XCTAssertEqual(img180.width, 64); XCTAssertEqual(img180.height, 32)
+        let tl180 = try sampleRGBA(img180, x: 8, y: 4)
+        let br180 = try sampleRGBA(img180, x: 56, y: 28)
+        XCTAssertGreaterThan(tl180.r, 200); XCTAssertGreaterThan(tl180.g, 200); XCTAssertGreaterThan(tl180.b, 200)
+        XCTAssertGreaterThan(br180.r, 180); XCTAssertLessThan(br180.g, 80); XCTAssertLessThan(br180.b, 80)
+
+        // 270 deg CW: TL=Green, TR=White, BL=Red, BR=Blue
+        let img270 = try offscreen.render(try quadrantFrame(rotation: 270))
+        XCTAssertEqual(img270.width, 32); XCTAssertEqual(img270.height, 64)
+        let tl270 = try sampleRGBA(img270, x: 6, y: 8)
+        let tr270 = try sampleRGBA(img270, x: 26, y: 8)
+        let bl270 = try sampleRGBA(img270, x: 6, y: 56)
+        let br270 = try sampleRGBA(img270, x: 26, y: 56)
+        XCTAssertGreaterThan(tl270.g, 180); XCTAssertLessThan(tl270.r, 80) // Green
+        XCTAssertGreaterThan(tr270.r, 200); XCTAssertGreaterThan(tr270.g, 200); XCTAssertGreaterThan(tr270.b, 200) // White
+        XCTAssertGreaterThan(bl270.r, 180); XCTAssertLessThan(bl270.g, 80) // Red
+        XCTAssertGreaterThan(br270.b, 180); XCTAssertLessThan(br270.r, 80) // Blue
+    }
+
+    func testFFmpegDisplayRotationMetadataEndToEnd() throws {
+        let raw = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ff-rot-raw-\(UUID().uuidString).mp4")
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ff-rot-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: raw); try? FileManager.default.removeItem(at: tmp) }
+        // Landscape 64x32 (left=red, right=blue) tagged with -display_rotation -90 (90 deg CW -> portrait 32x64, top=red, bottom=blue)
+        let p1 = Process()
+        p1.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        p1.arguments = [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=32x32:d=0.5",
+            "-f", "lavfi", "-i", "color=c=blue:s=32x32:d=0.5",
+            "-filter_complex", "[0:v][1:v]hstack=inputs=2[v]",
+            "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", raw.path
+        ]
+        try p1.run(); p1.waitUntilExit()
+        guard p1.terminationStatus == 0 else { throw XCTSkip("ffmpeg unavailable") }
+        let p2 = Process()
+        p2.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        p2.arguments = ["-y", "-v", "error", "-display_rotation", "-90", "-i", raw.path, "-c", "copy", tmp.path]
+        try p2.run(); p2.waitUntilExit()
+        guard p2.terminationStatus == 0 else { throw XCTSkip("ffmpeg rotation remux unavailable") }
+
+        let demuxer = try Demuxer(url: tmp.path)
+        let st = try XCTUnwrap(demuxer.info.videoStreams.first)
+        XCTAssertEqual(st.clockwiseRotation, 90)
+        XCTAssertEqual(PlaybackPolicy.video(preference: .automatic, codec: st.codec, color: st.color,
+            output: VideoOutputCapabilities(systemLayerAvailable: true, supportsHDR: true, supportsDolbyVision: true),
+            hardwareAllowed: true, needsComposition: false, interlaced: st.isInterlaced, rotation: st.clockwiseRotation).path, .metal)
+
+        let engine = PlayerEngine(); defer { engine.close() }
+        var req = PlayerEngine.OpenRequest(url: tmp.path)
+        req.autoplay = false
+        try engine.open(req)
+        let deadline = Date().addingTimeInterval(5)
+        while engine.state != .paused, Date() < deadline { usleep(2000) }
+        let frame = try XCTUnwrap(engine.presenter.current)
+        XCTAssertEqual(frame.displaySize.width, 32, accuracy: 0.1)
+        XCTAssertEqual(frame.displaySize.height, 64, accuracy: 0.1)
+        let rendered = try OffscreenRenderer().render(frame)
+        XCTAssertEqual(rendered.width, 32); XCTAssertEqual(rendered.height, 64)
+        let topPx = try sampleRGBA(rendered, x: 16, y: 10)
+        let botPx = try sampleRGBA(rendered, x: 16, y: 54)
+        XCTAssertGreaterThan(topPx.r, 180); XCTAssertLessThan(topPx.b, 80)
+        XCTAssertGreaterThan(botPx.b, 180); XCTAssertLessThan(botPx.r, 80)
+    }
+
+    func testFramePresenter60FPSPhaseJitterZeroDrops() throws {
+        let presenter = FramePresenter()
+        let queue = FrameQueue<VideoFrame>(capacity: 160)
+        presenter.attach(queue)
+        let f = Frame()
+        f.ptr.pointee.width = 16; f.ptr.pointee.height = 16
+        f.ptr.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        XCTAssertEqual(av_frame_get_buffer(f.ptr, 0), 0)
+        for i in 0..<120 {
+            queue.put(VideoFrame(frame: f.clone(), pts: Double(i) / 60.0, duration: 1.0 / 60.0, serial: 0, streamColor: ColorInfo()), serial: 0)
+        }
+        queue.putEOF(serial: 0)
+        for i in 0..<120 {
+            let jitter = (i % 2 == 0 ? 0.003 : -0.003)
+            let t = Double(i) / 60.0 + jitter
+            _ = presenter.frame(for: t, force: false, tolerance: 0.0075)
+        }
+        XCTAssertEqual(presenter.presented, 120)
+        XCTAssertEqual(presenter.dropped, 0)
+    }
+
+    func testPreviewGeneratorProducesThumbnailsQuickly() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sample = root.appendingPathComponent("Samples/Engine/avsync.mp4")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: sample.path), "sample missing")
+        let gen = PreviewGenerator(url: sample.path)
+        for ts in [0.5, 1.5, 2.5] {
+            let exp = expectation(description: "thumb-\(ts)")
+            var got: CGImage?
+            gen.request(at: ts) { img, _ in got = img; exp.fulfill() }
+            wait(for: [exp], timeout: 5)
+            XCTAssertNotNil(got)
+            XCTAssertEqual(got?.width, 320)
+        }
+    }
 }

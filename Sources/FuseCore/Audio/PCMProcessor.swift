@@ -11,9 +11,14 @@ final class PCMProcessor {
     deinit { reset() }
     func reset() { avfilter_graph_free(&graph); source = nil; sink = nil; key = "" }
 
-    func process(_ data: Data, rate: Int, channels: Int, pts: Double, settings: AudioProcessingSettings) throws -> [(Data, Double)] {
+    func process(_ data: Data, rate: Int, channels: Int, pts: Double, settings: AudioProcessingSettings, layoutName overrideLayout: String? = nil) throws -> [(Data, Double)] {
         self.channels = channels
-        var layout = AVChannelLayout(); av_channel_layout_default(&layout, Int32(channels))
+        var layout = AVChannelLayout()
+        if let overrideLayout, !overrideLayout.isEmpty, av_channel_layout_from_string(&layout, overrideLayout) >= 0 {
+            // keep native layout (e.g. 5.1(back) vs 5.1(side))
+        } else {
+            av_channel_layout_default(&layout, Int32(channels))
+        }
         defer { av_channel_layout_uninit(&layout) }
         var description = [CChar](repeating: 0, count: 128)
         av_channel_layout_describe(&layout, &description, description.count)
@@ -24,8 +29,11 @@ final class PCMProcessor {
             let boost = pow(10, settings.centerBoostDB / 20)
             filters.append("pan=\(layoutName)|" + (0..<channels).map { "c\($0)=\($0 == centerIndex ? boost : 1)*c\($0)" }.joined(separator: "|"))
         }
+        if settings.nightMode {
+            filters.append("acompressor=threshold=-20dB:ratio=4:attack=15:release=250:makeup=2")
+        }
         if settings.normalize { filters.append("loudnorm=I=-16:TP=-1.5:LRA=11:linear=false") }
-        if settings.limiter { filters.append("alimiter=limit=0.98:level=false:latency=true") }
+        if settings.limiter || settings.nightMode { filters.append("alimiter=limit=0.98:level=false:latency=true") }
         filters.append("aformat=sample_fmts=flt:sample_rates=\(rate):channel_layouts=\(layoutName)")
         let chain = filters.joined(separator: ",")
         let next = "\(rate)/\(channels)/\(chain)"
@@ -75,7 +83,8 @@ public struct AudioProcessingSettings: Sendable, Equatable {
     public var lfeMixLevel: Double = 0
     public var centerBoostDB: Double = 0
     public var normalize = false
+    public var nightMode = false
     public var limiter = true
     public init() {}
-    var requiresPCM: Bool { gain > 1 || normalize || centerBoostDB != 0 || centerMixLevel != 0.7071 || lfeMixLevel != 0 }
+    var requiresPCM: Bool { gain > 1 || normalize || nightMode || centerBoostDB != 0 || centerMixLevel != 0.7071 || lfeMixLevel != 0 }
 }

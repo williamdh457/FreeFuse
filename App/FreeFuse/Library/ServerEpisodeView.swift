@@ -45,7 +45,14 @@ struct ServerEpisodeView: View {
                 }
                 VStack(alignment: .leading, spacing: 30) {
                     if let show {
-                        Button { model.path.append(.serverItem(connectionID, show)) } label: {
+                        Button {
+                            if model.path.count >= 2, case .serverItem(let cid, let s) = model.path[model.path.count - 2],
+                               cid == connectionID, s.id == show.id {
+                                model.path.removeLast()
+                            } else {
+                                model.path.append(.serverItem(connectionID, show))
+                            }
+                        } label: {
                             Label("前往「\(show.title)」全部剧集", systemImage: "rectangle.stack")
                                 .font(.system(size: 13, weight: .medium))
                                 .padding(.horizontal, 14).padding(.vertical, 7).background(Color.primary.opacity(0.07), in: Capsule())
@@ -65,8 +72,8 @@ struct ServerEpisodeView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle(heading(e) ?? e.title)
-        .task { await reload() }
         .task(id: "\(item.id)-\(model.refreshToken)") {
+            await reload()
             libraryRef = try? await model.backend.libraryItem(connectionID: connectionID, serverItemID: item.id)
             if let ref = libraryRef { isFavorite = (try? await model.store.isFavorite(ref)) ?? false }
         }
@@ -83,7 +90,12 @@ struct ServerEpisodeView: View {
 
     private func play(_ e: ServerItem, start: Double?) {
         let rest = siblings.drop(while: { $0.id != e.id }).dropFirst().map { QueueItem.server(connectionID, $0) }
-        model.playServer(connectionID, e, startOverride: start, queue: Array(rest))
+        var chosen = e
+        if let version, let idx = chosen.versions.firstIndex(where: { $0.id == version }), idx > 0 {
+            let v = chosen.versions.remove(at: idx)
+            chosen.versions.insert(v, at: 0)
+        }
+        model.playServer(connectionID, chosen, startOverride: start, queue: Array(rest))
     }
 
     private func heading(_ e: ServerItem) -> String? {

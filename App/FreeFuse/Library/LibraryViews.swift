@@ -21,13 +21,20 @@ struct MoviesView: View {
     var body: some View {
         ScrollView {
             if loaded && tiles.isEmpty {
-                EmptyState(symbol: "film", title: "没有电影", message: "添加含电影的文件夹或服务器后会显示在这里。")
+                if filter != MovieFilter() || model.hideOffline {
+                    VStack(spacing: 12) {
+                        EmptyState(symbol: "line.3.horizontal.decrease.circle", title: "无匹配结果", message: "当前筛选条件下没有符合的电影。")
+                        Button("清除筛选") { filter = MovieFilter(); model.hideOffline = false }.buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    EmptyState(symbol: "film", title: "没有电影", message: "添加含电影的文件夹或服务器后会显示在这里。")
+                }
             } else {
                 PosterGrid(items: tiles) { tile in
                     switch tile {
                     case .movie(let item): MovieTile(item: item)
                     case .collection(let c, let count):
-                        Button { model.path.append(.collection(c.id!, c.name)) } label: {
+                        Button { if let id = c.id { model.path.append(.collection(id, c.name)) } } label: {
                             PosterCard(source: .remote(c.posterURL.flatMap(URL.init(string:))), title: c.name, subtitle: "\(count) 部电影")
                         }.buttonStyle(.plain)
                     }
@@ -45,12 +52,17 @@ struct MoviesView: View {
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItemGroup {
-            Menu {
-                Picker("排序", selection: Binding(get: { sort ?? model.prefs.sortOrder }, set: { sort = $0 })) {
-                    ForEach(LibrarySortOrder.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-                Toggle("升序", isOn: $ascending)
-            } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+            if preset != .topRated {
+                Menu {
+                    Picker("排序", selection: Binding(get: { sort ?? model.prefs.sortOrder }, set: { newSort in
+                        sort = newSort
+                        ascending = (newSort == .title)
+                    })) {
+                        ForEach(LibrarySortOrder.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    Toggle("升序", isOn: $ascending)
+                } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+            }
             Menu {
                 if model.prefs.smartGroups, preset.isGenre == false {
                     Picker("类型", selection: $filter.genre) {
@@ -98,7 +110,7 @@ struct MoviesView: View {
         items = list
         tiles = await groupedTiles(list)
         ArtworkLoader.shared.prefetch(tiles.map(\.artworkSource))
-        if genres.isEmpty { genres = (try? await model.store.movieGenres()) ?? [] }
+        genres = (try? await model.store.movieGenres()) ?? []
         loaded = true
     }
 
@@ -147,6 +159,8 @@ struct TVShowsView: View {
         ScrollView {
             if loaded && items.isEmpty {
                 EmptyState(symbol: "tv", title: "没有电视节目", message: "剧集按“剧名/Season 01/剧名.S01E01”整理即可自动识别。")
+            } else if loaded && filtered.isEmpty {
+                EmptyState(symbol: "tv", title: "没有符合条件的剧集", message: "当前筛选下没有电视节目。")
             } else {
                 PosterGrid(items: filtered) { SeriesTile(item: $0) }
             }
@@ -162,7 +176,7 @@ struct TVShowsView: View {
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
         }
-        .task(id: model.refreshToken) {
+        .task(id: "\(model.refreshToken)-\(String(describing: model.prefs.sortOrder))") {
             var list = (try? await model.store.allSeries(scope: model.resolvedScope)) ?? []
             switch model.prefs.sortOrder {
             case .dateAdded: list.sort { ($0.lastEpisodeAddedAt ?? .distantPast) > ($1.lastEpisodeAddedAt ?? .distantPast) }
@@ -186,11 +200,29 @@ struct TVShowsView: View {
 struct PicksView: View {
     @EnvironmentObject var model: AppModel
     @State private var items: [MediaLibrary.LibraryItem] = []
+    @State private var loaded = false
     var body: some View {
-        ScrollView { PosterGrid(items: items) { LibraryItemTile(item: $0) } }
+        ScrollView {
+            if loaded && items.isEmpty {
+                EmptyState(symbol: "sparkles", title: "暂无每日精选",
+                           message: model.prefs.picksOfTheDay == .off ? "每日精选已在设置中关闭。" : "当前没有可推荐的未观看影片。")
+            } else {
+                PosterGrid(items: items) { LibraryItemTile(item: $0) }
+            }
+        }
             .navigationTitle("每日精选").navigationSubtitle(model.scopeSubtitle("每天随机推荐未看完的影片"))
             .scopeToolbar()
-            .task(id: model.refreshToken) { items = (try? await model.store.dailyPicks(count: 20, scope: model.resolvedScope)) ?? [] }
+            .task(id: "\(model.refreshToken)-\(String(describing: model.prefs.picksOfTheDay))") {
+                guard model.prefs.picksOfTheDay != .off else { items = []; loaded = true; return }
+                let all = (try? await model.store.dailyPicks(count: 20, scope: model.resolvedScope)) ?? []
+                items = all.filter {
+                    switch (model.prefs.picksOfTheDay, $0) {
+                    case (.movies, .series), (.shows, .movie): false
+                    default: true
+                    }
+                }
+                loaded = true
+            }
     }
 }
 
@@ -198,12 +230,13 @@ struct RecentlyAddedView: View {
     @EnvironmentObject var model: AppModel
     @State private var movies: [MovieListItem] = []
     @State private var series: [SeriesListItem] = []
+    @State private var loaded = false
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if !movies.isEmpty { Shelf(title: "电影") { ForEach(movies) { MovieTile(item: $0) } } }
                 if !series.isEmpty { Shelf(title: "电视节目") { ForEach(series) { SeriesTile(item: $0) } } }
-                if movies.isEmpty && series.isEmpty { EmptyState(symbol: "clock", title: "暂无新内容") }
+                if loaded && movies.isEmpty && series.isEmpty { EmptyState(symbol: "clock", title: "暂无新内容") }
             }.padding(.vertical, 20)
         }
         .navigationTitle("最近添加")
@@ -212,6 +245,7 @@ struct RecentlyAddedView: View {
         .task(id: model.refreshToken) {
             movies = (try? await model.store.recentlyAddedMovies(limit: 40, scope: model.resolvedScope)) ?? []
             series = (try? await model.store.recentlyAddedSeries(limit: 40, scope: model.resolvedScope)) ?? []
+            loaded = true
         }
     }
 }
@@ -219,52 +253,65 @@ struct RecentlyAddedView: View {
 struct GenresView: View {
     @EnvironmentObject var model: AppModel
     @State private var genres: [String] = []
+    @State private var loaded = false
     var body: some View {
         ScrollView {
-            if genres.isEmpty { EmptyState(symbol: "square.stack", title: "没有类型信息", message: "联网获取资料（TMDB）或 NFO 中的类型会显示在这里。") }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 16)], spacing: 16) {
-                ForEach(genres, id: \.self) { g in
-                    Button { model.path.append(.genre(g)) } label: {
-                        Text(g).font(.title3.bold()).frame(maxWidth: .infinity, minHeight: 90)
-                            .background(LinearGradient(colors: [Theme.accent.opacity(0.85), Theme.accent.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                        in: RoundedRectangle(cornerRadius: 12))
-                            .foregroundStyle(.white)
-                    }.buttonStyle(.plain)
-                }
-            }.padding(28)
+            if loaded && genres.isEmpty {
+                EmptyState(symbol: "square.stack", title: "没有类型信息", message: "联网获取资料（TMDB）或 NFO 中的类型会显示在这里。")
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 16)], spacing: 16) {
+                    ForEach(genres, id: \.self) { g in
+                        Button { model.path.append(.genre(g)) } label: {
+                            Text(g).font(.title3.bold()).frame(maxWidth: .infinity, minHeight: 90)
+                                .background(LinearGradient(colors: [Theme.accent.opacity(0.85), Theme.accent.opacity(0.45)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                            in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(28)
+            }
         }
         .navigationTitle("电影类型")
-        .task(id: model.refreshToken) { genres = (try? await model.store.movieGenres()) ?? [] }
+        .scopeToolbar()
+        .task(id: model.refreshToken) { genres = (try? await model.store.movieGenres()) ?? []; loaded = true }
     }
 }
 
 struct FavoritesView: View {
     @EnvironmentObject var model: AppModel
     @State private var items: [MediaLibrary.LibraryItem] = []
+    @State private var loaded = false
     var body: some View {
         ScrollView {
-            if items.isEmpty { EmptyState(symbol: "heart", title: "没有收藏", message: "在影片右键菜单或详情页点 ♥ 加入收藏。") }
-            PosterGrid(items: items) { LibraryItemTile(item: $0) }
+            if loaded && items.isEmpty {
+                EmptyState(symbol: "star", title: "没有收藏", message: "在影片右键菜单或详情页点 ★ 加入收藏。")
+            } else {
+                PosterGrid(items: items) { LibraryItemTile(item: $0) }
+            }
         }
         .navigationTitle("收藏")
         .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
-        .task(id: model.refreshToken) { items = (try? await model.store.favorites(scope: model.resolvedScope)) ?? [] }
+        .task(id: model.refreshToken) { items = (try? await model.store.favorites(scope: model.resolvedScope)) ?? []; loaded = true }
     }
 }
 
 struct WatchlistView: View {
     @EnvironmentObject var model: AppModel
     @State private var items: [MediaLibrary.LibraryItem] = []
+    @State private var loaded = false
     var body: some View {
         ScrollView {
-            if items.isEmpty { EmptyState(symbol: "bookmark", title: "稍后观看为空", message: "在详情页点书签按钮，把想看的电影和剧集放到这里。") }
-            PosterGrid(items: items) { LibraryItemTile(item: $0) }
+            if loaded && items.isEmpty {
+                EmptyState(symbol: "bookmark", title: "稍后观看为空", message: "在详情页点书签按钮，把想看的电影和剧集放到这里。")
+            } else {
+                PosterGrid(items: items) { LibraryItemTile(item: $0) }
+            }
         }
         .navigationTitle("稍后观看")
         .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
-        .task(id: model.refreshToken) { items = (try? await model.store.watchlist(scope: model.resolvedScope)) ?? [] }
+        .task(id: model.refreshToken) { items = (try? await model.store.watchlist(scope: model.resolvedScope)) ?? []; loaded = true }
     }
 }
 
@@ -280,22 +327,40 @@ struct CollectionsView: View {
     }
     var body: some View {
         ScrollView {
-            if model.visibleCollections.isEmpty { EmptyState(symbol: "rectangle.stack", title: "没有合集", message: emptyMessage) }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: Theme.posterWidth, maximum: 180), spacing: 22)], spacing: 26) {
-                ForEach(model.visibleCollections, id: \.id) { c in
-                    Button { model.path.append(.collection(c.id!, c.name)) } label: {
-                        PosterCard(source: .remote(c.posterURL.flatMap(URL.init(string:))), title: c.name, subtitle: c.overview)
+            if model.visibleCollections.isEmpty {
+                EmptyState(symbol: "rectangle.stack", title: "没有合集", message: emptyMessage)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: Theme.posterWidth, maximum: 180), spacing: 22)], spacing: 26) {
+                    ForEach(model.visibleCollections, id: \.id) { c in
+                        if let id = c.id {
+                            Button { model.path.append(.collection(id, c.name)) } label: {
+                                PosterCard(source: .remote(c.posterURL.flatMap(URL.init(string:))), title: c.name, subtitle: c.overview)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("重命名…") { if let n = promptText("重命名合集", initial: c.name) { Task { try? await model.store.updateCollection(id: id, name: n); model.bump() } } }
+                                Button("删除合集", role: .destructive) {
+                                    let alert = NSAlert()
+                                    alert.messageText = "删除合集“\(c.name)”？"
+                                    alert.informativeText = "只会删除这个合集，不会删除影片文件。"
+                                    alert.addButton(withTitle: "删除").hasDestructiveAction = true
+                                    alert.addButton(withTitle: "取消")
+                                    if alert.runModal() == .alertFirstButtonReturn {
+                                        Task { try? await model.store.deleteCollection(id: id); model.bump() }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button("重命名…") { if let n = promptText("重命名合集", initial: c.name) { Task { try? await model.store.updateCollection(id: c.id!, name: n); model.bump() } } }
-                        Button("删除合集", role: .destructive) { Task { try? await model.store.deleteCollection(id: c.id!); model.bump() } }
-                    }
-                }
-            }.padding(28)
+                }.padding(28)
+            }
         }
         .navigationTitle("合集")
-        .toolbar { Button { model.promptNewCollection() } label: { Label("新建合集", systemImage: "plus") } }
+        .toolbar {
+            if model.prefs.customCollections {
+                Button { model.promptNewCollection() } label: { Label("新建合集", systemImage: "plus") }
+            }
+        }
         .task { await model.reloadGroups() }
     }
 }
@@ -305,20 +370,41 @@ struct CollectionDetailView: View {
     let name: String
     @EnvironmentObject var model: AppModel
     @State private var items: [MediaLibrary.LibraryItem] = []
+    @State private var loaded = false
+
+    private var playableMovies: [MovieListItem] {
+        items.compactMap { item in
+            if case .movie(let m) = item, !m.isOffline { return m }
+            return nil
+        }
+    }
+
     var body: some View {
         ScrollView {
-            PosterGrid(items: items) { item in
-                LibraryItemTile(item: item).contextMenu {
-                    Button("从合集移除") { Task { try? await model.store.removeFromCollection(item.ref, collectionID: collectionID); model.bump() } }
+            if loaded && items.isEmpty {
+                EmptyState(symbol: "rectangle.stack", title: "合集为空", message: "在影片右键菜单或详情页“+”按钮中添加到此合集。")
+            } else {
+                PosterGrid(items: items) { item in
+                    LibraryItemTile(item: item) {
+                        Task { try? await model.store.removeFromCollection(item.ref, collectionID: collectionID); model.bump() }
+                    }
                 }
             }
         }
         .navigationTitle(name)
         .toolbar {
-            Button { if let first = items.first(where: { if case .movie = $0 { true } else { false } }) { model.play(first.ref, queue: items.dropFirst().compactMap { if case .movie(let m) = $0 { .library(.movie(m.id), fileID: nil) } else { nil } }) } } label: { Label("全部播放", systemImage: "play.fill") }
+            Button {
+                if let first = playableMovies.first {
+                    model.play(.movie(first.id), queue: playableMovies.dropFirst().map { .library(.movie($0.id), fileID: nil) })
+                }
+            } label: { Label("全部播放", systemImage: "play.fill") }
+            .disabled(playableMovies.isEmpty)
         }
         .scopeToolbar()
-        .task(id: model.refreshToken) { items = (try? await model.store.collectionItems(collectionID: collectionID, scope: model.resolvedScope)) ?? [] }
+        .task(id: model.refreshToken) {
+            items = (try? await model.store.collectionItems(collectionID: collectionID, scope: model.resolvedScope)) ?? []
+            loaded = true
+        }
     }
 }
 
@@ -327,18 +413,27 @@ struct SearchView: View {
     @EnvironmentObject var model: AppModel
     @State private var results: [SearchResult] = []
     @State private var serverResults: [(SourceConfiguration, [ServerItem])] = []
+    @State private var searching = false
+
+    private struct SearchTaskKey: Hashable {
+        let text: String
+        let token: Int
+        let scope: SourceScope
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 if model.searchText.isEmpty { EmptyState(symbol: "magnifyingglass", title: "搜索", message: "在左上角输入片名、剧名或演员。") }
-                else if results.isEmpty && serverResults.isEmpty { EmptyState(symbol: "magnifyingglass", title: "无结果", message: "没有找到“\(model.searchText)”。") }
+                else if searching && results.isEmpty && serverResults.isEmpty { ProgressView().frame(maxWidth: .infinity, minHeight: 200) }
+                else if !searching && results.isEmpty && serverResults.isEmpty { EmptyState(symbol: "magnifyingglass", title: "无结果", message: "没有找到“\(model.searchText)”。") }
                 if !results.isEmpty {
                     Text("资料库").font(.title3.bold()).padding(.horizontal, 28)
                     PosterGrid(items: results) { r in
                         Button { model.path.append(r.kind == .movie ? .movie(r.itemID) : .series(r.itemID)) } label: {
                             PosterCard(source: .library(r.ref, url: r.posterURL, path: r.posterPath), title: r.title, subtitle: r.year.map(String.init))
                         }.buttonStyle(.plain)
+                        .contextMenu { LibraryItemMenu(ref: r.ref, watched: false, canManageFile: !r.ref.isSeries) }
                     }
                 }
                 ForEach(serverResults, id: \.0.id) { pair in
@@ -347,9 +442,13 @@ struct SearchView: View {
             }.padding(.vertical, 20)
         }
         .navigationTitle(model.searchText.isEmpty ? "搜索" : "“\(model.searchText)”")
-        .task(id: model.searchText) {
+        .navigationSubtitle(model.scopeTitle)
+        .scopeToolbar()
+        .task(id: SearchTaskKey(text: model.searchText, token: model.refreshToken, scope: model.resolvedScope)) {
             let text = model.searchText
-            guard !text.isEmpty else { results = []; serverResults = []; return }
+            guard !text.isEmpty else { results = []; serverResults = []; searching = false; return }
+            searching = true
+            defer { searching = false }
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
             results = (try? await model.store.search(text, scope: model.resolvedScope)) ?? []
@@ -411,7 +510,7 @@ struct LibraryStatusView: View {
                     Button { model.pickLocalFolders() } label: { Label("添加本地文件夹…", systemImage: "folder.badge.plus") }
                     Button { model.scanAll() } label: { Label("扫描变更", systemImage: "magnifyingglass") }
                     Button { model.refreshMetadata() } label: { Label("刷新资料", systemImage: "arrow.clockwise") }
-                    Button { Task { let n = (try? await model.store.purgeMissingFiles()) ?? 0; model.lastError = "已清理 \(n) 个丢失的文件记录"; model.bump() } } label: { Label("清理丢失项", systemImage: "trash") }
+                    Button { Task { let n = (try? await model.store.purgeMissingFiles()) ?? 0; model.noticeMessage = "已清理 \(n) 个丢失的文件记录"; model.bump() } } label: { Label("清理丢失项", systemImage: "trash") }
                 }.buttonStyle(.borderless).foregroundStyle(Theme.accent)
                 if let missing = model.counts?.missingFiles, missing > 0 { Text("\(missing) 个文件已从来源中删除（离线来源的文件不计入，接回后自动恢复）").foregroundStyle(.secondary) }
             }

@@ -26,53 +26,147 @@ enum TVContent {
             let q = query.trimmingCharacters(in: .whitespaces)
             if !q.isEmpty {
                 let results = (try? await store.search(q, limit: 60, scope: scope)) ?? []
-                rows += grid(results.map { r in
-                    TVItem(id: "q-\(r.id)", title: r.title, subtitle: r.year.map(String.init),
-                           image: .library(r.ref, url: r.posterURL, path: r.posterPath),
-                           meta: [r.kind == .movie ? "电影" : "电视节目", r.year.map(String.init)].compactMap { $0 }.joined(separator: " · "),
-                           action: r.kind == .movie ? .openMovie(r.itemID) : .openSeries(r.itemID))
-                }, id: "q")
+                rows.append(TVRow(id: "q", title: nil, style: .grid, items: results.map { r in
+                    let src: ArtworkSource = .library(r.ref, url: r.posterURL, path: r.posterPath)
+                    return TVItem(id: "q-\(r.id)", title: r.title, subtitle: r.year.map(String.init),
+                                  image: src, wash: src,
+                                  meta: [r.kind == .movie ? "电影" : "电视节目", r.year.map(String.init)].compactMap { $0 }.joined(separator: " · "),
+                                  action: r.kind == .movie ? .openMovie(r.itemID) : .openSeries(r.itemID))
+                }))
             }
             return Built(rows: rows)
+
         case .tab(.settings):
             return Built(rows: settingsRows())
+
         case .tab(.home):
-            var rows: [TVRow] = []
-            let cw = (try? await store.continueWatching(limit: 20, scope: scope)) ?? []
-            if !cw.isEmpty { rows.append(TVRow(id: "cw", title: "继续观看", style: .landscape, items: cw.map(item))) }
-            let wl = (try? await store.watchlist(scope: scope)) ?? []
-            if !wl.isEmpty { rows.append(TVRow(id: "wl", title: "稍后观看", style: .poster, items: wl.map(item))) }
-            let rm = (try? await store.recentlyAddedMovies(limit: 20, scope: scope)) ?? []
-            if !rm.isEmpty { rows.append(TVRow(id: "rm", title: "最近添加的电影", style: .poster, items: rm.map(movieItem))) }
-            let rs = (try? await store.recentlyAddedSeries(limit: 20, scope: scope)) ?? []
-            if !rs.isEmpty { rows.append(TVRow(id: "rs", title: "最近更新的剧集", style: .poster, items: rs.map(seriesItem))) }
-            let fav = (try? await store.favorites(scope: scope)) ?? []
-            if !fav.isEmpty { rows.append(TVRow(id: "fav", title: "收藏", style: .poster, items: fav.map(item))) }
-            return Built(rows: rows)
+            return await buildHome(store: store, scope: scope, prefs: model.prefs)
+
         case .tab(.movies):
-            // The movie wall is the iPod-style cover flow; the source pills above it narrow the scope.
-            let all = (try? await store.movies(filter: MovieFilter(scope: scope), sort: .title, ascending: true)) ?? []
-            return Built(rows: [sourceRow(),
-                                TVRow(id: "mv", title: nil, style: .coverflow, items: all.map(movieItem))],
-                         initialRow: 1, initialCol: 0)
+            let sort: MovieSort = switch TVMode.shared.sortOrder {
+            case .title: .title
+            case .dateAdded: .dateAdded
+            case .releaseDate: .releaseDate
+            }
+            let all = (try? await store.movies(filter: MovieFilter(scope: scope), sort: sort, ascending: TVMode.shared.sortAscending)) ?? []
+            ArtworkLoader.shared.prefetch(all.map(\.movie.posterSource))
+            let sources = sourceRow()
+            let selectedSource = sources.items.firstIndex(where: \.selected) ?? 0
+            let style: TVRowStyle = TVMode.shared.browseStyle == .coverFlow ? .coverflow : .grid
+            return Built(rows: [sources, TVRow(id: "mv", title: nil, style: style, items: all.map(movieItem))],
+                         initialRow: 1, initialCol: 0,
+                         columnHints: ["sources": selectedSource])
+
         case .tab(.shows):
-            let all = (try? await store.allSeries(scope: scope)) ?? []
-            return Built(rows: grid(all.map(seriesItem), id: "tv"))
+            var all = (try? await store.allSeries(scope: scope)) ?? []
+            let asc = TVMode.shared.sortAscending
+            switch TVMode.shared.sortOrder {
+            case .title:
+                if !asc {
+                    all.sort { $0.series.title.localizedStandardCompare($1.series.title) == .orderedDescending }
+                }
+            case .dateAdded:
+                all.sort {
+                    let a = $0.lastEpisodeAddedAt ?? .distantPast
+                    let b = $1.lastEpisodeAddedAt ?? .distantPast
+                    return asc ? a > b : a < b
+                }
+            case .releaseDate:
+                all.sort {
+                    let a = $0.series.year ?? 0
+                    let b = $1.series.year ?? 0
+                    return asc ? a > b : a < b
+                }
+            }
+            ArtworkLoader.shared.prefetch(all.map(\.series.posterSource))
+            let sources = sourceRow()
+            let selectedSource = sources.items.firstIndex(where: \.selected) ?? 0
+            let style: TVRowStyle = TVMode.shared.browseStyle == .coverFlow ? .coverflow : .grid
+            return Built(rows: [sources, TVRow(id: "tv", title: nil, style: .coverflow == style ? .coverflow : .grid, items: all.map(seriesItem))],
+                         initialRow: 1, initialCol: 0,
+                         columnHints: ["sources": selectedSource])
+
         case .tab(.watchlist):
-            return Built(rows: grid(((try? await store.watchlist(scope: scope)) ?? []).map(item), id: "wl"))
+            let items = ((try? await store.watchlist(scope: scope)) ?? []).map(item)
+            return Built(rows: [TVRow(id: "wl", title: nil, style: .grid, items: items)])
+
         case .tab(.favorites):
-            return Built(rows: grid(((try? await store.favorites(scope: scope)) ?? []).map(item), id: "fav"))
+            let items = ((try? await store.favorites(scope: scope)) ?? []).map(item)
+            return Built(rows: [TVRow(id: "fav", title: nil, style: .grid, items: items)])
+
         case .movie(let id):
             return await movie(id)
+
         case .series(let id):
             return await series(id, season: seasonOverride[id])
         }
     }
 
+    private static func buildHome(store: LibraryStore, scope: SourceScope, prefs: Preferences) async -> Built {
+        async let cwTask = try? store.continueWatching(limit: 20, scope: scope)
+        async let wlTask = try? store.watchlist(scope: scope)
+        async let rmTask = try? store.recentlyAddedMovies(limit: 20, scope: scope)
+        async let rsTask = try? store.recentlyAddedSeries(limit: 20, scope: scope)
+        async let dpTask = try? store.dailyPicks(count: 10, scope: scope)
+        async let uwTask = try? store.unwatchedMovies(limit: 20, scope: scope)
+        async let favTask = try? store.favorites(scope: scope)
+
+        let cw = await cwTask ?? []
+        let wl = await wlTask ?? []
+        let rm = await rmTask ?? []
+        let rs = await rsTask ?? []
+        let allPicks = await dpTask ?? []
+        let picks = allPicks.filter {
+            switch (prefs.picksOfTheDay, $0) {
+            case (.movies, .series), (.shows, .movie): false
+            default: true
+            }
+        }
+        let uw = await uwTask ?? []
+        let fav = await favTask ?? []
+
+        var rows: [TVRow] = []
+        for homeRow in prefs.visibleHomeRows {
+            switch homeRow {
+            case .continueWatching:
+                if prefs.upNextList, !cw.isEmpty {
+                    rows.append(TVRow(id: "cw", title: "继续观看", style: .landscape, items: cw.map(item)))
+                }
+            case .watchlist:
+                if !wl.isEmpty {
+                    rows.append(TVRow(id: "wl", title: "稍后观看", style: .poster, items: wl.map(item)))
+                }
+            case .recentMovies:
+                if !rm.isEmpty {
+                    rows.append(TVRow(id: "rm", title: "最近添加的电影", style: .poster, items: rm.map(movieItem)))
+                }
+            case .recentSeries:
+                if !rs.isEmpty {
+                    rows.append(TVRow(id: "rs", title: "最近更新的剧集", style: .poster, items: rs.map(seriesItem)))
+                }
+            case .dailyPicks:
+                if prefs.picksOfTheDay != .off, !picks.isEmpty {
+                    rows.append(TVRow(id: "dp", title: "每日精选", style: .poster, items: picks.map(item)))
+                }
+            case .unwatchedMovies:
+                if !uw.isEmpty {
+                    rows.append(TVRow(id: "uw", title: "未观看的电影", style: .poster, items: uw.map(movieItem)))
+                }
+            case .favorites:
+                if !fav.isEmpty {
+                    rows.append(TVRow(id: "fav", title: "收藏", style: .poster, items: fav.map(item)))
+                }
+            case .servers:
+                break
+            }
+        }
+        return Built(rows: rows)
+    }
+
     // MARK: Source pills
 
-    /// "全部来源" plus one pill per library / share. The same `LibraryScope` the desktop switcher
-    /// writes, so choosing a source in TV mode is the same state the rest of the app sees.
+    /// "全部来源" plus one pill per library / share, plus sort pills. The same `LibraryScope` the
+    /// desktop switcher writes, so choosing a source in TV mode is the same state the rest of the app sees.
     static func sourceRow() -> TVRow {
         let model = AppModel.shared
         var items: [TVItem] = [
@@ -105,6 +199,15 @@ enum TVContent {
                                    symbol: source.symbol, selected: model.scope == scope, action: .scope(scope)))
             }
         }
+
+        let tv = TVMode.shared
+        items.append(TVItem(id: "browse-style",
+                            title: tv.browseStyle == .coverFlow ? "海报墙" : "3D 封面流",
+                            symbol: tv.browseStyle == .coverFlow ? "square.grid.3x2" : "rectangle.stack",
+                            action: .toggleBrowseStyle))
+        items.append(TVItem(id: "sort-order", title: tv.sortOrder.title, symbol: "arrow.up.arrow.down", action: .toggleSort))
+        items.append(TVItem(id: "sort-dir", title: tv.sortAscending ? "升序" : "降序",
+                            symbol: tv.sortAscending ? "arrow.up" : "arrow.down", action: .toggleSortDirection))
         return TVRow(id: "sources", title: nil, style: .pills, items: items)
     }
 
@@ -121,7 +224,8 @@ enum TVContent {
     }
 
     static func settingsRows() -> [TVRow] {
-        let p = AppModel.shared.prefs
+        let model = AppModel.shared
+        let p = model.prefs
         func row(_ id: String, _ title: String, _ value: String, _ action: TVAction) -> TVRow {
             TVRow(id: "set-\(id)", title: nil, style: .setting, items: [TVItem(id: id, title: title, subtitle: value, action: action)])
         }
@@ -132,7 +236,11 @@ enum TVContent {
             row("spoilers", "防剧透（隐藏未看剧集简介）", p.hideSpoilers ? "开" : "关", .setting("spoilers")),
             row("watched", "显示已观看标记", p.watchedIndicators ? "开" : "关", .setting("watched")),
             row("resume", "打开看过一半的视频", [.ask: "每次询问", .resume: "自动继续", .restart: "从头播放"][p.resumeMode] ?? "", .setting("resume")),
-            row("shape", "电影封面形状", TVMode.shared.coverShape.title, .setting("shape")),
+            row("sort", "默认排序", p.sortOrder.title, .setting("sort")),
+            row("browseStyle", "电影与剧集浏览样式", TVMode.shared.browseStyle.title, .setting("browseStyle")),
+            row("coverShape", "3D 封面流比例", TVMode.shared.coverShape.title, .setting("coverShape")),
+            row("hideOffline", "隐藏离线影片", model.hideOffline ? "开" : "关", .setting("hideOffline")),
+            row("skipIntros", "跳过片头", p.skipIntros.title, .setting("skipIntros")),
             row("remote", "遥控器", remote, .none),
             row("mic", "语音输入", mic, .none),
             row("exit", "退出 TV 模式", "", .exitTV),
@@ -148,9 +256,22 @@ enum TVContent {
         case "resume":
             let all = ResumeMode.allCases
             model.prefs.resumeMode = all[((all.firstIndex(of: model.prefs.resumeMode) ?? 0) + 1) % all.count]
-        case "shape":
+        case "sort":
+            let all = LibrarySortOrder.allCases
+            let next = all[((all.firstIndex(of: model.prefs.sortOrder) ?? 0) + 1) % all.count]
+            model.prefs.sortOrder = next
+            TVMode.shared.sortOrder = next
+        case "browseStyle":
+            let all = TVBrowseStyle.allCases
+            TVMode.shared.browseStyle = all[((all.firstIndex(of: TVMode.shared.browseStyle) ?? 0) + 1) % all.count]
+        case "coverShape":
             let all = TVCoverShape.allCases
             TVMode.shared.coverShape = all[((all.firstIndex(of: TVMode.shared.coverShape) ?? 0) + 1) % all.count]
+        case "hideOffline":
+            model.hideOffline.toggle()
+        case "skipIntros":
+            let all = AutoSkipMode.allCases
+            model.prefs.skipIntros = all[((all.firstIndex(of: model.prefs.skipIntros) ?? 0) + 1) % all.count]
         default: break
         }
     }
@@ -158,15 +279,22 @@ enum TVContent {
     // MARK: Items
 
     static func item(_ c: ContinueWatchingItem) -> TVItem {
+        let hideSpoilers = AppModel.shared.prefs.hideSpoilers
+        let blur = hideSpoilers && c.isUpNext
         switch c.content {
         case .movie(let m):
             return TVItem(id: "cw-m\(m.id ?? 0)", title: m.title, subtitle: c.isUpNext ? "下一部" : remaining(c),
-                          image: m.heroBackdrop ?? m.posterSource, backdrop: m.heroBackdrop, logo: m.logo, overview: m.overview,
-                          meta: m.year.map(String.init), progress: c.isUpNext ? nil : c.playback?.progress, action: .play(c.ref, start: nil))
+                          image: m.heroBackdrop ?? m.posterSource, backdrop: m.heroBackdrop, wash: m.posterSource, logo: m.logo,
+                          overview: blur ? nil : m.overview,
+                          meta: m.year.map(String.init), progress: c.isUpNext ? nil : c.playback?.progress,
+                          isOffline: c.isOffline, blur: blur, dimmed: c.isOffline,
+                          action: .play(c.ref, start: nil))
         case .episode(let e, let s):
             return TVItem(id: "cw-e\(e.id ?? 0)", title: s.title, subtitle: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
-                          image: e.stillSource, backdrop: s.heroBackdrop, logo: s.logo, overview: e.overview,
+                          image: e.stillSource, backdrop: s.heroBackdrop, wash: s.posterSource, logo: s.logo,
+                          overview: blur ? nil : e.overview,
                           meta: c.isUpNext ? "下一集" : remaining(c), progress: c.isUpNext ? nil : c.playback?.progress,
+                          isOffline: c.isOffline, blur: blur, dimmed: c.isOffline,
                           action: .playEpisode(e.id ?? -1, start: nil))
         }
     }
@@ -179,23 +307,21 @@ enum TVContent {
     }
 
     static func movieItem(_ m: MovieListItem) -> TVItem {
-            TVItem(id: "m\(m.id)", title: m.movie.title, subtitle: m.movie.year.map(String.init), image: m.movie.posterSource,
-                          backdrop: m.movie.heroBackdrop, logo: m.movie.logo, overview: m.movie.overview,
-                          meta: [m.movie.year.map(String.init), formatRuntime(minutes: m.movie.runtime)].compactMap { $0 }.joined(separator: " · "),
-                          progress: m.playback?.progress, action: .openMovie(m.id))
+        TVItem(id: "m\(m.id)", title: m.movie.title, subtitle: m.movie.year.map(String.init),
+               image: m.movie.posterSource, backdrop: m.movie.heroBackdrop, wash: m.movie.posterSource, logo: m.movie.logo,
+               overview: m.movie.overview,
+               meta: [m.movie.year.map(String.init), formatRuntime(minutes: m.movie.runtime)].compactMap { $0 }.joined(separator: " · "),
+               progress: m.playback?.progress, watched: m.isWatched, isOffline: m.isOffline, dimmed: m.isOffline,
+               action: .openMovie(m.id))
     }
 
     static func seriesItem(_ s: SeriesListItem) -> TVItem {
-            TVItem(id: "s\(s.id)", title: s.series.title, subtitle: "\(s.episodeCount) 集", image: s.series.posterSource,
-                          backdrop: s.series.heroBackdrop, logo: s.series.logo, overview: s.series.overview,
-                          meta: [s.series.year.map(String.init), "\(s.episodeCount) 集"].compactMap { $0 }.joined(separator: " · "),
-                          action: .openSeries(s.id))
-    }
-
-    static func grid(_ items: [TVItem], id: String, columns: Int = 6) -> [TVRow] {
-        stride(from: 0, to: items.count, by: columns).map { i in
-            TVRow(id: "\(id)-\(i)", title: nil, style: .poster, items: Array(items[i..<min(i + columns, items.count)]))
-        }
+        TVItem(id: "s\(s.id)", title: s.series.title, subtitle: "\(s.episodeCount) 集",
+               image: s.series.posterSource, backdrop: s.series.heroBackdrop, wash: s.series.posterSource, logo: s.series.logo,
+               overview: s.series.overview,
+               meta: [s.series.year.map(String.init), "\(s.episodeCount) 集"].compactMap { $0 }.joined(separator: " · "),
+               watched: s.isWatched, unwatchedCount: s.unwatchedEpisodeCount, isOffline: s.isOffline, dimmed: s.isOffline,
+               action: .openSeries(s.id))
     }
 
     private static func remaining(_ c: ContinueWatchingItem) -> String? {
@@ -220,9 +346,11 @@ enum TVContent {
         var rows = [TVRow(id: "buttons", title: nil, style: .buttons, items: buttons)]
         if !d.cast.isEmpty { rows.append(castRow(d.crew.filter { $0.role == .director } + d.cast)) }
         let ratings = await ratings(ref, base: d.movie.rating, source: d.movie.metadataSource)
-        let header = TVHeader(title: d.movie.title, logo: d.movie.logo, backdrop: d.movie.heroBackdrop, heading: d.movie.tagline,
+        let header = TVHeader(title: d.movie.title, logo: d.movie.logo, backdrop: d.movie.heroBackdrop, wash: d.movie.posterSource,
+                              heading: d.movie.tagline,
                               meta: [d.movie.year.map(String.init), formatRuntime(minutes: d.movie.runtime), d.genres.prefix(3).joined(separator: "、")]
                                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  "),
+                              badges: techBadges(for: d.versions.first(where: \.isPlayable)?.file ?? d.versions.first?.file, full: true),
                               overview: d.movie.overview, ratings: ratings)
         return Built(rows: rows, header: header)
     }
@@ -252,24 +380,44 @@ enum TVContent {
         let episodes = (try? await model.store.episodes(seriesID: id, season: season)) ?? []
         let spoil = model.prefs.hideSpoilers
         rows.append(TVRow(id: "episodes-\(season)", title: nil, style: .landscape, items: episodes.map { e in
-            TVItem(id: "e\(e.id)", title: "\(e.episode.episodeNumber). \(e.episode.title ?? e.episode.code)",
-                   subtitle: [formatRuntime(minutes: e.episode.runtime) ?? e.versions.first?.file.duration.map(formatTime), e.isAvailable ? nil : "不可用"]
-                    .compactMap { $0 }.joined(separator: " · "),
-                   image: e.episode.stillSource, backdrop: d.series.heroBackdrop, overview: spoil && !e.isWatched ? "简介已隐藏（防剧透）" : e.episode.overview,
-                   progress: e.playback?.progress, dimmed: !e.isAvailable, action: e.isAvailable ? .playEpisode(e.id, start: nil) : .none)
+            let blurred = spoil && !e.isWatched
+            let runtime = formatRuntime(minutes: e.episode.runtime) ?? e.versions.first?.file.duration.map(formatTime)
+            let epMeta = ["S\(e.episode.seasonNumber)E\(e.episode.episodeNumber)", runtime, e.episode.airDate]
+                .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            return TVItem(id: "e\(e.id)", title: "\(e.episode.episodeNumber). \(e.episode.title ?? e.episode.code)",
+                          subtitle: [runtime, e.isAvailable ? nil : "不可用"].compactMap { $0 }.joined(separator: " · "),
+                          image: e.episode.stillSource, backdrop: d.series.heroBackdrop, wash: d.series.posterSource,
+                          overview: blurred ? "简介已隐藏（防剧透）" : e.episode.overview,
+                          meta: epMeta,
+                          badges: techBadges(for: e.versions.first(where: \.isPlayable)?.file ?? e.versions.first?.file, full: false),
+                          progress: e.playback?.progress, watched: e.isWatched, isOffline: e.isOffline, blur: blurred,
+                          dimmed: !e.isAvailable || e.isOffline,
+                          action: e.isAvailable ? .playEpisode(e.id, start: nil) : .none)
         }))
         if !d.cast.isEmpty { rows.append(castRow(d.cast)) }
         let ratings = await ratings(ref, base: d.series.rating, source: d.series.metadataSource, season: season)
-        let header = TVHeader(title: d.series.title, logo: d.series.logo, backdrop: d.series.heroBackdrop,
+        let header = TVHeader(title: d.series.title, logo: d.series.logo, backdrop: d.series.heroBackdrop, wash: d.series.posterSource,
                               heading: next.map { "S\($0.episode.seasonNumber) • E\($0.episode.episodeNumber)" + ($0.episode.title.map { " - \($0)" } ?? "") },
                               meta: [d.series.year.map(String.init), "\(d.seasons.count) 季", d.genres.prefix(2).joined(separator: "、")]
                                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  "),
+                              badges: techBadges(for: next?.versions.first?.file, full: false),
                               overview: (spoil && !(next?.isWatched ?? true) && resume == nil) ? d.series.overview : (next?.episode.overview ?? d.series.overview),
                               ratings: ratings)
         let epIndex = episodes.firstIndex { $0.id == next?.id }
         var built = Built(rows: rows, header: header)
         if let epIndex { built.columnHints["episodes-\(season)"] = epIndex }
         return built
+    }
+
+    private static func techBadges(for file: MediaFile?, full: Bool) -> [String] {
+        guard let f = file else { return [] }
+        var b = [ResolutionClass(width: f.width, height: f.height).displayName]
+        if let h = f.hdrType, h != .sdr { b.append(h.displayName) }
+        if full {
+            if let a = f.audioCodec { b.append(a.uppercased()) }
+            if let c = f.audioChannels { b.append(c >= 8 ? "7.1" : c >= 6 ? "5.1" : c == 2 ? "立体声" : "\(c)ch") }
+        }
+        return b
     }
 
     private static func toggles(_ ref: MediaItemRef, watched: Bool, watchlisted: Bool, favorite: Bool, trailer: URL?) -> [TVItem] {
@@ -300,7 +448,6 @@ enum TVContent {
         }
         var ext: [ExternalRating] = []
         if let q = await model.backend.ratingQuery(for: ref, season: season) { ext = await model.backend.externalRatings(q, sources: Set(model.prefs.ratingSources)) }
-        return mergeRatings(base: b, external: ext)
+        return personalRating(ref) + mergeRatings(base: b, external: ext)
     }
 }
-

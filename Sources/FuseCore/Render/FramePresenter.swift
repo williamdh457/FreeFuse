@@ -25,7 +25,7 @@ public final class FramePresenter: @unchecked Sendable {
     public func reset() { lock.lock(); storedCurrent = nil; storedReachedEOF = false; lock.unlock() }
 
     /// Returns (frame, changed). `force` shows the next frame regardless of time (paused after seek).
-    public func frame(for t: Double, force: Bool = false) -> (VideoFrame?, Bool) {
+    public func frame(for t: Double, force: Bool = false, tolerance: Double = 0.002) -> (VideoFrame?, Bool) {
         lock.lock(); defer { lock.unlock() }
         guard let q = queue else { return (storedCurrent, false) }
         if let c = storedCurrent, c.serial != q.serial { storedCurrent = nil }
@@ -34,10 +34,10 @@ public final class FramePresenter: @unchecked Sendable {
             if q.headIsEOF { _ = q.pop(); storedReachedEOF = true; break }
             guard let head = q.peek() else { break }
             if head.serial != q.serial { _ = q.pop(); continue }
-            let due = head.pts <= t + 0.002 || (storedCurrent == nil && force)
+            let due = head.pts <= t + tolerance || (storedCurrent == nil && force)
             guard due else { break }
             // if the following frame is also due, this one is late -> drop it
-            if let next = q.peek(at: 1), next.serial == q.serial, next.pts <= t + 0.002, storedCurrent != nil || !force {
+            if let next = q.peek(at: 1), next.serial == q.serial, next.pts <= t + tolerance, storedCurrent != nil || !force {
                 _ = q.pop(); storedDropped += 1; continue
             }
             _ = q.pop()

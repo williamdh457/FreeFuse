@@ -54,6 +54,7 @@ public final class AudioDecoder: @unchecked Sendable {
     }
     private var swrSettings = ""
     private var channelLabels: [AudioChannelLabel] = []
+    private var outLayoutName = ""
     private var nextPts: Double?
 
     public init(demuxer: Demuxer, streamIndex: Int, maxChannels: Int = 2, filters: AudioFilterChain = AudioFilterChain()) throws {
@@ -151,11 +152,18 @@ public final class AudioDecoder: @unchecked Sendable {
         swr_free(&swr)
         swrSettings = settingsKey
         if var previous = swrIn { av_channel_layout_uninit(&previous.layout) }; swrIn = nil
-        var outLayout = AVChannelLayout()
-        av_channel_layout_default(&outLayout, Int32(outFormat.channels))
-        defer { av_channel_layout_uninit(&outLayout) }
-        channelLabels = AudioChannelMapping.labels(for: outLayout)
         var inLayout = fp.ch_layout
+        var outLayout = AVChannelLayout()
+        if Int(inLayout.nb_channels) == outFormat.channels && inLayout.order == AV_CHANNEL_ORDER_NATIVE {
+            av_channel_layout_copy(&outLayout, &inLayout)
+        } else {
+            av_channel_layout_default(&outLayout, Int32(outFormat.channels))
+        }
+        defer { av_channel_layout_uninit(&outLayout) }
+        var layoutBuf = [CChar](repeating: 0, count: 128)
+        av_channel_layout_describe(&outLayout, &layoutBuf, layoutBuf.count)
+        outLayoutName = String(cString: layoutBuf)
+        channelLabels = AudioChannelMapping.labels(for: outLayout)
         try check(swr_alloc_set_opts2(&swr, &outLayout, AV_SAMPLE_FMT_FLT, Int32(outFormat.sampleRate),
                             &inLayout, AVSampleFormat(fp.format), fp.sample_rate, 0, nil), "audio resampler allocation")
         // dialog-friendly downmix: keep center level
@@ -198,7 +206,7 @@ public final class AudioDecoder: @unchecked Sendable {
         let dur = Double(got) / Double(outFormat.sampleRate)
         nextPts = pts + dur
         if settings.requiresPCM {
-            for (processed, time) in try processor.process(data, rate: outFormat.sampleRate, channels: outFormat.channels, pts: pts, settings: settings) { emit(processed, pts: time) }
+            for (processed, time) in try processor.process(data, rate: outFormat.sampleRate, channels: outFormat.channels, pts: pts, settings: settings, layoutName: outLayoutName) { emit(processed, pts: time) }
         } else { emit(data, pts: pts) }
     }
 

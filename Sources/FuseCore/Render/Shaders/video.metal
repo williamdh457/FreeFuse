@@ -27,6 +27,29 @@ vertex VSOut quadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0
     VSOut o; o.pos = float4(p[vid], 0, 1); o.uv = t[vid]; return o;
 }
 
+struct VideoVertexParams {
+    float4 rect;
+    int rotation;   // clockwise degrees: 0, 90, 180, 270
+    int pad0;
+    int pad1;
+    int pad2;
+};
+
+vertex VSOut videoVertex(uint vid [[vertex_id]], constant VideoVertexParams &vp [[buffer(0)]]) {
+    float2 p[4] = { float2(vp.rect.x, vp.rect.y), float2(vp.rect.z, vp.rect.y), float2(vp.rect.x, vp.rect.w), float2(vp.rect.z, vp.rect.w) };
+    float2 t0[4]   = { float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 0) };
+    float2 t90[4]  = { float2(1, 1), float2(1, 0), float2(0, 1), float2(0, 0) };
+    float2 t180[4] = { float2(1, 0), float2(0, 0), float2(1, 1), float2(0, 1) };
+    float2 t270[4] = { float2(0, 0), float2(0, 1), float2(1, 0), float2(1, 1) };
+    VSOut o;
+    o.pos = float4(p[vid], 0, 1);
+    if (vp.rotation == 90)       o.uv = t90[vid];
+    else if (vp.rotation == 180) o.uv = t180[vid];
+    else if (vp.rotation == 270) o.uv = t270[vid];
+    else                         o.uv = t0[vid];
+    return o;
+}
+
 // ---------- transfer functions ----------
 constant float PQ_M1 = 2610.0 / 16384.0;
 constant float PQ_M2 = 2523.0 / 4096.0 * 128.0;

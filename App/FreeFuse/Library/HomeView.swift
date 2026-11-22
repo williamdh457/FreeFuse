@@ -20,7 +20,10 @@ struct HomeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 32) {
                 ForEach(model.prefs.visibleHomeRows) { row in rowView(row) }
-                if loaded && isEmpty {
+                if loaded && model.prefs.visibleHomeRows.isEmpty {
+                    EmptyState(symbol: "rectangle.3.group", title: "主页行已全部隐藏",
+                               message: "可以在“设置 › 通用 › 主页行”中重新开启要显示的内容。")
+                } else if loaded && isEmpty {
                     EmptyState(symbol: "play.square.stack", title: "欢迎使用 FreeFuse",
                                message: "添加本地文件夹、SMB、WebDAV，或连接 Plex / Emby / Jellyfin，影片会自动整理成海报墙。")
                     HStack { Spacer(); Button("添加文件") { model.showAddShare = true }.buttonStyle(.borderedProminent).controlSize(.large); Spacer() }
@@ -35,7 +38,7 @@ struct HomeView: View {
     }
 
     private var isEmpty: Bool {
-        continueItems.isEmpty && recentMovies.isEmpty && recentSeries.isEmpty && serverRows.isEmpty
+        continueItems.isEmpty && recentMovies.isEmpty && recentSeries.isEmpty && unwatched.isEmpty && picks.isEmpty && favorites.isEmpty && watchlist.isEmpty && serverRows.isEmpty
     }
 
     @ViewBuilder private func rowView(_ row: HomeRow) -> some View {
@@ -44,7 +47,9 @@ struct HomeView: View {
             if model.prefs.upNextList, !continueItems.isEmpty {
                 // Infuse: the first row is untitled, with large landscape cards.
                 Shelf(title: nil) {
-                    ForEach(continueItems) { item in ContinueCard(item: item, width: 380) }
+                    ForEach(continueItems) { item in
+                        ContinueCard(item: item, isFavorite: favorites.contains { $0.ref == item.ref }, width: 380)
+                    }
                 }
             }
         case .recentMovies:
@@ -121,6 +126,7 @@ struct HomeView: View {
 
 struct ContinueCard: View {
     let item: ContinueWatchingItem
+    var isFavorite: Bool = false
     var width: CGFloat = Theme.landscapeWidth
     @EnvironmentObject var model: AppModel
 
@@ -135,7 +141,8 @@ struct ContinueCard: View {
                 LandscapeCard(source: e.stillSource, title: s.title, subtitle: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
                               progress: item.isUpNext ? nil : item.playback?.progress,
                               blur: model.prefs.hideSpoilers && item.isUpNext, badge: item.isUpNext ? "下一集" : nil, offline: item.isOffline, width: width,
-                              onPlay: { model.play(item.ref) }, onInfo: { model.path.append(.series(s.id ?? -1)) })
+                              onPlay: { Task { if let eid = e.id { let q = await model.followingEpisodes(after: eid); model.play(item.ref, queue: q) } else { model.play(item.ref) } } },
+                              onInfo: { model.path.append(.series(s.id ?? -1)) })
             }
         }
         .contextMenu {
@@ -143,7 +150,7 @@ struct ContinueCard: View {
             case .movie(let m): Button("前往电影") { model.path.append(.movie(m.id ?? -1)) }
             case .episode(_, let s): Button("前往剧集") { model.path.append(.series(s.id ?? -1)) }
             }
-            LibraryItemMenu(ref: item.ref, watched: item.playback?.isWatched ?? false)
+            LibraryItemMenu(ref: item.ref, watched: item.playback?.isWatched ?? false, isFavorite: isFavorite, canManageFile: !item.isOffline)
         }
     }
 
@@ -155,20 +162,22 @@ struct ContinueCard: View {
 
 struct MovieTile: View {
     let item: MovieListItem
+    var onRemoveFromCollection: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
     var body: some View {
         Button { model.path.append(.movie(item.id)) } label: {
             PosterCard(source: item.movie.posterSource, title: item.movie.title,
-                       subtitle: model.prefs.showFilenames ? nil : item.movie.year.map(String.init),
+                       subtitle: item.movie.year.map(String.init),
                        watched: item.isWatched, progress: item.playback?.progress, offline: item.isOffline)
         }
         .buttonStyle(.plain)
-        .contextMenu { LibraryItemMenu(ref: .movie(item.id), watched: item.isWatched, isFavorite: item.isFavorite) }
+        .contextMenu { LibraryItemMenu(ref: .movie(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: !item.isOffline, onRemoveFromCollection: onRemoveFromCollection) }
     }
 }
 
 struct SeriesTile: View {
     let item: SeriesListItem
+    var onRemoveFromCollection: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
     var body: some View {
         Button { model.path.append(.series(item.id)) } label: {
@@ -177,16 +186,17 @@ struct SeriesTile: View {
                        unwatchedCount: item.unwatchedEpisodeCount, offline: item.isOffline)
         }
         .buttonStyle(.plain)
-        .contextMenu { LibraryItemMenu(ref: .series(item.id), watched: item.isWatched, isFavorite: item.isFavorite) }
+        .contextMenu { LibraryItemMenu(ref: .series(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: false, onRemoveFromCollection: onRemoveFromCollection) }
     }
 }
 
 struct LibraryItemTile: View {
     let item: MediaLibrary.LibraryItem
+    var onRemoveFromCollection: (() -> Void)? = nil
     var body: some View {
         switch item {
-        case .movie(let m): MovieTile(item: m)
-        case .series(let s): SeriesTile(item: s)
+        case .movie(let m): MovieTile(item: m, onRemoveFromCollection: onRemoveFromCollection)
+        case .series(let s): SeriesTile(item: s, onRemoveFromCollection: onRemoveFromCollection)
         }
     }
 }

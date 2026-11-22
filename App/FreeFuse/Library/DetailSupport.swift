@@ -57,14 +57,23 @@ struct HeroActionButtons: View {
         CircleButton(symbol: "film", help: localTrailer != nil || onlineTrailer != nil ? "预告片" : "没有可用的预告片",
                      enabled: localTrailer != nil || onlineTrailer != nil) {
             if let t = localTrailer {
-                Task { if let p = try? await model.backend.resolve(fileID: t.mediaFileID) { model.playURL(p.url) } }
+                Task {
+                    do {
+                        let p = try await model.backend.resolve(fileID: t.mediaFileID)
+                        model.playURL(p.url)
+                    } catch {
+                        if let url = onlineTrailer { NSWorkspace.shared.open(url) }
+                        else { model.lastError = AppModel.describe(error) }
+                    }
+                }
             } else if let url = onlineTrailer {
                 NSWorkspace.shared.open(url)
             }
         }
         let rating = model.userRatings[ref]
         CircleMenu(symbol: rating == nil ? "hand.thumbsup" : "hand.thumbsup.fill",
-                   help: rating.map { "我的评分：\(UserRatingText.stars($0))" } ?? "给它评分") {
+                   help: rating.map { "我的评分：\(UserRatingText.stars($0))" } ?? "给它评分",
+                   active: rating != nil) {
             ForEach([10.0, 9, 8, 7, 6, 5, 4, 3, 2, 1], id: \.self) { v in
                 Button { model.setUserRating(ref, v) } label: {
                     Text(UserRatingText.stars(v) + "  " + UserRatingText.caption(v)) + Text(rating == v ? "  ✓" : "")
@@ -108,9 +117,10 @@ struct EpisodeDetailView: View {
                                 logo: d.series.logo, title: d.series.title,
                                 heading: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
                                 facts: facts(d), badges: badges(d), overview: e.overview,
-                                ratings: (model.prefs.showsRatings(series: true) && model.prefs.allowsRating("tmdb")) ? (e.rating.flatMap { $0 > 0 ? [HeroRating(source: "评分", value: String(format: "%.1f", $0))] : nil } ?? []) : [],
+                                ratings: ratings(d),
                                 playTitle: !d.item.isAvailable ? "不可用" : offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
                                 progress: resume.flatMap { r in currentVersion(d)?.file.duration.map { r / max($0, 1) } },
+                                playDisabled: !d.item.isAvailable || offline != nil,
                                 spoiler: model.prefs.hideSpoilers && !d.item.isWatched && resume == nil,
                                 restart: resume == nil || offline != nil ? nil : { play(d, start: 0) },
                                 play: { if let offline { model.lastError = offline } else if d.item.isAvailable { play(d, start: nil) } }) {
@@ -118,7 +128,14 @@ struct EpisodeDetailView: View {
                                           onlineTrailer: d.series.trailerURL.flatMap(URL.init(string:)))
                     }
                     VStack(alignment: .leading, spacing: 30) {
-                        Button { model.path.append(.series(d.series.id ?? -1)) } label: {
+                        Button {
+                            let seriesID = d.series.id ?? -1
+                            if model.path.count >= 2, model.path[model.path.count - 2] == .series(seriesID) {
+                                model.path.removeLast()
+                            } else {
+                                model.path.append(.series(seriesID))
+                            }
+                        } label: {
                             Label("前往「\(d.series.title)」全部剧集", systemImage: "rectangle.stack")
                                 .font(.system(size: 13, weight: .medium))
                                 .padding(.horizontal, 14).padding(.vertical, 7).background(Color.primary.opacity(0.07), in: Capsule())
@@ -133,6 +150,19 @@ struct EpisodeDetailView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle(detail.map { "\($0.series.title) · \($0.item.episode.code)" } ?? "")
+        .toolbar {
+            if let d = detail {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button { model.setFavorite(.episode(episodeID), !d.isFavorite) } label: { Image(systemName: d.isFavorite ? "star.fill" : "star") }
+                        .help(d.isFavorite ? "取消收藏" : "收藏")
+                    Menu {
+                        LibraryItemMenu(ref: .episode(episodeID), watched: d.item.isWatched, isFavorite: d.isFavorite,
+                                        canManageFile: allVersions(d).contains(where: \.isPlayable))
+                    } label: { Image(systemName: "ellipsis") }
+                        .help("更多")
+                }
+            }
+        }
         .task(id: model.refreshToken) {
             detail = try? await model.store.episodeDetail(id: episodeID)
             versions = (try? await model.store.versions(of: .episode(episodeID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
@@ -152,6 +182,15 @@ struct EpisodeDetailView: View {
             let rest = await model.followingEpisodes(after: episodeID)
             model.play(.episode(episodeID), fileID: selectedVersion, startOverride: start, queue: rest)
         }
+    }
+
+    private func ratings(_ d: EpisodeDetail) -> [HeroRating] {
+        guard model.prefs.showsRatings(series: true) else { return [] }
+        var base: [HeroRating] = []
+        if model.prefs.allowsRating("tmdb"), let r = d.item.episode.rating, r > 0 {
+            base.append(HeroRating(source: "评分", value: String(format: "%.1f", r)))
+        }
+        return personalRating(.episode(episodeID)) + base
     }
 
     private func facts(_ d: EpisodeDetail) -> [String] {

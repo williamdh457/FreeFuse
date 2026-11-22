@@ -26,9 +26,15 @@ public final class MetalContext: @unchecked Sendable {
     /// Compiles the common pipeline variants in the background so the first frame doesn't stall vsync.
     public func prewarm() {
         DispatchQueue.global(qos: .utility).async { [self] in
-            for fmt in [MTLPixelFormat.bgra8Unorm, .rgba16Float] {
+            for fmt in [MTLPixelFormat.bgra8Unorm, .rgba16Float, .bgra8Unorm_srgb] {
                 for planar in [false, true] {
-                    for mode: Int32 in (fmt == .bgra8Unorm ? [0] : [1, 2, 3]) {
+                    let modes: [Int32]
+                    switch fmt {
+                    case .bgra8Unorm: modes = [0]
+                    case .rgba16Float: modes = [1, 2, 3, 4]
+                    default: modes = [1, 2, 4]
+                    }
+                    for mode in modes {
                         _ = try? videoPipeline(.init(planar: planar, mode: mode, tonemap: ToneMapping.bt2390.rawValue, ambient: false, format: fmt))
                     }
                 }
@@ -54,7 +60,7 @@ public final class MetalContext: @unchecked Sendable {
         fc.setConstantValue(&tm, type: .int, index: 2)
         fc.setConstantValue(&amb, type: .bool, index: 3)
         let d = MTLRenderPipelineDescriptor()
-        d.vertexFunction = library.makeFunction(name: "quadVertex")
+        d.vertexFunction = library.makeFunction(name: "videoVertex")
         d.fragmentFunction = try library.makeFunction(name: "videoFragment", constantValues: fc)
         d.colorAttachments[0].pixelFormat = k.format
         let p = try device.makeRenderPipelineState(descriptor: d)
