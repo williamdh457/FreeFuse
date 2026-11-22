@@ -243,8 +243,28 @@ struct PlayerSidebarView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
 
+            Toggle("杜比视界 P7 FEL 12-bit 重建", isOn: Binding(
+                get: { player.prefs.dolbyVisionFEL },
+                set: {
+                    var p = player.prefs; p.dolbyVisionFEL = $0; player.prefs = p
+                    player.engine?.setRenderSettings(p.renderSettings)
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            Toggle("杜比视界 L2/L8 目标显示微调", isOn: Binding(
+                get: { player.prefs.dolbyVisionTrims },
+                set: {
+                    var p = player.prefs; p.dolbyVisionTrims = $0; player.prefs = p
+                    player.engine?.setRenderSettings(p.renderSettings)
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
             VStack(alignment: .leading, spacing: 6) {
-                Text("AI 超分").font(.caption).foregroundStyle(.secondary)
+                Text("AI 超分 (MetalFX)").font(.caption).foregroundStyle(.secondary)
                 pillGrid(UpscaleMode.allCases, columns: 3) { u in
                     pill(upscaleTitle(u), selected: player.upscale == u) { player.setUpscale(u) }
                 }
@@ -261,6 +281,88 @@ struct PlayerSidebarView: View {
                 Text("去隔行").font(.caption).foregroundStyle(.secondary)
                 pillGrid(DeinterlaceMode.allCases, columns: 4) { d in
                     pill(deinterlaceTitle(d), selected: player.deinterlace == d) { player.setDeinterlace(d) }
+                }
+            }
+        }
+
+        section("二次元画质增强（可开关）") {
+            pillGrid(AnimeEnhancementMode.allCases, columns: 3) { mode in
+                pill(mode.title, selected: player.postProcess.animeMode == mode) {
+                    player.setAnimeMode(mode)
+                }
+            }
+            Text("开启后实时使用 Anime4K Metal 管线锐化线条并抑制振铃，可随时关闭恢复原片画质。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+
+        section("画质后处理与自定义着色器") {
+            Toggle("去色带 (Deband)", isOn: Binding(
+                get: { player.postProcess.deband },
+                set: { player.setDeband($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            if player.postProcess.deband {
+                sliderRow(
+                    title: "去色带强度",
+                    valueText: "\(Int((player.postProcess.debandStrength * 100).rounded()))%",
+                    value: Binding(
+                        get: { Double(player.postProcess.debandStrength) },
+                        set: { player.setDeband(true, strength: Float($0)) }
+                    ),
+                    range: 0.1...1.0, step: 0.05
+                )
+            }
+            Toggle("对比度自适应锐化 (CAS)", isOn: Binding(
+                get: { player.postProcess.sharpenCAS },
+                set: { player.setSharpenCAS($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            if player.postProcess.sharpenCAS {
+                sliderRow(
+                    title: "CAS 锐化强度",
+                    valueText: "\(Int((player.postProcess.casStrength * 100).rounded()))%",
+                    value: Binding(
+                        get: { Double(player.postProcess.casStrength) },
+                        set: { player.setSharpenCAS(true, strength: Float($0)) }
+                    ),
+                    range: 0.1...1.0, step: 0.05
+                )
+            }
+            HStack(spacing: 6) {
+                pill(player.postProcess.customShaderPath == nil ? "载入 .metal 着色器…" : "更换着色器…", selected: player.postProcess.customShaderPath != nil) {
+                    player.pickCustomShader()
+                }
+                if player.postProcess.customShaderPath != nil {
+                    pill("清除", selected: false) { player.clearCustomShader() }
+                }
+            }
+            if let path = player.postProcess.customShaderPath {
+                Text((path as NSString).lastPathComponent).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if let err = player.videoView.lastCustomShaderError {
+                Text("着色器错误：\(err)").font(.caption2).foregroundStyle(.red).lineLimit(2)
+            }
+        }
+
+        if let dm = player.discMenu, dm.hasInteractiveMenus {
+            section("光盘交互菜单") {
+                HStack(spacing: 6) {
+                    pill("主菜单", selected: player.isInDiscMenu) { player.openDiscTopMenu() }
+                    pill("弹出菜单", selected: false) { player.openDiscPopupMenu() }
+                    pill("返回", selected: false) { player.sendDiscMenuKey(.back) }
+                }
+                HStack(spacing: 6) {
+                    pill("←", selected: false) { player.sendDiscMenuKey(.left) }
+                    pill("↑", selected: false) { player.sendDiscMenuKey(.up) }
+                    pill("确定", selected: false) { player.sendDiscMenuKey(.activate) }
+                    pill("↓", selected: false) { player.sendDiscMenuKey(.down) }
+                    pill("→", selected: false) { player.sendDiscMenuKey(.right) }
+                }
+                if !dm.menuStatusText.isEmpty {
+                    Text(dm.menuStatusText).font(.caption2).foregroundStyle(.secondary)
                 }
             }
         }

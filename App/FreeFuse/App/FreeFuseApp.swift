@@ -82,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LaunchMetrics.mark("did-finish-launching", detail: "openedFiles=\(openedFilesAtLaunch)")
         Task { @MainActor in
+            _ = PluginManager.shared
             AppModel.applyTheme(Preferences.load().theme)
             #if DEBUG
             LaunchMetrics.scheduleSnapshotsIfRequested()

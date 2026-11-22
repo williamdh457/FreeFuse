@@ -3,16 +3,17 @@ import MediaSources
 import SwiftUI
 
 enum ShareKind: String, Identifiable, CaseIterable {
-    case local, smb, ftp, nfs, webdav, upnp, plex, emby, jellyfin
-    case googleDrive, dropbox, oneDrive, box, pCloud, yandex, mega, aliyun, baidu, pan115, pan123, guangya
+    case local, smb, ftp, nfs, webdav, upnp, plex, emby, jellyfin, fnos, zspace
+    case googleDrive, dropbox, oneDrive, box, pCloud, yandex, mega, aliyun, baidu, pan115, pan123, quark, tianyi189, guangya
     var id: String { rawValue }
     var title: String {
         switch self {
         case .local: "添加本地文件夹"; case .smb: "添加 SMB"; case .ftp: "添加 FTP"; case .nfs: "添加 NFS"; case .webdav: "添加 WebDAV"; case .upnp: "添加 UPnP/DLNA"
         case .plex: "添加 Plex"; case .emby: "添加 Emby"; case .jellyfin: "添加 Jellyfin"
+        case .fnos: "添加飞牛影视 (fnOS)"; case .zspace: "添加极空间 (ZSpace)"
         case .googleDrive: "Google Drive"; case .dropbox: "Dropbox"; case .oneDrive: "OneDrive"; case .box: "Box"; case .pCloud: "pCloud"
         case .yandex: "Yandex.Disk"; case .mega: "MEGA"; case .aliyun: "阿里云盘"; case .baidu: "百度网盘"; case .pan115: "115"; case .pan123: "123 云盘"
-        case .guangya: "光鸭云盘"
+        case .quark: "夸克网盘"; case .tianyi189: "天翼云盘"; case .guangya: "光鸭云盘"
         }
     }
     var badge: (String, Color) {
@@ -20,14 +21,15 @@ enum ShareKind: String, Identifiable, CaseIterable {
         case .local: ("folder.fill", .green); case .smb: ("server.rack", .indigo); case .ftp: ("arrow.up.arrow.down", .blue)
         case .nfs: ("externaldrive.connected.to.line.below", .teal); case .webdav: ("globe", .purple); case .upnp: ("tv.and.mediabox", .pink)
         case .plex: ("p.square.fill", .orange); case .emby: ("e.square.fill", .green); case .jellyfin: ("j.square.fill", .purple)
+        case .fnos: ("f.square.fill", .blue); case .zspace: ("z.square.fill", .cyan)
         default: ("cloud.fill", .gray)
         }
     }
     var cloudProvider: CloudProvider? { CloudProvider(rawValue: rawValue) }
-    var supported: Bool { cloudProvider?.isAvailable ?? [.local, .smb, .ftp, .nfs, .webdav, .upnp, .plex, .emby, .jellyfin].contains(self) }
+    var supported: Bool { cloudProvider?.isAvailable ?? [.local, .smb, .ftp, .nfs, .webdav, .upnp, .plex, .emby, .jellyfin, .fnos, .zspace].contains(self) }
     static let network: [ShareKind] = [.smb, .ftp, .nfs, .webdav, .upnp]
-    static let servers: [ShareKind] = [.plex, .emby, .jellyfin]
-    static let clouds: [ShareKind] = [.googleDrive, .dropbox, .oneDrive, .box, .pCloud, .yandex, .mega, .aliyun, .baidu, .pan115, .pan123, .guangya]
+    static let servers: [ShareKind] = [.plex, .emby, .jellyfin, .fnos, .zspace]
+    static let clouds: [ShareKind] = [.googleDrive, .dropbox, .oneDrive, .box, .pCloud, .yandex, .mega, .aliyun, .baidu, .pan115, .pan123, .quark, .tianyi189, .guangya]
 }
 
 /// Infuse "Add Share" sheet: left = Direct URL / Downloads / saved shares, right = protocol list → form.
@@ -225,7 +227,7 @@ struct ShareForm: View {
                             Text("Digest").tag(WebDAVSource.AuthScheme.digest); Text("无").tag(WebDAVSource.AuthScheme.none)
                         }
                     }
-                    if [.plex, .emby, .jellyfin].contains(kind) {
+                    if [.plex, .emby, .jellyfin, .fnos, .zspace].contains(kind) {
                         Toggle("在“全部”中显示（同步标题、版本和封面，不缓存视频）", isOn: $showInAll)
                         Toggle("资料库模式（按本地规则刮削元数据，可只选部分资料库）", isOn: $libraryMode)
                         Text("开启“在全部中显示”后，同一部影片在本地硬盘和各服务器上的副本会合并为一项，点开即可选择从哪里播放。").font(.caption).foregroundStyle(.secondary)
@@ -255,7 +257,7 @@ struct ShareForm: View {
     }
 
     private var defaultName: String {
-        switch kind { case .smb: "我的 SMB"; case .ftp: "我的 FTP"; case .upnp: "我的 DLNA"; case .nfs: "我的 NFS"; case .webdav: "我的 WebDAV"; case .plex: "我的 Plex"; case .emby: "我的 Emby"; case .jellyfin: "我的 Jellyfin"; default: "" }
+        switch kind { case .smb: "我的 SMB"; case .ftp: "我的 FTP"; case .upnp: "我的 DLNA"; case .nfs: "我的 NFS"; case .webdav: "我的 WebDAV"; case .plex: "我的 Plex"; case .emby: "我的 Emby"; case .jellyfin: "我的 Jellyfin"; case .fnos: "我的飞牛影视"; case .zspace: "我的极空间"; default: "" }
     }
     private var addressPrompt: String {
         switch kind {
@@ -266,6 +268,8 @@ struct ShareForm: View {
         case .nfs: "nas.local 或 nfs://192.168.1.2/volume1/video"
         case .plex: "http://192.168.1.2:32400"
         case .emby, .jellyfin: "http://192.168.1.2:8096"
+        case .fnos: "http://192.168.1.2:5666"
+        case .zspace: "http://192.168.1.2:5055"
         default: ""
         }
     }
@@ -320,12 +324,20 @@ struct ShareForm: View {
                     guard let u = normalizedURL() else { throw FormError("地址无效") }
                     guard !username.isEmpty else { throw FormError("请填写用户名") }
                     config = .jellyfin(u, username: username, emby: kind == .emby, name: displayName)
+                case .fnos:
+                    guard let u = normalizedURL() else { throw FormError("地址无效") }
+                    guard !username.isEmpty else { throw FormError("请填写用户名") }
+                    config = .fnos(u, username: username, name: displayName)
+                case .zspace:
+                    guard let u = normalizedURL() else { throw FormError("地址无效") }
+                    guard !username.isEmpty else { throw FormError("请填写用户名") }
+                    config = .zspace(u, username: username, name: displayName)
                 case .plex:
                     guard let u = normalizedURL() else { throw FormError("地址无效") }
                     config = .plex(u, name: displayName); pw = nil; tk = token.isEmpty ? nil : token
                 default: throw FormError("暂不支持")
                 }
-                try await model.addSource(config, password: pw, token: tk, libraryMode: [.plex, .emby, .jellyfin].contains(kind) ? libraryMode : showInLibrary,
+                try await model.addSource(config, password: pw, token: tk, libraryMode: [.plex, .emby, .jellyfin, .fnos, .zspace].contains(kind) ? libraryMode : showInLibrary,
                                           showInAll: showInAll || libraryMode)
                 model.route = .source(config.id)
                 done()

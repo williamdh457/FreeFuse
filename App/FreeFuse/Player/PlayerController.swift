@@ -110,6 +110,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var videoEqualizer = VideoEqualizer()
     @Published var audioEqualizer = AudioEqualizer()
     @Published var preserveAudioPitch = true
+    @Published var postProcess = PostProcessSettings()
+    @Published var discMenu: DiscMenuController?
+    @Published var isInDiscMenu = false
     @Published var controlsVisible = true { didSet { if controlsVisible != oldValue { syncWindowButtons() } } }
     @Published var sidebar: PlayerSidebarMode = .none {
         didSet {
@@ -221,10 +224,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         self.volume = host.prefs.volume
         self.audioEqualizer = host.prefs.audioEqualizer
         self.preserveAudioPitch = host.prefs.preserveAudioPitch
+        self.postProcess = host.prefs.postProcessSettings
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
+        PluginManager.shared.activePlayer = self
         airPlay.owner = self
         // Infuse-style chrome: the picture runs edge to edge under a transparent titlebar, so the traffic
         // lights float on the video instead of sitting in a white bar above it.
@@ -307,6 +312,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         userRotation = 0; flipHorizontal = false; flipVertical = false; videoEqualizer = VideoEqualizer()
         loopA = nil; loopB = nil; bookmarks = []
         selectedSecondarySubtitle = nil; danmakuPath = nil; danmakuVisible = true; availableSidecarDanmaku = nil
+        discMenu = nil; isInDiscMenu = false
         syncToken?.cancel(); syncTask?.cancel(); syncBusy = false; syncStatus = nil; toast = nil
         onlineSubtitles = []; onlineStatus = nil; onlineBusy = false; externalSubtitlePath = nil; subtitleDelay = 0; audioDelay = 0
         currentSeriesID = nil; closeAfterExitFullScreen = false
@@ -507,6 +513,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         e.secondarySubtitles.visible = subtitlesVisible
         e.danmakuSettings = prefs.danmakuSettings
         e.danmakuOverlay.visible = danmakuVisible
+        videoView.postProcess = postProcess
     }
 
     private func afterStart(_ s: any PlaybackDriver) async {
@@ -514,6 +521,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         e.videoDecoder?.deinterlaceMode = deinterlace
         mediaInfo = e.info
         chapters = e.info?.chapters ?? []
+        discMenu = e.discMenu
+        isInDiscMenu = e.discMenu?.isInMenu ?? false
+        PluginManager.shared.activePlayer = self
+        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration])
         let serverSegments = await s.mediaSegments()
         skipCandidates = SkipCandidate.build(server: serverSegments, chapters: chapters)
         playMethod = await s.playbackSnapshot().playMethod
@@ -705,6 +716,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         updateUpNext()
         checkABLoop()
         checkSleepTimer()
+        if let dm = discMenu { isInDiscMenu = dm.isInMenu }
+        if tickCount % 5 == 0 {
+            PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration])
+        }
         pip?.invalidatePlaybackState()
     }
 
@@ -773,6 +788,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func dismissUpNext() { dismissedUpNext = true; upNextTitle = nil; upNextCountdown = nil }
 
     private func playbackEnded() async {
+        PluginManager.shared.emit("ended")
         if sleepTimer == .afterCurrent {
             sleepTimer = .off; sleepRemainingText = nil
             showToast("睡眠定时：本集结束，已暂停播放")
@@ -813,7 +829,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func togglePlay() {
         if let output = externalOutput { output.togglePlay(); isPlaying = output.isPlaying; flashControls(); return }
         guard let s = session else { return }
-        Task { if s.engine.playbackRequested { try? await s.pause() } else { try? await s.play() }; await tick() }
+        let willPlay = !s.engine.playbackRequested
+        Task { if willPlay { try? await s.play() } else { try? await s.pause() }; await tick() }
+        PluginManager.shared.emit(willPlay ? "play" : "pause")
         flashControls()
     }
 
@@ -825,6 +843,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             let progress = duration > 0 ? target / duration : nil
             self.showOSD(symbol: target >= position ? "goforward" : "gobackward", text: formatTime(target), progress: progress)
         }
+        PluginManager.shared.emit("seek", payload: ["position": target])
         if let output = externalOutput { output.seek(to: target); return }
         Task { try? await s.seek(to: target) }
     }
@@ -936,6 +955,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         if e.subtitleSource != nil && subtitlesVisible { list.append(e.subtitles) }
         if e.secondarySubtitleSource != nil && subtitlesVisible { list.append(e.secondarySubtitles) }
         if e.danmakuPath != nil && danmakuVisible { list.append(e.danmakuOverlay) }
+        if let dm = e.discMenu { list.append(dm.overlay) }
         videoView.overlays = list
         videoView.setNeedsRedraw()
     }
@@ -1134,6 +1154,87 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func setUpscale(_ u: UpscaleMode) { upscale = u; videoView.upscale = u }
     func setAmbient(_ a: AmbientMode) { ambient = a; videoView.ambient = a }
     func setDeinterlace(_ d: DeinterlaceMode) { deinterlace = d; engine?.videoDecoder?.deinterlaceMode = d }
+
+    // MARK: - Anime4K / Post-Processing / Custom Metal Shaders
+
+    func setAnimeMode(_ mode: AnimeEnhancementMode) {
+        postProcess.animeMode = mode
+        var p = prefs; p.animeMode = mode.rawValue; prefs = p
+        videoView.postProcess = postProcess
+        showOSD(symbol: "sparkles.tv", text: "二次元画质增强：\(mode.title)")
+    }
+
+    func setDeband(_ enabled: Bool, strength: Float? = nil) {
+        postProcess.deband = enabled
+        if let strength { postProcess.debandStrength = strength }
+        var p = prefs; p.deband = enabled; p.debandStrength = Double(postProcess.debandStrength); prefs = p
+        videoView.postProcess = postProcess
+    }
+
+    func setSharpenCAS(_ enabled: Bool, strength: Float? = nil) {
+        postProcess.sharpenCAS = enabled
+        if let strength { postProcess.casStrength = strength }
+        var p = prefs; p.sharpenCAS = enabled; p.casStrength = Double(postProcess.casStrength); prefs = p
+        videoView.postProcess = postProcess
+    }
+
+    func pickCustomShader() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = []
+        panel.allowsOtherFileTypes = true
+        panel.canChooseFiles = true
+        panel.message = "选择自定义 Metal 后处理着色器（需包含 customPostFragment）"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        postProcess.customShaderPath = url.path
+        var p = prefs; p.customShaderPath = url.path; prefs = p
+        videoView.postProcess = postProcess
+        showOSD(symbol: "wand.and.stars", text: "已挂载着色器：\(url.lastPathComponent)")
+    }
+
+    func clearCustomShader() {
+        postProcess.customShaderPath = nil
+        var p = prefs; p.customShaderPath = nil; prefs = p
+        videoView.postProcess = postProcess
+        showOSD(symbol: "wand.and.stars", text: "已移除自定义着色器")
+    }
+
+    // MARK: - Disc Interactive Menus (Blu-ray / DVD)
+
+    func sendDiscMenuKey(_ key: DiscMenuKey) {
+        guard let dm = discMenu else { return }
+        dm.sendKey(key)
+        isInDiscMenu = dm.isInMenu
+        videoView.setNeedsRedraw()
+    }
+
+    func discMenuMouseMoved(normalized point: CGPoint) {
+        guard let dm = discMenu, dm.isInMenu else { return }
+        dm.mouseMoved(normalizedX: Double(point.x), normalizedY: Double(point.y))
+        videoView.setNeedsRedraw()
+    }
+
+    func discMenuMouseClicked(normalized point: CGPoint) {
+        guard let dm = discMenu, dm.isInMenu else { return }
+        dm.mouseClicked(normalizedX: Double(point.x), normalizedY: Double(point.y))
+        isInDiscMenu = dm.isInMenu
+        videoView.setNeedsRedraw()
+    }
+
+    func openDiscTopMenu() {
+        guard let dm = discMenu else { return }
+        dm.openTopMenu()
+        isInDiscMenu = dm.isInMenu
+        videoView.setNeedsRedraw()
+        showOSD(symbol: "opticaldisc", text: "打开光盘主菜单")
+    }
+
+    func openDiscPopupMenu() {
+        guard let dm = discMenu else { return }
+        dm.openPopupMenu()
+        isInDiscMenu = dm.isInMenu
+        videoView.setNeedsRedraw()
+        showOSD(symbol: "opticaldisc", text: "切换光盘弹出菜单")
+    }
 
     // MARK: - Video Equalizer, Rotation & Flip
 
@@ -1669,6 +1770,18 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     var tvMode = false
 
     private func handleKey(_ event: NSEvent) -> Bool {
+        if isInDiscMenu {
+            switch event.keyCode {
+            case 126: sendDiscMenuKey(.up); return true
+            case 125: sendDiscMenuKey(.down); return true
+            case 123: sendDiscMenuKey(.left); return true
+            case 124: sendDiscMenuKey(.right); return true
+            case 36, 76: sendDiscMenuKey(.activate); return true
+            case 53: sendDiscMenuKey(.back); return true
+            case 46: sendDiscMenuKey(.menu); return true
+            default: break
+            }
+        }
         if tvMode {
             switch event.keyCode {
             case 36, 76: togglePlay(); return true

@@ -41,6 +41,7 @@ actor LocalPlaybackSession: PlaybackDriver {
         var request = playable.openRequest()
         request.autoplay = false
         request.options.cancellationToken = cancellation
+        request.options.discInteractiveMenus = Preferences.load().discInteractiveMenus
         let engine = engine, immutable = request, token = cancellation
         do {
             try await withTaskCancellationHandler {

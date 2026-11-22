@@ -109,11 +109,20 @@ struct Preferences: Codable, Equatable {
     var upscale = UpscaleMode.auto.rawValue
     var ambient = AmbientMode.off.rawValue
     var deinterlace = DeinterlaceMode.bwdif.rawValue
+    var animeMode = AnimeEnhancementMode.off.rawValue
+    var deband = false
+    var debandStrength: Double = 0.5
+    var sharpenCAS = false
+    var casStrength: Double = 0.4
+    var customShaderPath: String?
     var blankOtherDisplays = false
     var showFullScreenStatus = true
     var exitFullScreenOnEnd = true
     var dolbyVision = true
+    var dolbyVisionFEL = true
+    var dolbyVisionTrims = true
     var hdrEnabled = true
+    var discInteractiveMenus = true
     var hardwareDecoding = true
     var transcoding: TranscodeQuality = .original
     var skipIntros: AutoSkipMode = .on
@@ -127,6 +136,8 @@ struct Preferences: Codable, Equatable {
     var lfeInDownmix = false
     var nightMode = false
     var preserveAudioPitch = true
+    var hifiAutoSampleRate = true
+    var hifiExclusiveMode = false
     var audioEqualizer = AudioEqualizer()
     var dolbyAtmos = true
     var audioPassthrough = true
@@ -184,7 +195,19 @@ struct Preferences: Codable, Equatable {
         r.toneMapping = toneMappingValue
         r.hdrEnabled = hdrEnabled
         r.dolbyVisionEnabled = dolbyVision
+        r.dolbyVisionFEL = dolbyVisionFEL
+        r.dolbyVisionTrims = dolbyVisionTrims
         return r
+    }
+    var postProcessSettings: PostProcessSettings {
+        PostProcessSettings(
+            animeMode: AnimeEnhancementMode(rawValue: animeMode) ?? .off,
+            deband: deband,
+            debandStrength: Float(debandStrength),
+            sharpenCAS: sharpenCAS,
+            casStrength: Float(casStrength),
+            customShaderPath: customShaderPath
+        )
     }
     /// Rows added in later versions are appended after the user's saved order.
     var visibleHomeRows: [HomeRow] {

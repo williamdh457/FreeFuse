@@ -119,6 +119,9 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
     @Published var hasPrevious = false
     @Published var hasNext = false
     @Published var errorMessage: String?
+    @Published var hifiStatus: HiFiOutputStatus?
+
+    private let hardwareControl = CoreAudioHardwareControl()
 
     private(set) var current: URL?
     private var queue: [URL] = []
@@ -179,6 +182,13 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 try await s.start(headless: true, muted: false)
                 guard token == self.token else { await s.close(); return }
                 self.session = s
+                let prefs = Preferences.load()
+                if prefs.hifiAutoSampleRate,
+                   let rate = s.engine.info?.audioStreams.first?.sampleRate, rate > 0 {
+                    self.hifiStatus = self.hardwareControl.matchSampleRate(Double(rate), exclusive: prefs.hifiExclusiveMode)
+                } else {
+                    self.hifiStatus = nil
+                }
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
                 if !autoplay { try? await s.pause() }
                 self.startTimer()
@@ -302,6 +312,8 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         token += 1
         timer?.invalidate(); timer = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
+        hardwareControl.restore()
+        hifiStatus = nil
         let s = session; session = nil
         Task { await s?.close() }
         host.musicDidClose()
@@ -324,6 +336,17 @@ struct MusicPlayerView: View {
                 if !player.artist.isEmpty { Text(player.artist).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1) }
                 if !player.album.isEmpty { Text(player.album).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 if !player.format.isEmpty { Text(player.format).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.tertiary).padding(.top, 2) }
+                if let hifi = player.hifiStatus, hifi.matched {
+                    let khz = hifi.hardwareRateHz / 1000.0
+                    let rateText = khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
+                    Label("Hi-Fi · \(rateText)\(hifi.exclusive ? " 独占" : "")", systemImage: "hifispeaker.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(.white.opacity(0.12), in: Capsule())
+                        .padding(.top, 3)
+                }
             }
             .frame(maxWidth: .infinity).padding(.horizontal, 20)
             if let e = player.errorMessage { Text(e).font(.caption).foregroundStyle(.red).lineLimit(2).padding(.horizontal, 20) }

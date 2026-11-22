@@ -63,7 +63,7 @@ struct CloudCredentialEditor: View {
             HStack { Text("云盘开发者凭据").font(.headline); Spacer(); Button("完成") { dismiss() } }.padding()
             Form {
                 Picker("提供商", selection: $provider) {
-                    ForEach(CloudProvider.allCases.filter(\.isAvailable)) { Text($0.displayName).tag($0) }
+                    ForEach(CloudProvider.allCases.filter { $0.isAvailable && $0.authStyle != .cookieSession }) { Text($0.displayName).tag($0) }
                 }
                 TextField("Client ID", text: $clientID)
                 SecureField(provider.requiresClientSecret ? "Client Secret（必填）" : "Client Secret（按应用类型选填）", text: $secret)
@@ -122,6 +122,7 @@ struct CloudShareForm: View {
     @State private var work: Task<Void, Never>?
     @State private var sharedLink = ""
     @State private var sharedFolders: [CloudItem] = []
+    @State private var cookieInput = ""
     private var keychain: KeychainStore { model.backend.registry.keychain }
 
     var body: some View {
@@ -140,14 +141,23 @@ struct CloudShareForm: View {
                     Toggle("在资料库中显示（扫描标题与插图，不缓存视频）", isOn: $showInLibrary)
                 }
                 Section("账号授权") {
-                    Button("配置开发者凭据…") { configuring = true }.disabled(busy)
-                    Link("申请自己的开发者应用", destination: provider.developerPortal)
-                    Button(provider.authStyle == .deviceQRCode ? "生成登录二维码" : provider.authStyle == .clientCredentials ? "连接账号" : "使用浏览器授权") {
-                        start()
-                    }.buttonStyle(.borderedProminent).disabled(busy)
-                    if let qrPayload, let qr = qrImage(qrPayload) {
-                        Image(nsImage: qr).interpolation(.none).resizable().frame(width: 190, height: 190)
-                        Text("使用 115 App 扫描并确认；二维码最多等待 5 分钟。").font(.caption)
+                    if provider.authStyle == .cookieSession {
+                        SecureField("浏览器会话 Cookie", text: $cookieInput)
+                        Text("从浏览器开发者工具复制完整 Cookie；FreeFuse 仅在请求头中使用并保存在本机钥匙串。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("连接并保存") { start() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(busy || cookieInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    } else {
+                        Button("配置开发者凭据…") { configuring = true }.disabled(busy)
+                        Link("申请自己的开发者应用", destination: provider.developerPortal)
+                        Button(provider.authStyle == .deviceQRCode ? "生成登录二维码" : provider.authStyle == .clientCredentials ? "连接账号" : "使用浏览器授权") {
+                            start()
+                        }.buttonStyle(.borderedProminent).disabled(busy)
+                        if let qrPayload, let qr = qrImage(qrPayload) {
+                            Image(nsImage: qr).interpolation(.none).resizable().frame(width: 190, height: 190)
+                            Text("使用 115 App 扫描并确认；二维码最多等待 5 分钟。").font(.caption)
+                        }
                     }
                     if busy { HStack { ProgressView().controlSize(.small); Text("正在等待授权…"); Button("取消") { stop() } } }
                 }
@@ -229,10 +239,14 @@ struct CloudShareForm: View {
             busy = true
             defer { busy = false }
             do {
-                var c = try credential()
                 let token: OAuthToken
                 switch provider.authStyle {
+                case .cookieSession:
+                    let raw = cookieInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else { throw FormError("请填写会话 Cookie") }
+                    token = try CloudOAuth.cookieToken(raw)
                 case .authorizationCode:
+                    var c = try credential()
                     if let redirect = URLComponents(string: c.redirectURI ?? provider.defaultRedirectURI),
                        redirect.scheme == "http", redirect.host == "127.0.0.1" {
                         let server = try await OAuthLoopback.listen(port: UInt16(exactly: redirect.port ?? 0) ?? 0,
@@ -251,10 +265,12 @@ struct CloudShareForm: View {
                     let url = try await browser.open(r)
                     token = try await CloudOAuth.exchange(provider, credential: c, request: r, callback: url)
                 case .deviceQRCode:
+                    let c = try credential()
                     let pending = try await Pan115Auth.start(credential: c)
                     qrPayload = pending.qrPayload
                     token = try await Pan115Auth.wait(pending)
                 case .clientCredentials:
+                    let c = try credential()
                     token = try await CloudOAuth.clientToken(provider, credential: c)
                 }
                 try Task.checkCancellation()
@@ -277,7 +293,7 @@ struct CloudShareForm: View {
     }
 
     private func save(_ token: OAuthToken) async throws {
-        let c = try credential()
+        let c = provider.authStyle == .cookieSession ? CloudAppCredential(clientID: "cookie") : try credential()
         let id = existingID ?? UUID()
         let auth = CloudOAuth.session(provider, sourceID: id, credential: c, token: token, keychain: nil)
         let api = try CloudDrives.make(provider, auth: auth, token: token, credential: c)

@@ -396,12 +396,14 @@ extension SourceConfiguration {
         case .jellyfin: "j.square"
         case .emby: "e.square"
         case .plex: "p.square"
+        case .fnos: "f.square"
+        case .zspace: "z.square"
         }
     }
     var kindName: String {
         switch kind {
         case .local: "本地文件夹"; case .smb: "SMB"; case .webdav: "WebDAV"; case .ftp: "FTP"; case .upnp: "UPnP/DLNA"; case .nfs: "NFS"
-        case .jellyfin: "Jellyfin"; case .emby: "Emby"; case .plex: "Plex"
+        case .jellyfin: "Jellyfin"; case .emby: "Emby"; case .plex: "Plex"; case .fnos: "飞牛影视"; case .zspace: "极空间"
         case .cloud: cloudProvider?.displayName ?? "云盘"
         }
     }

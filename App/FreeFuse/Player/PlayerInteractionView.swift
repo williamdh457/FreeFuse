@@ -52,6 +52,9 @@ final class PlayerInteractionView: NSView {
     override func mouseMoved(with event: NSEvent) {
         player?.isMouseInsideWindow = true
         player?.flashControls()
+        if let player, player.isInDiscMenu, let pt = normalizedVideoPoint(for: event) {
+            player.discMenuMouseMoved(normalized: pt)
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -84,6 +87,12 @@ final class PlayerInteractionView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard !didDragWindow, event.clickCount < 2 else { return }
+        if let player, player.isInDiscMenu, let pt = normalizedVideoPoint(for: event) {
+            pendingClickWork?.cancel()
+            pendingClickWork = nil
+            player.discMenuMouseClicked(normalized: pt)
+            return
+        }
         pendingClickWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let player = self?.player else { return }
@@ -294,12 +303,42 @@ final class PlayerInteractionView: NSView {
         menu.addItem(sleepItem)
 
         menu.addItem(.separator())
+        if let dm = player.discMenu, dm.hasInteractiveMenus {
+            let dmItem = NSMenuItem(title: "光盘交互菜单", action: nil, keyEquivalent: "")
+            let dmMenu = NSMenu(title: "光盘交互菜单")
+            dmMenu.addItem(makeItem("主菜单") { player.openDiscTopMenu() })
+            dmMenu.addItem(makeItem("弹出菜单") { player.openDiscPopupMenu() })
+            dmItem.submenu = dmMenu
+            menu.addItem(dmItem)
+        }
+        let pluginItems = PluginManager.shared.menuItems
+        if !pluginItems.isEmpty {
+            let pItem = NSMenuItem(title: "插件", action: nil, keyEquivalent: "")
+            let pMenu = NSMenu(title: "插件")
+            for item in pluginItems {
+                pMenu.addItem(makeItem(item.title) { PluginManager.shared.triggerMenuItem(id: item.id) })
+            }
+            pItem.submenu = pMenu
+            menu.addItem(pItem)
+        }
         menu.addItem(makeItem("画中画", checked: player.pictureInPictureActive) { player.togglePiP() })
         menu.addItem(makeItem("窗口置顶", checked: player.floatOnTop) { player.toggleFloat() })
         menu.addItem(makeItem(player.isFullScreen ? "退出全屏" : "进入全屏", checked: player.isFullScreen) { player.toggleFullScreen() })
         menu.addItem(makeItem("播放统计", checked: player.showHUD) { player.perform(.hud) })
 
         return menu
+    }
+
+    private func normalizedVideoPoint(for event: NSEvent) -> CGPoint? {
+        guard let player else { return nil }
+        let p = convert(event.locationInWindow, from: nil)
+        let scale = window?.backingScaleFactor ?? 1
+        let vr = player.videoView.videoRect
+        let rectPts = CGRect(x: vr.minX / scale, y: vr.minY / scale, width: vr.width / scale, height: vr.height / scale)
+        guard rectPts.width > 1, rectPts.height > 1, rectPts.contains(p) else { return nil }
+        let nx = (p.x - rectPts.minX) / rectPts.width
+        let ny = 1.0 - (p.y - rectPts.minY) / rectPts.height
+        return CGPoint(x: min(1, max(0, nx)), y: min(1, max(0, ny)))
     }
 
     private func makeItem(_ title: String, checked: Bool = false, action: @escaping @MainActor () -> Void) -> NSMenuItem {

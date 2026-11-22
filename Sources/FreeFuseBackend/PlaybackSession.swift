@@ -129,6 +129,7 @@ public actor BackendPlaybackSession {
 
     private func openEngine(autoplay: Bool = false) async throws {
         var request = playable.openRequest(); request.options.cancellationToken = cancellation
+        request.options.discInteractiveMenus = true
         var cache = backend.configuration.streamingCache
         if cache.directory == nil { cache.directory = backend.configuration.cacheDirectory.appendingPathComponent("streaming") }
         request.options.streamingCache = cache

@@ -184,6 +184,7 @@ struct SourceTile: View {
         case .cloud: "cloud.fill"
         case .jellyfin, .emby: "play.diamond"
         case .plex: "chevron.right.2"
+        case .fnos, .zspace: "play.tv"
         }
     }
 
@@ -199,6 +200,8 @@ struct SourceTile: View {
         case .jellyfin: (Color(red: 0.67, green: 0.36, blue: 0.95), Color(red: 0.15, green: 0.55, blue: 0.90))
         case .emby: (Color(red: 0.32, green: 0.75, blue: 0.33), Color(red: 0.12, green: 0.52, blue: 0.20))
         case .plex: (Color(red: 0.20, green: 0.20, blue: 0.22), Color(red: 0.08, green: 0.08, blue: 0.09))
+        case .fnos: (Color(red: 0.18, green: 0.52, blue: 0.96), Color(red: 0.10, green: 0.30, blue: 0.70))
+        case .zspace: (Color(red: 0.14, green: 0.68, blue: 0.88), Color(red: 0.08, green: 0.42, blue: 0.65))
         }
     }
 }

@@ -24,9 +24,10 @@ struct SettingsView: View {
                     AudioSettings().tabItem { Label("音频", systemImage: "speaker.wave.2") }
                     LanguageSettings().tabItem { Label("语言", systemImage: "globe") }
                     HotkeySettings().tabItem { Label("快捷键", systemImage: "keyboard") }
+                    PluginSettings().tabItem { Label("插件", systemImage: "puzzlepiece.extension") }
                     ParentalSettings().tabItem { Label("家长控制", systemImage: "lock.shield") }
                 }
-                .frame(width: 640, height: 560)
+                .frame(width: 660, height: 560)
             }
         }
         .environmentObject(model)
@@ -239,9 +240,15 @@ private struct PlaybackSettings: View {
             Section("视频") {
                 Toggle("HDR", isOn: $model.prefs.hdrEnabled)
                 Toggle("杜比视界", isOn: $model.prefs.dolbyVision)
+                Toggle("杜比视界 P7 FEL 12-bit 完整重建", isOn: $model.prefs.dolbyVisionFEL)
+                Toggle("杜比视界 L2/L8 目标显示微调", isOn: $model.prefs.dolbyVisionTrims)
                 Picker("HDR 色调映射", selection: $model.prefs.toneMapping) {
                     Text("BT.2390（推荐）").tag("bt2390"); Text("Hable").tag("hable"); Text("Reinhard").tag("reinhard"); Text("裁切").tag("clip")
                 }
+                Picker("二次元画质增强", selection: $model.prefs.animeMode) {
+                    ForEach(AnimeEnhancementMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                }
+                Toggle("蓝光 / DVD 交互式光盘菜单", isOn: $model.prefs.discInteractiveMenus)
                 Picker("AI 超分", selection: $model.prefs.upscale) { Text("关").tag("off"); Text("自动").tag("auto"); Text("开").tag("on") }
                 Picker("环境光模式", selection: $model.prefs.ambient) {
                     Text("关").tag("off"); Text("柔和").tag("subtle"); Text("均衡").tag("balanced"); Text("鲜艳").tag("vivid"); Text("强烈").tag("extreme")
@@ -295,6 +302,12 @@ private struct AudioSettings: View {
             Toggle("杜比全景声（Atmos）", isOn: $model.prefs.dolbyAtmos)
             Toggle("音频直通（AC3/E-AC3 至支持的设备）", isOn: $model.prefs.audioPassthrough)
             Text("直通取决于当前输出设备的格式能力；不可用时自动解码为 PCM。").font(.caption).foregroundStyle(.secondary)
+            Section("音乐播放（Hi-Fi）") {
+                Toggle("自动匹配 DAC 硬件采样率（44.1k – 192kHz）", isOn: $model.prefs.hifiAutoSampleRate)
+                Toggle("尝试独占硬件模式（Hog Mode）", isOn: $model.prefs.hifiExclusiveMode)
+                    .disabled(!model.prefs.hifiAutoSampleRate)
+                Text("在纯音乐窗口播放无损音频时，自动切换系统默认音频输出设备至源文件采样率，关闭窗口后自动恢复。").font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
@@ -364,6 +377,97 @@ private struct HotkeySettings: View {
         }
     }
     private func stop() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil; recording = nil }
+}
+
+private struct PluginSettings: View {
+    @ObservedObject var manager = PluginManager.shared
+    @State private var statusText: String?
+
+    var body: some View {
+        Form {
+            Section("JavaScript 插件（IINA 风格 · JavaScriptCore 沙盒）") {
+                HStack {
+                    Button("全部重载") { manager.reloadAll(); statusText = "已重载全部插件" }
+                    Button("安装插件…") { installPlugin() }
+                    Button("打开插件目录") { manager.openPluginsFolder() }
+                    Spacer()
+                    if let statusText { Text(statusText).font(.caption).foregroundStyle(.secondary) }
+                }
+                if manager.plugins.isEmpty {
+                    Text("未找到插件").foregroundStyle(.secondary)
+                } else {
+                    ForEach(manager.plugins, id: \.manifest.id) { item in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.manifest.name).fontWeight(.semibold)
+                                        Text("v\(item.manifest.version)").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Text(item.manifest.description).font(.caption).foregroundStyle(.secondary)
+                                    if !item.manifest.permissions.isEmpty {
+                                        Text("权限：" + item.manifest.permissions.joined(separator: " · "))
+                                            .font(.caption2).foregroundStyle(.tertiary)
+                                    }
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { item.enabled },
+                                    set: { manager.setEnabled(item.manifest.id, $0) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                            }
+                            if let err = item.error {
+                                Text("加载错误：\(err)").font(.caption2).foregroundStyle(.red)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            Section("插件控制台日志") {
+                HStack {
+                    Text("最近 \(manager.logs.count) 条日志").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("清空日志") { manager.clearLogs() }.disabled(manager.logs.isEmpty)
+                }
+                if manager.logs.isEmpty {
+                    Text("暂无输出").font(.caption).foregroundStyle(.tertiary)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 3) {
+                            ForEach(manager.logs.suffix(60)) { entry in
+                                Text("[\(entry.pluginID)] \(entry.level.uppercased()): \(entry.message)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(entry.level == "error" ? .red : .primary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 140)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func installPlugin() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "选择包含 manifest.json 的插件文件夹或 manifest.json 文件"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try manager.installPlugin(from: url)
+            statusText = "安装成功"
+        } catch {
+            statusText = "安装失败：\(error.localizedDescription)"
+        }
+    }
 }
 
 private struct ParentalSettings: View {
