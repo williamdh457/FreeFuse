@@ -12,7 +12,24 @@ public struct SubtitleStyle: Equatable, Sendable, Codable {
     public var bold = true
     public var background: Background = .none
     public var verticalPosition: Double = 100    // 100 = default bottom, lower = higher on screen
+    public var topAligned = false                // top-center alignment (for secondary bilingual subtitle)
     public var overrideASS = false               // apply style to ASS/SSA tracks too
     public var hdrBrightness: Double = 0.8       // relative to SDR reference white
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fontName = try c.decodeIfPresent(String.self, forKey: .fontName) ?? "PingFang SC"
+        scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
+        textColor = try c.decodeIfPresent(UInt32.self, forKey: .textColor) ?? 0xFFFFFFFF
+        outlineColor = try c.decodeIfPresent(UInt32.self, forKey: .outlineColor) ?? 0x000000FF
+        outlineWidth = try c.decodeIfPresent(Double.self, forKey: .outlineWidth) ?? 1.0
+        shadow = try c.decodeIfPresent(Double.self, forKey: .shadow) ?? 0.5
+        bold = try c.decodeIfPresent(Bool.self, forKey: .bold) ?? true
+        background = try c.decodeIfPresent(Background.self, forKey: .background) ?? .none
+        verticalPosition = try c.decodeIfPresent(Double.self, forKey: .verticalPosition) ?? 100
+        topAligned = try c.decodeIfPresent(Bool.self, forKey: .topAligned) ?? false
+        overrideASS = try c.decodeIfPresent(Bool.self, forKey: .overrideASS) ?? false
+        hdrBrightness = try c.decodeIfPresent(Double.self, forKey: .hdrBrightness) ?? 0.8
+    }
 }

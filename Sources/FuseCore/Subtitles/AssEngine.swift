@@ -94,9 +94,18 @@ public final class AssEngine: @unchecked Sendable {
         styleApplied = true
         let playResY = Double(track.pointee.PlayResY > 0 ? track.pointee.PlayResY : 288)
         ass_set_font_scale(renderer, isNativeASS && !style.overrideASS ? style.scale : 1)
-        ass_set_line_position(renderer, 100 - style.verticalPosition)
+        ass_set_line_position(renderer, style.topAligned ? 96 : (100 - style.verticalPosition))
         if isNativeASS && !style.overrideASS {
-            ass_set_selective_style_override_enabled(renderer, 0)
+            if style.topAligned {
+                var st = ASS_Style()
+                st.Alignment = 6
+                st.MarginL = Int32(playResY * 0.05); st.MarginR = st.MarginL
+                st.MarginV = Int32(playResY * 0.04)
+                ass_set_selective_style_override(renderer, &st)
+                ass_set_selective_style_override_enabled(renderer, Int32(ASS_OVERRIDE_BIT_ALIGNMENT.rawValue | ASS_OVERRIDE_BIT_MARGINS.rawValue))
+            } else {
+                ass_set_selective_style_override_enabled(renderer, 0)
+            }
             return
         }
         var st = ASS_Style()
@@ -118,12 +127,12 @@ public final class AssEngine: @unchecked Sendable {
         st.BorderStyle = style.background == .none ? 1 : 4   // 4 = libass box around each line
         st.Outline = playResY * 0.0028 * style.outlineWidth * 2
         st.Shadow = playResY * 0.0028 * style.shadow * 2
-        st.Alignment = 2
+        st.Alignment = style.topAligned ? 6 : 2
         st.MarginL = Int32(playResY * 0.05); st.MarginR = st.MarginL
-        st.MarginV = Int32(playResY * 0.045)
+        st.MarginV = Int32(playResY * (style.topAligned ? 0.04 : 0.045))
         st.Blur = 0.5
         ass_set_selective_style_override(renderer, &st)
-        let bits = Int32(ASS_OVERRIDE_BIT_STYLE.rawValue | ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE.rawValue)
+        let bits = Int32(ASS_OVERRIDE_BIT_STYLE.rawValue | ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE.rawValue | ASS_OVERRIDE_BIT_ALIGNMENT.rawValue | ASS_OVERRIDE_BIT_MARGINS.rawValue)
         ass_set_selective_style_override_enabled(renderer, bits)
         free(name); free(font)
     }

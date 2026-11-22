@@ -12,6 +12,7 @@ public struct PlayerTracks: Sendable {
     public var video: Int?
     public var audio: Int?
     public var subtitle: Int?
+    public var secondarySubtitle: Int?
 }
 
 public struct PlaybackStats: Sendable, Codable {
@@ -59,11 +60,18 @@ public final class PlayerEngine: @unchecked Sendable {
     public private(set) var tracks = PlayerTracks()
     public let audioFilters = AudioFilterChain()
     public let subtitles = SubtitleOverlay()
+    public let secondarySubtitles = SubtitleOverlay()
+    public let danmakuOverlay = SubtitleOverlay()
     /// Shared render settings (tone mapping, HDR, Dolby Vision) applied by every presentation surface.
     public var renderSettings = RenderSettings()
     public private(set) var subtitleSource: SubtitleSource?
+    public private(set) var secondarySubtitleSource: SubtitleSource?
+    public private(set) var danmakuPath: String?
+    public var danmakuSettings = DanmakuSettings()
+    private var danmakuItems: [DanmakuItem] = []
     /// Last failure from `selectSubtitle` (decoder open, external parse), for UI feedback.
     public private(set) var lastSubtitleError: String?
+    public private(set) var lastSecondarySubtitleError: String?
     /// Multichannel PCM goes to the system renderer, which downmixes or spatialises (AirPods) itself.
     public var maxAudioChannels = 8
     /// Send AC-3 / E-AC-3 (Atmos) bitstreams to the system instead of decoding them (Infuse: 直通).
@@ -163,7 +171,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 let st = d.info.streams[Int(v)]
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || req.requiresVideoComposition || renderSettings.requiresMetalComposition,
+                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || req.requiresVideoComposition || renderSettings.requiresMetalComposition,
                     interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
@@ -183,9 +191,12 @@ public final class PlayerEngine: @unchecked Sendable {
             if let v = tracks.video {
                 let st = d.info.streams[v]
                 let rot = st.clockwiseRotation
-                subtitles.storageSize = (rot == 90 || rot == 270)
+                let sz = (rot == 90 || rot == 270)
                     ? CGSize(width: st.height, height: st.width)
                     : CGSize(width: st.width, height: st.height)
+                subtitles.storageSize = sz
+                secondarySubtitles.storageSize = sz
+                danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
             }
             if let s = req.subtitle { try? attachSubtitle(s, refresh: false) }
             clock.setTime(req.startTime, running: false)
@@ -256,6 +267,8 @@ public final class PlayerEngine: @unchecked Sendable {
         isSeeking = false; bufferReloads = 0
         audioDemuxer?.stop(); audioDemuxer = nil; externalAudioURL = nil
         subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil
+        secondarySubtitles.track?.close(); secondarySubtitles.track = nil; secondarySubtitleSource = nil
+        danmakuOverlay.track?.close(); danmakuOverlay.track = nil; danmakuPath = nil; danmakuItems = []
         audioOutput?.detach()
         systemVideo?.stop(); systemVideo = nil
         demuxer?.stop()
@@ -343,8 +356,11 @@ public final class PlayerEngine: @unchecked Sendable {
 
     /// Captures the currently presented video frame (with optional subtitle/danmaku overlays) as a CGImage.
     public func captureCurrentFrame(includeSubtitles: Bool, display: DisplayCapabilities = .init(headroom: 1, edrAllowed: false)) throws -> CGImage {
-        let (frame, time, settings, subOverlay) = serialized {
-            (presenter.current, currentTime, renderSettings, includeSubtitles ? subtitles : nil)
+        let (frame, time, settings, primary, secondary, danmaku) = serialized {
+            (presenter.current, currentTime, renderSettings,
+             includeSubtitles ? subtitles : nil,
+             includeSubtitles ? secondarySubtitles : nil,
+             includeSubtitles ? danmakuOverlay : nil)
         }
         guard let frame else {
             throw FFError(code: -1, context: "no decoded video frame available for snapshot")
@@ -353,8 +369,15 @@ public final class PlayerEngine: @unchecked Sendable {
         offscreen.renderer.settings = settings
         let size = offscreen.renderer.effectiveDisplaySize(for: frame)
         return try offscreen.render(frame, display: display, size: size) { enc, cfg in
-            if let subOverlay, subOverlay.visible, subOverlay.track != nil {
-                subOverlay.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: CGRect(origin: .zero, size: size), time: time)
+            let rect = CGRect(origin: .zero, size: size)
+            if let primary, primary.visible, primary.track != nil {
+                primary.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: rect, time: time)
+            }
+            if let secondary, secondary.visible, secondary.track != nil {
+                secondary.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: rect, time: time)
+            }
+            if let danmaku, danmaku.visible, danmaku.track != nil {
+                danmaku.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: rect, time: time)
             }
         }
     }
@@ -510,7 +533,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || subtitleSource != nil || renderSettings.requiresMetalComposition,
+            needsComposition: requiresComposition || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || renderSettings.requiresMetalComposition,
             interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
@@ -619,6 +642,51 @@ public final class PlayerEngine: @unchecked Sendable {
         if src == nil { reconsiderVideoRoute() }
     }
 
+    public func selectSecondarySubtitle(_ src: SubtitleSource?) { serialized { _selectSecondarySubtitle(src) } }
+
+    private func _selectSecondarySubtitle(_ src: SubtitleSource?) {
+        guard src != secondarySubtitleSource else { return }
+        if let src, src == subtitleSource { return }
+        do { try attachSecondarySubtitle(src, refresh: true) }
+        catch { lastSecondarySubtitleError = "\(error)"; fputs("[FuseCore] secondary subtitle attach failed: \(error)\n", stderr) }
+        if src == nil { reconsiderVideoRoute() }
+    }
+
+    public func loadDanmaku(url: URL, settings: DanmakuSettings? = nil) throws {
+        let data = try Data(contentsOf: url)
+        let items = try DanmakuParser.parseXML(data: data)
+        serialized {
+            if let settings { danmakuSettings = settings }
+            danmakuItems = items
+            danmakuPath = url.path
+            danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
+            let assData = DanmakuParser.generateASS(items: items, settings: danmakuSettings)
+            danmakuOverlay.track?.close()
+            danmakuOverlay.track = SubtitleTrack(assScriptData: assData, label: url.lastPathComponent)
+            reconsiderVideoRoute()
+        }
+    }
+
+    public func reloadDanmaku(settings: DanmakuSettings) {
+        serialized {
+            danmakuSettings = settings
+            guard let path = danmakuPath, !danmakuItems.isEmpty else { return }
+            let assData = DanmakuParser.generateASS(items: danmakuItems, settings: settings)
+            danmakuOverlay.track?.close()
+            danmakuOverlay.track = SubtitleTrack(assScriptData: assData, label: URL(fileURLWithPath: path).lastPathComponent)
+        }
+    }
+
+    public func clearDanmaku() {
+        serialized {
+            danmakuOverlay.track?.close()
+            danmakuOverlay.track = nil
+            danmakuPath = nil
+            danmakuItems = []
+            reconsiderVideoRoute()
+        }
+    }
+
     private func attachSubtitle(_ src: SubtitleSource?, refresh: Bool) throws {
         guard let d = demuxer else { return }
         var changedRenderer = false
@@ -639,6 +707,34 @@ public final class PlayerEngine: @unchecked Sendable {
         track.ass.setStyle(subtitles.style)
         subtitles.track = track; subtitleSource = src
         // embedded packets before the read-ahead point were discarded: re-read from the current position
+        if changedRenderer { seek(to: currentTime) }
+        else if refresh, case .embedded = src { seek(to: currentTime) }
+    }
+
+    private func attachSecondarySubtitle(_ src: SubtitleSource?, refresh: Bool) throws {
+        guard let d = demuxer else { return }
+        var changedRenderer = false
+        if src != nil, let system = systemVideo, let index = tracks.video {
+            system.stop(); systemVideo = nil; d.removeQueue(for: index)
+            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference)
+            videoDecoder = decoder; presenter.attach(decoder.output); decoder.start(); changedRenderer = true
+            videoRouteReason = "subtitle-composition-requires-metal"
+        }
+        if case .embedded(let old)? = secondarySubtitleSource, subtitleSource != .embedded(old) {
+            d.removeQueue(for: old)
+        }
+        secondarySubtitles.track?.close(); secondarySubtitles.track = nil; secondarySubtitleSource = nil; tracks.secondarySubtitle = nil
+        guard let src else { return }
+        let track: SubtitleTrack
+        switch src {
+        case .embedded(let i): track = try SubtitleTrack(demuxer: d, streamIndex: i); tracks.secondarySubtitle = i
+        case .external(let url): track = try SubtitleTrack(externalURL: url)
+        }
+        var st = secondarySubtitles.style
+        st.topAligned = true
+        secondarySubtitles.style = st
+        track.ass.setStyle(st)
+        secondarySubtitles.track = track; secondarySubtitleSource = src
         if changedRenderer { seek(to: currentTime) }
         else if refresh, case .embedded = src { seek(to: currentTime) }
     }

@@ -8,7 +8,7 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
     struct Quad { var rect: SIMD4<Float>; var uv: SIMD4<Float>; var color: SIMD4<Float> }
     struct Uniforms { var gamut: simd_float4x4; var p: SIMD4<Float> }
 
-    public var track: SubtitleTrack? { didSet { lastKey = ""; quads = [] } }
+    public var track: SubtitleTrack? { didSet { track?.ass.setStyle(style); lastKey = ""; quads = [] } }
     public var delay: Double = 0             // seconds; positive = later
     public var visible = true
     public var style = SubtitleStyle() { didSet { track?.ass.setStyle(style); lastKey = "" } }

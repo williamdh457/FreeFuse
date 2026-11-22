@@ -86,6 +86,14 @@ public final class SubtitleTrack: @unchecked Sendable {
         if result != FFError.eof { throw FFError(code: result, context: "read external subtitles") }
     }
 
+    /// In-memory ASS script track (used for converted local XML danmaku).
+    public init(assScriptData: Data, label: String) {
+        source = .external(label)
+        codecName = "ass"
+        isBitmap = false
+        ass.loadScript(assScriptData)
+    }
+
     deinit {
         running = false; input?.abort()
         while let t = thread, t !== Thread.current, t.isExecuting { usleep(1000) }
