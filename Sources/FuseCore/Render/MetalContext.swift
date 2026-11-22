@@ -7,6 +7,7 @@ public final class MetalContext: @unchecked Sendable {
     public let device: MTLDevice
     public let queue: MTLCommandQueue
     let library: MTLLibrary
+    let postLibrary: MTLLibrary?
     private var pipelines: [String: MTLRenderPipelineState] = [:]
     private let lock = NSLock()
 
@@ -21,6 +22,15 @@ public final class MetalContext: @unchecked Sendable {
         let opts = MTLCompileOptions()
         opts.mathMode = .safe   // PQ/HLG math needs IEEE pow/exp semantics (fast-math produced NaN speckles)
         library = try dev.makeLibrary(source: src, options: opts)
+
+        if let postURL = Bundle.module.url(forResource: "postprocess", withExtension: "metal", subdirectory: "Shaders"),
+           let postSrc = try? String(contentsOf: postURL, encoding: .utf8) {
+            let postOpts = MTLCompileOptions()
+            postOpts.mathMode = .safe
+            postLibrary = try? dev.makeLibrary(source: postSrc, options: postOpts)
+        } else {
+            postLibrary = nil
+        }
     }
 
     /// Compiles the common pipeline variants in the background so the first frame doesn't stall vsync.
@@ -80,6 +90,40 @@ public final class MetalContext: @unchecked Sendable {
         a.isBlendingEnabled = true
         a.sourceRGBBlendFactor = .one; a.destinationRGBBlendFactor = .oneMinusSourceAlpha
         a.sourceAlphaBlendFactor = .one; a.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let p = try device.makeRenderPipelineState(descriptor: d)
+        pipelines[key] = p
+        return p
+    }
+
+    func postPipeline(fragment: String, format: MTLPixelFormat, library overrideLib: MTLLibrary? = nil) throws -> MTLRenderPipelineState {
+        guard let builtInLib = postLibrary else {
+            throw NSError(domain: "FuseCore", code: 3, userInfo: [NSLocalizedDescriptionKey: "postprocess.metal library unavailable"])
+        }
+        guard let vertFn = builtInLib.makeFunction(name: "postQuadVertex") else {
+            throw NSError(domain: "FuseCore", code: 4, userInfo: [NSLocalizedDescriptionKey: "postQuadVertex missing"])
+        }
+
+        if let overrideLib {
+            guard let fragFn = overrideLib.makeFunction(name: fragment) else {
+                throw NSError(domain: "FuseCore", code: 5, userInfo: [NSLocalizedDescriptionKey: "Custom fragment '\(fragment)' missing"])
+            }
+            let d = MTLRenderPipelineDescriptor()
+            d.vertexFunction = vertFn
+            d.fragmentFunction = fragFn
+            d.colorAttachments[0].pixelFormat = format
+            return try device.makeRenderPipelineState(descriptor: d)
+        }
+
+        let key = "post_\(format.rawValue)_\(fragment)"
+        lock.lock(); defer { lock.unlock() }
+        if let p = pipelines[key] { return p }
+        guard let fragFn = builtInLib.makeFunction(name: fragment) else {
+            throw NSError(domain: "FuseCore", code: 6, userInfo: [NSLocalizedDescriptionKey: "Post fragment '\(fragment)' missing"])
+        }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = vertFn
+        d.fragmentFunction = fragFn
+        d.colorAttachments[0].pixelFormat = format
         let p = try device.makeRenderPipelineState(descriptor: d)
         pipelines[key] = p
         return p

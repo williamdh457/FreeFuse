@@ -1,0 +1,243 @@
+// FuseCore post-processing shaders: Deband, Anime4K (Fast / HQ), AMD CAS, and blit.
+#include <metal_stdlib>
+using namespace metal;
+
+struct VSOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+struct PostUniforms {
+    float strength;
+    float passIndex;
+    float reserved0;
+    float reserved1;
+};
+
+vertex VSOut postQuadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {
+    // rect = (x0, y0, x1, y1) in NDC
+    float2 p[4] = {
+        float2(rect.x, rect.y),
+        float2(rect.z, rect.y),
+        float2(rect.x, rect.w),
+        float2(rect.z, rect.w)
+    };
+    float2 t[4] = {
+        float2(0.0, 1.0),
+        float2(1.0, 1.0),
+        float2(0.0, 0.0),
+        float2(1.0, 0.0)
+    };
+    VSOut o;
+    o.pos = float4(p[vid], 0.0, 1.0);
+    o.uv = t[vid];
+    return o;
+}
+
+static inline float luma709(float3 rgb) {
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+static inline float hash12(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Multi-tap rotated sampling + triangular dithering to smooth low-gradient banding
+// without blurring high-contrast edges.
+fragment float4 debandFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]],
+    constant PostUniforms &u [[buffer(0)]]
+) {
+    float2 dims = float2(tex.get_width(), tex.get_height());
+    float2 texel = 1.0 / max(dims, float2(1.0));
+    float3 center = tex.sample(samp, in.uv).rgb;
+
+    float s = clamp(u.strength, 0.0, 1.0);
+    if (s <= 0.001) {
+        return float4(center, 1.0);
+    }
+
+    float angle = hash12(in.uv * dims) * 6.2831853;
+    float cs = cos(angle);
+    float sn = sin(angle);
+    float radius = mix(4.0, 14.0, s);
+
+    float2 dirs[4] = {
+        float2(cs, sn),
+        float2(-sn, cs),
+        float2(-cs, -sn),
+        float2(sn, -cs)
+    };
+
+    float3 sum = float3(0.0);
+    float maxDiff = 0.0;
+    float threshold = mix(0.012, 0.045, s);
+
+    for (int i = 0; i < 4; ++i) {
+        float2 offset = dirs[i] * texel * radius;
+        float3 sampleRGB = tex.sample(samp, clamp(in.uv + offset, float2(0.0), float2(1.0))).rgb;
+        float3 diff = abs(sampleRGB - center);
+        maxDiff = max(maxDiff, max(diff.r, max(diff.g, diff.b)));
+        sum += sampleRGB;
+    }
+
+    float3 avg = sum * 0.25;
+    float weight = 1.0 - smoothstep(threshold * 0.5, threshold, maxDiff);
+    float3 result = mix(center, avg, weight * 0.75 * s);
+
+    // Subtle triangular-PDF dither to break residual 8-bit quantization steps
+    float n1 = hash12(in.uv * dims + float2(17.0, 31.0));
+    float n2 = hash12(in.uv * dims + float2(59.0, 83.0));
+    float triNoise = (n1 - n2) * (s / 255.0);
+    result = max(result + triNoise, float3(0.0));
+
+    return float4(result, 1.0);
+}
+
+// Anime4K-style fast pass: luminance gradient line thinning, edge restoration,
+// and 3x3 neighborhood min/max anti-ringing clamp.
+fragment float4 anime4kFastFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]],
+    constant PostUniforms &u [[buffer(0)]]
+) {
+    float2 dims = float2(tex.get_width(), tex.get_height());
+    float2 px = 1.0 / max(dims, float2(1.0));
+
+    float3 tl = tex.sample(samp, in.uv + float2(-px.x, -px.y)).rgb;
+    float3 tc = tex.sample(samp, in.uv + float2(  0.0, -px.y)).rgb;
+    float3 tr = tex.sample(samp, in.uv + float2( px.x, -px.y)).rgb;
+    float3 ml = tex.sample(samp, in.uv + float2(-px.x,   0.0)).rgb;
+    float3 mc = tex.sample(samp, in.uv).rgb;
+    float3 mr = tex.sample(samp, in.uv + float2( px.x,   0.0)).rgb;
+    float3 bl = tex.sample(samp, in.uv + float2(-px.x,  px.y)).rgb;
+    float3 bc = tex.sample(samp, in.uv + float2(  0.0,  px.y)).rgb;
+    float3 br = tex.sample(samp, in.uv + float2( px.x,  px.y)).rgb;
+
+    float lTL = luma709(tl), lTC = luma709(tc), lTR = luma709(tr);
+    float lML = luma709(ml), lMC = luma709(mc), lMR = luma709(mr);
+    float lBL = luma709(bl), lBC = luma709(bc), lBR = luma709(br);
+
+    // Sobel gradient
+    float gx = (lTR + 2.0 * lMR + lBR) - (lTL + 2.0 * lML + lBL);
+    float gy = (lBL + 2.0 * lBC + lBR) - (lTL + 2.0 * lTC + lTR);
+    float grad = length(float2(gx, gy));
+
+    float2 dir = grad > 1e-4 ? normalize(float2(gx, gy)) : float2(0.0);
+    float3 fwd = tex.sample(samp, clamp(in.uv + dir * px, float2(0.0), float2(1.0))).rgb;
+    float3 bwd = tex.sample(samp, clamp(in.uv - dir * px, float2(0.0), float2(1.0))).rgb;
+
+    // Push toward the darker side along gradient for crisp line thinning & restoration
+    float lFwd = luma709(fwd);
+    float lBwd = luma709(bwd);
+    float3 lineTarget = (lFwd < lBwd) ? fwd : bwd;
+
+    float edgeWeight = clamp(grad * 1.5, 0.0, 1.0);
+    float strength = clamp(u.strength > 0.0 ? u.strength : 0.65, 0.0, 1.0);
+    float3 sharpened = mc + (mc - 0.5 * (fwd + bwd)) * (0.45 * strength * edgeWeight);
+    float3 thinned = mix(sharpened, lineTarget, 0.30 * strength * edgeWeight);
+
+    // Anti-ringing clamp to local 3x3 neighborhood
+    float3 minRGB = min(min(min(tl, tc), min(tr, ml)), min(min(mc, mr), min(min(bl, bc), br)));
+    float3 maxRGB = max(max(max(tl, tc), max(tr, ml)), max(max(mc, mr), max(max(bl, bc), br)));
+    float3 clamped = clamp(thinned, minRGB, maxRGB);
+
+    return float4(clamped, 1.0);
+}
+
+// Anime4K HQ second pass: directional refinement and sub-pixel edge crispness
+// with conservative anti-ringing clamp.
+fragment float4 anime4kRefineFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]],
+    constant PostUniforms &u [[buffer(0)]]
+) {
+    float2 dims = float2(tex.get_width(), tex.get_height());
+    float2 px = 1.0 / max(dims, float2(1.0));
+
+    float3 mc = tex.sample(samp, in.uv).rgb;
+    float3 tc = tex.sample(samp, in.uv + float2(  0.0, -px.y)).rgb;
+    float3 bc = tex.sample(samp, in.uv + float2(  0.0,  px.y)).rgb;
+    float3 ml = tex.sample(samp, in.uv + float2(-px.x,   0.0)).rgb;
+    float3 mr = tex.sample(samp, in.uv + float2( px.x,   0.0)).rgb;
+
+    float lTC = luma709(tc), lBC = luma709(bc);
+    float lML = luma709(ml), lMR = luma709(mr);
+
+    float2 grad = float2(lMR - lML, lBC - lTC);
+    float gMag = length(grad);
+    float2 dir = gMag > 1e-4 ? (grad / gMag) : float2(0.0);
+
+    // Sample half-pixel along gradient for sub-pixel line reconstruction
+    float3 p1 = tex.sample(samp, clamp(in.uv + dir * px * 0.5, float2(0.0), float2(1.0))).rgb;
+    float3 p2 = tex.sample(samp, clamp(in.uv - dir * px * 0.5, float2(0.0), float2(1.0))).rgb;
+
+    float3 detail = mc - 0.5 * (p1 + p2);
+    float refineAmt = clamp(u.strength > 0.0 ? u.strength : 0.65, 0.0, 1.0) * clamp(gMag * 2.0, 0.0, 1.0);
+    float3 refined = mc + detail * (0.55 * refineAmt);
+
+    float3 minRGB = min(mc, min(min(tc, bc), min(ml, mr)));
+    float3 maxRGB = max(mc, max(max(tc, bc), max(ml, mr)));
+    return float4(clamp(refined, minRGB, maxRGB), 1.0);
+}
+
+// AMD FidelityFX Contrast Adaptive Sharpening (CAS) with luma-weighted anti-overshoot.
+fragment float4 casFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]],
+    constant PostUniforms &u [[buffer(0)]]
+) {
+    float2 dims = float2(tex.get_width(), tex.get_height());
+    float2 px = 1.0 / max(dims, float2(1.0));
+
+    float3 a = tex.sample(samp, in.uv + float2(-px.x, -px.y)).rgb;
+    float3 b = tex.sample(samp, in.uv + float2(  0.0, -px.y)).rgb;
+    float3 c = tex.sample(samp, in.uv + float2( px.x, -px.y)).rgb;
+    float3 d = tex.sample(samp, in.uv + float2(-px.x,   0.0)).rgb;
+    float3 e = tex.sample(samp, in.uv).rgb;
+    float3 f = tex.sample(samp, in.uv + float2( px.x,   0.0)).rgb;
+    float3 g = tex.sample(samp, in.uv + float2(-px.x,  px.y)).rgb;
+    float3 h = tex.sample(samp, in.uv + float2(  0.0,  px.y)).rgb;
+    float3 i = tex.sample(samp, in.uv + float2( px.x,  px.y)).rgb;
+
+    // Soft min/max (cross + full 3x3 average)
+    float3 mnRGB = min(min(min(d, e), min(f, b)), h);
+    float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
+    mnRGB = 0.5 * (mnRGB + mnRGB2);
+
+    float3 mxRGB = max(max(max(d, e), max(f, b)), h);
+    float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
+    mxRGB = 0.5 * (mxRGB + mxRGB2);
+
+    // Luma-weighted contrast adaptation (safe for both SDR [0,1] and HDR >1.0)
+    float lMin = luma709(mnRGB);
+    float lMax = max(luma709(mxRGB), 1e-5);
+    float amp = clamp(min(lMin, max(0.0, 2.0 - lMax)) / lMax, 0.0, 1.0);
+    amp = sqrt(amp);
+
+    float s = clamp(u.strength, 0.0, 1.0);
+    float peak = -1.0 / mix(8.0, 5.0, s);
+    float w = amp * peak;
+
+    float rcpWeight = 1.0 / (1.0 + 4.0 * w);
+    float3 result = ((b + d + f + h) * w + e) * rcpWeight;
+
+    // Anti-overshoot clamp to neighborhood bounds
+    result = clamp(result, max(mnRGB, float3(0.0)), max(mxRGB, float3(0.0)));
+    return float4(result, 1.0);
+}
+
+fragment float4 postBlitFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]]
+) {
+    return float4(tex.sample(samp, in.uv).rgb, 1.0);
+}
