@@ -2,12 +2,12 @@ import Foundation
 
 /// The protocol family a source speaks.
 public enum SourceKind: String, Codable, Sendable, CaseIterable {
-    case local, smb, webdav, jellyfin, emby, plex, ftp, upnp, nfs, cloud
+    case local, smb, webdav, jellyfin, emby, plex, ftp, upnp, nfs, cloud, fnos, zspace
 
     /// Media servers (Direct Mode capable) as opposed to plain file shares.
     public var isMediaServer: Bool {
         switch self {
-        case .jellyfin, .emby, .plex: true
+        case .jellyfin, .emby, .plex, .fnos, .zspace: true
         default: false
         }
     }

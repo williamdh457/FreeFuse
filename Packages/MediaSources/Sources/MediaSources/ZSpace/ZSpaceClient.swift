@@ -1,0 +1,407 @@
+import Foundation
+
+/// 极空间极影视 (ZSpace) native server adapter implementing `ServerLibrary`.
+public actor ZSpaceClient: ServerLibrary {
+    public nonisolated let id: UUID
+    public nonisolated let kind: SourceKind = .zspace
+    public nonisolated let displayName: String
+    public nonisolated let serverURL: URL
+    public nonisolated let username: String
+
+    private let password: String?
+    private let keychain: KeychainStore?
+    private let http: HTTPClient
+    public private(set) var accessToken: String?
+    public private(set) var userID: String?
+
+    public init(id: UUID = UUID(), displayName: String? = nil, serverURL: URL, username: String,
+                password: String? = nil, accessToken: String? = nil, userID: String? = nil,
+                keychain: KeychainStore? = nil, session: URLSession? = nil) {
+        self.id = id
+        self.displayName = displayName ?? serverURL.host() ?? "极空间"
+        self.serverURL = serverURL
+        self.username = username
+        self.password = password
+        self.keychain = keychain
+        self.http = HTTPClient(session: session)
+        var token = accessToken
+        var uid = userID
+        if token == nil, let keychain, let saved = try? keychain.session(for: id) {
+            token = saved.token
+            uid = uid ?? saved.userID
+        }
+        self.accessToken = token
+        self.userID = uid
+    }
+
+    // MARK: Auth
+
+    public func authHeaders() -> [String: String] {
+        guard let token = accessToken else { return [:] }
+        return ["X-ZSpace-Token": token, "Authorization": "Bearer \(token)"]
+    }
+
+    public func authenticate() async throws {
+        if accessToken != nil { return }
+        try await login()
+    }
+
+    public func login() async throws {
+        guard let password else {
+            throw MediaSourceError.invalidConfiguration("未配置极空间密码或有效会话")
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["account": username, "password": password])
+        let req = makeRequest("/zspace/api/login", method: "POST", token: nil, body: body)
+        let (data, resp) = try await http.raw(req)
+        if resp.statusCode == 400 || resp.statusCode == 401 || resp.statusCode == 403 {
+            throw MediaSourceError.authenticationFailed
+        }
+        try HTTPClient.check(resp, data: data, url: req.url)
+        let root = try decodeEnvelope(data, context: "login")
+        let payload = (root["data"] as? [String: Any]) ?? root
+        guard let token = ZSpaceMapper.string(payload["token"] ?? payload["accessToken"]), !token.isEmpty else {
+            throw MediaSourceError.authenticationFailed
+        }
+        let uid = ZSpaceMapper.string(payload["userId"] ?? payload["uid"])
+        accessToken = token
+        userID = uid
+        try? keychain?.setSession(KeychainStore.ServerSession(token: token, userID: uid), for: id)
+    }
+
+    public func testConnection() async throws {
+        try await authenticate()
+        _ = try await libraries()
+    }
+
+    // MARK: ServerLibrary
+
+    public func libraries() async throws -> [ServerLibraryInfo] {
+        let root = try await requestJSON("/zspace/api/movie/libraries")
+        return ZSpaceMapper.dicts(root["data"]).compactMap { row -> ServerLibraryInfo? in
+            guard let id = ZSpaceMapper.string(row["id"] ?? row["libraryId"]),
+                  let name = ZSpaceMapper.string(row["name"] ?? row["title"]) else { return nil }
+            let kind = ZSpaceMapper.libraryKind(ZSpaceMapper.string(row["type"] ?? row["category"]))
+            let imageURL = ZSpaceMapper.resolveImage(ZSpaceMapper.string(row["poster"] ?? row["cover"]), base: serverURL)
+            return ServerLibraryInfo(id: id, name: name, kind: kind, imageURL: imageURL)
+        }
+    }
+
+    public func items(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> [ServerItem] {
+        let pageSize = max(1, limit)
+        let page = (max(0, offset) / pageSize) + 1
+        return try await items(libraryID: library.id, page: page, pageSize: pageSize)
+    }
+
+    public func items(libraryID: String, page: Int = 1, pageSize: Int = 100) async throws -> [ServerItem] {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "libraryId": libraryID,
+            "page": max(1, page),
+            "pageSize": max(1, pageSize),
+        ])
+        let root = try await requestJSON("/zspace/api/movie/list", method: "POST", body: body)
+        return ZSpaceMapper.extractList(root["data"]).compactMap { ZSpaceMapper.item($0, base: serverURL) }
+    }
+
+    public func seasons(ofShow showID: String) async throws -> [ServerItem] {
+        let root = try await requestJSON("/zspace/api/movie/seasons", query: ["videoId": showID])
+        return ZSpaceMapper.extractList(root["data"]).compactMap { row in
+            guard var item = ZSpaceMapper.item(row, base: serverURL, defaultKind: .season) else { return nil }
+            if item.seriesID == nil { item.seriesID = showID }
+            return item
+        }
+    }
+
+    public func episodes(ofShow showID: String, season seasonID: String?) async throws -> [ServerItem] {
+        var q: [String: String?] = ["videoId": showID]
+        if let seasonID { q["seasonId"] = seasonID }
+        let root = try await requestJSON("/zspace/api/movie/episodes", query: q)
+        return ZSpaceMapper.extractList(root["data"]).compactMap { row in
+            guard var item = ZSpaceMapper.item(row, base: serverURL, defaultKind: .episode) else { return nil }
+            if item.seriesID == nil { item.seriesID = showID }
+            if item.seasonID == nil { item.seasonID = seasonID }
+            return item
+        }
+    }
+
+    public func episodes(seriesID: String, season: Int?) async throws -> [ServerItem] {
+        try await episodes(ofShow: seriesID, season: season.map(String.init))
+    }
+
+    public func item(id: String) async throws -> ServerItem {
+        let root = try await requestJSON("/zspace/api/movie/detail", query: ["id": id])
+        let payload = (root["data"] as? [String: Any]) ?? root
+        guard let item = ZSpaceMapper.item(payload, base: serverURL) else {
+            throw MediaSourceError.decoding("ZSpace item detail missing")
+        }
+        return item
+    }
+
+    public func detail(itemID: String) async throws -> ServerItem {
+        try await item(id: itemID)
+    }
+
+    public func continueWatching(limit: Int) async throws -> [ServerItem] {
+        let root = try await requestJSON("/zspace/api/movie/history", query: ["limit": "\(limit)"])
+        return ZSpaceMapper.extractList(root["data"]).compactMap { ZSpaceMapper.item($0, base: serverURL) }
+    }
+
+    public func search(_ query: String, limit: Int) async throws -> [ServerItem] {
+        let root = try await requestJSON("/zspace/api/movie/search", query: ["keyword": query, "limit": "\(limit)"])
+        return ZSpaceMapper.extractList(root["data"]).compactMap { ZSpaceMapper.item($0, base: serverURL) }
+    }
+
+    public func search(query: String) async throws -> [ServerItem] {
+        try await search(query, limit: 50)
+    }
+
+    public func playable(for item: ServerItem, version: ServerMediaVersion?) async throws -> PlayableItem {
+        try await authenticate()
+        let chosen = version ?? item.versions.first
+        var obj: [String: Any] = ["id": item.id]
+        if let chosen { obj["fileId"] = chosen.id }
+        let body = try JSONSerialization.data(withJSONObject: obj)
+        let root = try await requestJSON("/zspace/api/movie/play", method: "POST", body: body)
+        let data = (root["data"] as? [String: Any]) ?? root
+        let rawURL = ZSpaceMapper.string(data["url"] ?? data["playUrl"] ?? data["streamUrl"])
+            ?? "/zspace/api/movie/stream/\(chosen?.id ?? item.id)"
+        let streamURL = try ServerStreamURL.resolve(rawURL, base: serverURL)
+        return PlayableItem(
+            url: streamURL,
+            headers: authHeaders(),
+            title: item.title,
+            itemID: item.id,
+            mediaSourceID: chosen?.id,
+            resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil
+        )
+    }
+
+    public func playback(itemID: String, options: ServerPlaybackOptions = .init()) async throws -> ServerPlaybackSession {
+        let item = try await detail(itemID: itemID)
+        return try await negotiatePlayback(for: item, version: item.versions.first, options: options)
+    }
+
+    public func report(_ event: PlaybackEvent, _ report: PlaybackReport) async throws {
+        var obj: [String: Any] = [
+            "id": report.itemID,
+            "position": report.position,
+            "duration": report.duration ?? 0,
+            "paused": report.isPaused,
+            "event": event.rawValue,
+        ]
+        if let mediaSourceID = report.mediaSourceID { obj["fileId"] = mediaSourceID }
+        let body = try JSONSerialization.data(withJSONObject: obj)
+        _ = try await requestJSON("/zspace/api/movie/progress", method: "POST", body: body)
+    }
+
+    public func reportProgress(itemID: String, position: Double, duration: Double? = nil, paused: Bool = false) async throws {
+        let report = PlaybackReport(itemID: itemID, position: position, duration: duration, isPaused: paused)
+        try await self.report(.progress, report)
+    }
+
+    public func setPlayed(_ played: Bool, itemID: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["id": itemID, "watched": played])
+        _ = try await requestJSON("/zspace/api/movie/watched", method: "POST", body: body)
+    }
+
+    public func markWatched(itemID: String, watched: Bool) async throws {
+        try await setPlayed(watched, itemID: itemID)
+    }
+
+    // MARK: MediaSource folder browsing
+
+    public func list(path: String) async throws -> [SourceEntry] {
+        let parts = SourcePath.components(path)
+        if parts.isEmpty {
+            return try await libraries().map {
+                SourceEntry(name: $0.name, isDirectory: true, path: SourcePath.join("/", $0.id), identity: $0.id)
+            }
+        }
+        if parts.count == 1 {
+            let lib = ServerLibraryInfo(id: parts[0], name: parts[0], kind: .mixed)
+            return try await items(in: lib, offset: 0, limit: 500).map { item in
+                let isDir = !item.isPlayable
+                return SourceEntry(name: item.title, isDirectory: isDir, path: SourcePath.join(path, item.id), identity: item.id)
+            }
+        }
+        return try await episodes(ofShow: parts[1], season: nil).map { ep in
+            SourceEntry(name: ep.title, isDirectory: false, path: SourcePath.join(path, ep.id), identity: ep.id)
+        }
+    }
+
+    public func playable(for entry: SourceEntry) async throws -> PlayableItem {
+        let id = entry.identity ?? SourcePath.components(entry.path).last ?? ""
+        guard !id.isEmpty else { throw MediaSourceError.notFound(entry.path) }
+        let full = try await item(id: id)
+        return try await playable(for: full, version: nil)
+    }
+
+    // MARK: Plumbing
+
+    private func makeRequest(_ path: String, method: String = "GET", token: String?,
+                             query: [String: String?] = [:], body: Data? = nil) -> URLRequest {
+        var c = URLComponents(url: serverURL.appendingSourcePath(path), resolvingAgainstBaseURL: false)!
+        c.addQuery(query)
+        var req = URLRequest(url: c.url!)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token {
+            req.setValue(token, forHTTPHeaderField: "X-ZSpace-Token")
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func requestJSON(_ path: String, method: String = "GET",
+                             query: [String: String?] = [:], body: Data? = nil) async throws -> [String: Any] {
+        try await authenticate()
+        let req = makeRequest(path, method: method, token: accessToken, query: query, body: body)
+        let data = try await sendAuthed(req)
+        return try decodeEnvelope(data, context: path)
+    }
+
+    private func sendAuthed(_ request: URLRequest) async throws -> Data {
+        let (data, resp) = try await http.raw(request)
+        if resp.statusCode == 401, password != nil {
+            accessToken = nil
+            try await login()
+            var retry = request
+            if let token = accessToken {
+                retry.setValue(token, forHTTPHeaderField: "X-ZSpace-Token")
+                retry.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            return try await http.send(retry)
+        }
+        try HTTPClient.check(resp, data: data, url: request.url)
+        return data
+    }
+
+    private func decodeEnvelope(_ data: Data, context: String) throws -> [String: Any] {
+        if data.isEmpty { return [:] }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MediaSourceError.decoding("ZSpace \(context): not JSON")
+        }
+        if let code = ZSpaceMapper.int(obj["code"]), code != 0 {
+            if code == 401 || code == 403 { throw MediaSourceError.authenticationFailed }
+            throw MediaSourceError.unsupported("极空间错误 \(code): \(ZSpaceMapper.string(obj["msg"] ?? obj["message"]) ?? "")")
+        }
+        return obj
+    }
+}
+
+private enum ZSpaceMapper {
+    static func string(_ v: Any?) -> String? {
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    static func int(_ v: Any?) -> Int? {
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String { return Int(s) }
+        return nil
+    }
+
+    static func int64(_ v: Any?) -> Int64? {
+        if let n = v as? NSNumber { return n.int64Value }
+        if let s = v as? String { return Int64(s) }
+        return nil
+    }
+
+    static func double(_ v: Any?) -> Double? {
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let s = v as? String { return Double(s) }
+        return nil
+    }
+
+    static func bool(_ v: Any?) -> Bool? {
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.intValue != 0 }
+        if let s = v as? String { return ["1", "true", "yes"].contains(s.lowercased()) }
+        return nil
+    }
+
+    static func dicts(_ v: Any?) -> [[String: Any]] {
+        v as? [[String: Any]] ?? []
+    }
+
+    static func extractList(_ v: Any?) -> [[String: Any]] {
+        if let arr = v as? [[String: Any]] { return arr }
+        if let dict = v as? [String: Any] {
+            return dicts(dict["list"] ?? dict["items"] ?? dict["records"])
+        }
+        return []
+    }
+
+    static func libraryKind(_ raw: String?) -> ServerLibraryInfo.Kind {
+        switch raw?.lowercased() {
+        case "movie", "movies": .movies
+        case "tv", "series", "show", "shows": .shows
+        case "music", "audio": .music
+        case "mixed": .mixed
+        default: .other
+        }
+    }
+
+    static func itemKind(_ raw: String?, fallback: ServerItem.Kind = .movie) -> ServerItem.Kind {
+        switch raw?.lowercased() {
+        case "movie": .movie
+        case "tv", "series", "show": .show
+        case "season": .season
+        case "episode": .episode
+        case "folder": .folder
+        case "video": .video
+        default: fallback
+        }
+    }
+
+    static func resolveImage(_ raw: String?, base: URL) -> URL? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return try? ServerStreamURL.resolve(raw, base: base)
+    }
+
+    static func item(_ row: [String: Any], base: URL, defaultKind: ServerItem.Kind = .movie) -> ServerItem? {
+        guard let id = string(row["id"] ?? row["videoId"]),
+              let title = string(row["title"] ?? row["name"]) else { return nil }
+        let kind = itemKind(string(row["type"] ?? row["videoType"]), fallback: defaultKind)
+        let versions = dicts(row["files"] ?? row["versions"] ?? row["mediaFiles"]).compactMap { m -> ServerMediaVersion? in
+            guard let mid = string(m["id"] ?? m["fileId"]) else { return nil }
+            return ServerMediaVersion(
+                id: mid,
+                name: string(m["name"] ?? m["title"]),
+                container: string(m["container"] ?? m["ext"]),
+                size: int64(m["size"]),
+                bitrate: int(m["bitrate"]),
+                width: int(m["width"]),
+                height: int(m["height"]),
+                videoCodec: string(m["videoCodec"] ?? m["vcodec"]),
+                audioCodec: string(m["audioCodec"] ?? m["acodec"]),
+                path: string(m["path"])
+            )
+        }
+        return ServerItem(
+            id: id,
+            kind: kind,
+            title: title,
+            overview: string(row["overview"] ?? row["intro"]),
+            year: int(row["year"]),
+            rating: double(row["rating"] ?? row["score"]),
+            posterURL: resolveImage(string(row["poster"] ?? row["cover"]), base: base),
+            backdropURL: resolveImage(string(row["backdrop"] ?? row["fanart"]), base: base),
+            duration: double(row["duration"]),
+            seriesID: string(row["seriesId"] ?? row["tvId"]),
+            seriesTitle: string(row["seriesTitle"] ?? row["tvTitle"]),
+            seasonID: string(row["seasonId"]),
+            seasonNumber: int(row["seasonNumber"] ?? row["season"]),
+            episodeNumber: int(row["episodeNumber"] ?? row["episode"]),
+            isPlayed: bool(row["watched"] ?? row["isPlayed"]) ?? false,
+            playbackPosition: double(row["position"] ?? row["playbackPosition"]) ?? 0,
+            versions: versions,
+            tmdbID: int(row["tmdbId"]),
+            imdbID: string(row["imdbId"])
+        )
+    }
+}

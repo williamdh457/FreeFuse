@@ -15,7 +15,7 @@ public enum CloudNetworking {
 /// FreeFuse never ships provider secrets: the user registers their own developer app and enters its
 /// credentials, which live in the Keychain like every other secret.
 public enum CloudProvider: String, Codable, Sendable, CaseIterable, Identifiable {
-    case googleDrive, dropbox, oneDrive, box, pCloud, yandex, aliyun, baidu, pan115, pan123, guangya
+    case googleDrive, dropbox, oneDrive, box, pCloud, yandex, aliyun, baidu, pan115, pan123, guangya, quark, tianyi189
     public var id: String { rawValue }
     /// Kept visible, but unavailable until the public contract has been verified.
     public var isAvailable: Bool { self != .guangya }
@@ -25,13 +25,19 @@ public enum CloudProvider: String, Codable, Sendable, CaseIterable, Identifiable
         case .googleDrive: "Google Drive"; case .dropbox: "Dropbox"; case .oneDrive: "OneDrive"; case .box: "Box"
         case .pCloud: "pCloud"; case .yandex: "Yandex.Disk"; case .aliyun: "阿里云盘"; case .baidu: "百度网盘"
         case .pan115: "115 网盘"; case .pan123: "123 云盘"; case .guangya: "光鸭云盘"
+        case .quark: "夸克网盘"; case .tianyi189: "天翼云盘"
         }
     }
 
     /// How the user signs in.
-    public enum AuthStyle: Sendable { case authorizationCode, deviceQRCode, clientCredentials }
+    public enum AuthStyle: Sendable { case authorizationCode, deviceQRCode, clientCredentials, cookieSession }
     public var authStyle: AuthStyle {
-        switch self { case .pan115: .deviceQRCode; case .pan123: .clientCredentials; default: .authorizationCode }
+        switch self {
+        case .pan115: .deviceQRCode
+        case .pan123: .clientCredentials
+        case .quark, .tianyi189: .cookieSession
+        default: .authorizationCode
+        }
     }
 
     /// Whether the token endpoint needs the client secret (PKCE-only providers don't).
@@ -53,6 +59,8 @@ public enum CloudProvider: String, Codable, Sendable, CaseIterable, Identifiable
         case .pan115: "https://open.115.com"
         case .pan123: "https://www.123pan.com/developer"
         case .guangya: "https://www.guangyapan.com"
+        case .quark: "https://pan.quark.cn"
+        case .tianyi189: "https://cloud.189.cn"
         }
         return URL(string: s)!
     }
@@ -63,6 +71,7 @@ public enum CloudProvider: String, Codable, Sendable, CaseIterable, Identifiable
         let n = switch self {
         case .googleDrive: 1; case .dropbox: 2; case .oneDrive: 3; case .box: 4; case .pCloud: 5; case .yandex: 6
         case .aliyun: 7; case .baidu: 8; case .pan115: 9; case .pan123: 10; case .guangya: 11
+        case .quark: 12; case .tianyi189: 13
         }
         return UUID(uuidString: String(format: "C10D0000-0000-0000-0000-%012d", n))!
     }
@@ -97,6 +106,7 @@ public struct CloudAppCredential: Codable, Sendable, Hashable {
 
     public func validate(for provider: CloudProvider) throws {
         guard provider.isAvailable else { throw MediaSourceError.unsupported("该提供商的公开接口尚未核实") }
+        if provider.authStyle == .cookieSession { return }
         guard !clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MediaSourceError.invalidConfiguration("请填写 Client ID")
         }
@@ -247,7 +257,7 @@ public actor OAuthSession {
 /// JSON-over-HTTP helper shared by the providers: auth header, one refresh-and-retry on 401,
 /// bounded backoff on 429/5xx (honouring Retry-After), provider error mapping.
 public struct CloudHTTP: Sendable {
-    public enum AuthPlacement: Sendable { case bearer, oauthPrefix, query(String), none }
+    public enum AuthPlacement: Sendable { case bearer, oauthPrefix, cookie, query(String), none }
     let session: URLSession
     let auth: OAuthSession?
     let placement: AuthPlacement
@@ -317,6 +327,7 @@ public struct CloudHTTP: Sendable {
             switch placement {
             case .bearer: req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             case .oauthPrefix: req.setValue("OAuth \(token)", forHTTPHeaderField: "Authorization")
+            case .cookie: req.setValue(token, forHTTPHeaderField: "Cookie")
             case .query, .none: break
             }
         }

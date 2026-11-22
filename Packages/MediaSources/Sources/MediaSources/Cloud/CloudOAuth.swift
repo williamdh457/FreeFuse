@@ -4,6 +4,12 @@ import Foundation
 /// Authorization endpoints per provider (public developer documentation). The App opens `authorizationRequest`
 /// in ASWebAuthenticationSession and passes the callback URL (or a pasted code) back to `exchange`.
 public enum CloudOAuth {
+    public static func cookieToken(_ cookie: String) throws -> OAuthToken {
+        let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw MediaSourceError.invalidConfiguration("请填写 Cookie") }
+        return OAuthToken(accessToken: trimmed)
+    }
+
     public static func clientToken(_ provider: CloudProvider, credential: CloudAppCredential, session: URLSession = CloudNetworking.session) async throws -> OAuthToken {
         try credential.validate(for: provider)
         guard provider == .pan123 else { throw MediaSourceError.unsupported("client credentials") }
@@ -47,7 +53,7 @@ public enum CloudOAuth {
         case .baidu:
             return Config(authorize: u("https://openapi.baidu.com/oauth/2.0/authorize"), token: u("https://openapi.baidu.com/oauth/2.0/token"),
                           scopes: ["basic", "netdisk"], scopeSeparator: ",", pkce: false, tokenStyle: .query)
-        case .pan115, .pan123, .guangya:
+        case .pan115, .pan123, .guangya, .quark, .tianyi189:
             return nil
         }
     }
@@ -118,7 +124,7 @@ public enum CloudOAuth {
         switch provider {
         case .pan123: return try await Pan123API.clientToken(credential: credential, session: session)
         case .pan115: return try await Pan115Auth.refresh(token, session: session)
-        case .pCloud: throw MediaSourceError.authenticationFailed
+        case .pCloud, .quark, .tianyi189: throw MediaSourceError.authenticationFailed
         default: break
         }
         guard let refresh = token.refreshToken else { throw MediaSourceError.authenticationFailed }

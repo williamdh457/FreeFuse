@@ -86,6 +86,14 @@ public struct SourceConfiguration: Codable, Sendable, Hashable, Identifiable {
         SourceConfiguration(kind: .plex, displayName: name ?? url.host() ?? "Plex", url: url)
     }
 
+    public static func fnos(_ url: URL, username: String, name: String? = nil) -> SourceConfiguration {
+        SourceConfiguration(kind: .fnos, displayName: name ?? url.host() ?? "飞牛影视", url: url, username: username)
+    }
+
+    public static func zspace(_ url: URL, username: String, name: String? = nil) -> SourceConfiguration {
+        SourceConfiguration(kind: .zspace, displayName: name ?? url.host() ?? "极空间", url: url, username: username)
+    }
+
     public static func cloud(_ provider: CloudProvider, id: UUID = UUID(), name: String? = nil) -> SourceConfiguration {
         var c = SourceConfiguration(id: id, kind: .cloud, displayName: name ?? provider.displayName)
         c.cloudProvider = provider
@@ -218,6 +226,14 @@ public actor SourceRegistry {
 
     public func allSources() throws -> [any MediaSource] { try configurations.map { try source(id: $0.id) } }
 
+    /// Returns the live source as a `ServerLibrary` when `id` refers to a media server.
+    public func server(for id: UUID) throws -> any ServerLibrary {
+        guard let s = try source(id: id) as? any ServerLibrary else {
+            throw MediaSourceError.unsupported("source is not a media server")
+        }
+        return s
+    }
+
     /// Build a source from a config + Keychain secrets.
     public static func makeSource(_ c: SourceConfiguration, keychain: KeychainStore) throws -> any MediaSource {
         let password = try? keychain.password(for: c.id)
@@ -255,6 +271,18 @@ public actor SourceRegistry {
         case .plex:
             guard let url = c.url else { throw MediaSourceError.invalidConfiguration("plex source needs url") }
             return PlexSource(id: c.id, displayName: c.displayName, serverURL: url, keychain: keychain)
+        case .fnos:
+            guard let url = c.url, let user = c.username else {
+                throw MediaSourceError.invalidConfiguration("fnos source needs url and username")
+            }
+            return FnOSClient(id: c.id, displayName: c.displayName, serverURL: url, username: user,
+                              password: password, userID: c.serverUserID, keychain: keychain)
+        case .zspace:
+            guard let url = c.url, let user = c.username else {
+                throw MediaSourceError.invalidConfiguration("zspace source needs url and username")
+            }
+            return ZSpaceClient(id: c.id, displayName: c.displayName, serverURL: url, username: user,
+                                password: password, userID: c.serverUserID, keychain: keychain)
         case .cloud:
             guard let provider = c.cloudProvider else { throw MediaSourceError.invalidConfiguration("cloud source needs provider") }
             return CloudDriveSource(id: c.id, displayName: c.displayName,

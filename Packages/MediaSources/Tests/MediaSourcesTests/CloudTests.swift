@@ -82,6 +82,14 @@ struct CloudTests {
             case .pan123:
                 if path.hasSuffix("download_info") { return (200, #"{"code":0,"data":{"downloadUrl":"https://cdn.example/video"}}"#) }
                 return (200, #"{"code":0,"data":{"fileList":[{"fileId":9,"filename":"video.mkv","type":0,"size":42}],"lastFileId":-1}}"#)
+            case .quark:
+                #expect(req.value(forHTTPHeaderField: "Cookie") == "access")
+                if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://cdn.example/video"}]}"#) }
+                return (200, #"{"status":200,"code":0,"data":{"list":[{"fid":"f","file_name":"video.mkv","dir":false,"size":42}]},"metadata":{"_total":1}}"#)
+            case .tianyi189:
+                #expect(req.value(forHTTPHeaderField: "Cookie") == "access")
+                if path.hasSuffix("getFileDownloadUrl.action") { return (200, #"{"res_code":0,"fileDownloadUrl":"https://cdn.example/video"}"#) }
+                return (200, #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"f","name":"video.mkv","size":42}]}}"#)
             case .guangya: throw MediaSourceError.unsupported("unverified")
             }
         }
@@ -94,6 +102,11 @@ struct CloudTests {
         let link = try await api.link(for: file)
         #expect(link.url.scheme == "https")
         if p == .googleDrive || p == .box { #expect(link.headers["Authorization"] == "Bearer access") }
+        if p == .quark {
+            #expect(link.headers["Cookie"] == "access")
+            #expect(link.headers["Referer"] == "https://pan.quark.cn/")
+            #expect(link.headers["User-Agent"]?.isEmpty == false)
+        }
         if p == .baidu { #expect(link.url.query?.contains("access_token=access") == true) }
         #expect(calls.get().allSatisfy { $0.url?.scheme == "https" })
         // Every provider must surface an HTTP failure rather than treating it as an empty directory.
@@ -120,7 +133,16 @@ struct CloudTests {
 
     @Test("Provider pagination sends the opaque marker to the correct endpoint", arguments: CloudProvider.allCases.filter { $0.isAvailable && $0 != .pCloud })
     func providerPagination(_ p: CloudProvider) async throws {
-        let marker = p == .oneDrive ? "https://graph.microsoft.com/v1.0/me/drive/root/children?$skiptoken=opaque" : [CloudProvider.baidu, .pan115, .pan123, .yandex].contains(p) ? "25" : "opaque"
+        let marker: String
+        if p == .oneDrive {
+            marker = "https://graph.microsoft.com/v1.0/me/drive/root/children?$skiptoken=opaque"
+        } else if [CloudProvider.baidu, .pan115, .pan123, .yandex].contains(p) {
+            marker = "25"
+        } else if p == .quark || p == .tianyi189 {
+            marker = "2"
+        } else {
+            marker = "opaque"
+        }
         let session = CloudStub.session { req in
             let q = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)!.queryItems ?? []
             func value(_ key: String) -> String? { q.first { $0.name == key }?.value }
@@ -146,6 +168,10 @@ struct CloudTests {
                 #expect(value("offset") == "25"); return (200, #"{"state":true,"data":[],"count":25}"#)
             case .pan123:
                 #expect(value("lastFileId") == "25"); return (200, #"{"code":0,"data":{"fileList":[],"lastFileId":-1}}"#)
+            case .quark:
+                #expect(value("_page") == "2"); return (200, #"{"status":200,"code":0,"data":{"list":[]},"metadata":{"_total":100}}"#)
+            case .tianyi189:
+                #expect(value("pageNum") == "2"); return (200, #"{"res_code":0,"fileListAO":{"count":100,"folderList":[],"fileList":[]}}"#)
             default: throw MediaSourceError.unsupported("no pagination")
             }
         }
@@ -401,5 +427,89 @@ struct CloudTests {
         await manager.cancel(id: id)
         try await registry.remove(id: config.id)
         #expect(try keys.data(.oauthToken, for: config.id) == nil)
+    }
+
+    @Test func quarkAndTianyiCookieSessionOperationsAndIsolation() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "test.freefuse.china.cloud.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        #expect(CloudProvider.quark.authStyle == .cookieSession)
+        #expect(CloudProvider.tianyi189.authStyle == .cookieSession)
+        #expect(!CloudProvider.quark.requiresClientSecret)
+        #expect(!CloudProvider.tianyi189.requiresClientSecret)
+        #expect(CloudProvider.quark.credentialID.uuidString.hasSuffix("000000000012"))
+        #expect(CloudProvider.tianyi189.credentialID.uuidString.hasSuffix("000000000013"))
+
+        #expect(throws: (any Error).self) {
+            _ = try CloudOAuth.authorizationRequest(.quark, credential: CloudAppCredential(clientID: ""))
+        }
+
+        let cookie = "secret-session-cookie=xyz"
+        let token = try CloudOAuth.cookieToken(cookie)
+        let quarkCfg = SourceConfiguration.cloud(.quark)
+        let tianyiCfg = SourceConfiguration.cloud(.tianyi189)
+        try token.save(source: quarkCfg.id, keychain: keys)
+        try token.save(source: tianyiCfg.id, keychain: keys)
+
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        try await registry.add(quarkCfg)
+        try await registry.add(tianyiCfg)
+        let jsonText = try String(contentsOf: dir.appendingPathComponent("sources.json"), encoding: .utf8)
+        #expect(!jsonText.contains("secret-session-cookie"))
+
+        let actions = Locked<[String]>([])
+        let quarkName = Locked("movie.mkv")
+        let tianyiName = Locked("show.mp4")
+        let session = CloudStub.session { req in
+            let path = req.url!.path
+            #expect(req.value(forHTTPHeaderField: "Cookie") == cookie)
+            if req.url!.host == "drive-pc.quark.cn" {
+                if path.hasSuffix("account/info") { return (200, #"{"status":200,"code":0,"data":{"nickname":"QuarkUser"}}"#) }
+                if path.hasSuffix("file/sort") { return (200, "{\"status\":200,\"code\":0,\"data\":{\"list\":[{\"fid\":\"q1\",\"file_name\":\"\(quarkName.get())\",\"dir\":false,\"size\":1024}]},\"metadata\":{\"_total\":1}}") }
+                if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://cdn.quark.example/movie.mkv"}]}"#) }
+                if path.hasSuffix("file/rename") {
+                    quarkName.set("renamed.mkv")
+                    actions.update { $0.append("quark:rename") }
+                    return (200, #"{"status":200,"code":0}"#)
+                }
+                if path.hasSuffix("file/delete") { actions.update { $0.append("quark:delete") }; return (200, #"{"status":200,"code":0}"#) }
+            } else if req.url!.host == "cloud.189.cn" {
+                if path.hasSuffix("getUserInfoForPortal.action") { return (200, #"{"res_code":0,"loginName":"189User"}"#) }
+                if path.hasSuffix("listFiles.action") { return (200, "{\"res_code\":0,\"fileListAO\":{\"count\":1,\"folderList\":[],\"fileList\":[{\"id\":\"t1\",\"name\":\"\(tianyiName.get())\",\"size\":2048}]}}") }
+                if path.hasSuffix("getFileDownloadUrl.action") { return (200, #"{"res_code":0,"fileDownloadUrl":"https://cdn.189.example/show.mp4"}"#) }
+                if path.hasSuffix("renameFile.action") {
+                    tianyiName.set("renamed.mp4")
+                    actions.update { $0.append("189:rename") }
+                    return (200, #"{"res_code":0}"#)
+                }
+                if path.hasSuffix("createBatchTask.action") { actions.update { $0.append("189:delete") }; return (200, #"{"res_code":0}"#) }
+            }
+            return (404, "{}")
+        }
+        defer { session.invalidateAndCancel() }
+
+        let quarkAPI = try CloudDrives.make(.quark, sourceID: quarkCfg.id, keychain: keys, session: session)
+        let quarkSource = CloudDriveSource(id: quarkCfg.id, api: quarkAPI, session: session)
+        #expect(try await quarkAPI.accountName() == "QuarkUser")
+        let qEntries = try await quarkSource.list(path: "/")
+        let qFile = try #require(qEntries.first)
+        let qPlay = try await quarkSource.playable(for: qFile)
+        #expect(qPlay.headers["Cookie"] == cookie && qPlay.headers["Referer"] == "https://pan.quark.cn/")
+        let qRenamed = try await quarkSource.rename(qFile, to: "renamed.mkv")
+        try await quarkSource.delete(qRenamed)
+
+        let tianyiAPI = try CloudDrives.make(.tianyi189, sourceID: tianyiCfg.id, keychain: keys, session: session)
+        let tianyiSource = CloudDriveSource(id: tianyiCfg.id, api: tianyiAPI, session: session)
+        #expect(try await tianyiAPI.accountName() == "189User")
+        let tEntries = try await tianyiSource.list(path: "/")
+        let tFile = try #require(tEntries.first)
+        let tPlay = try await tianyiSource.playable(for: tFile)
+        #expect(tPlay.url.host == "cdn.189.example")
+        let tRenamed = try await tianyiSource.rename(tFile, to: "renamed.mp4")
+        try await tianyiSource.delete(tRenamed)
+
+        #expect(actions.get() == ["quark:rename", "quark:delete", "189:rename", "189:delete"])
     }
 }

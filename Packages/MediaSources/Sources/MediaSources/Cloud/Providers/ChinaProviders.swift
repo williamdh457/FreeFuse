@@ -245,16 +245,209 @@ struct Pan123API: CloudDriveAPI {
     }
 }
 
+// MARK: - 夸克网盘 (drive-pc.quark.cn; cookie session)
+
+struct QuarkAPI: CloudDriveAPI {
+    let provider = CloudProvider.quark
+    let http: CloudHTTP
+    let auth: OAuthSession
+    static let base = "https://drive-pc.quark.cn/1/clouddrive"
+    static let referer = "https://pan.quark.cn/"
+    static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36"
+    static let pageSize = 100
+
+    init(auth: OAuthSession, session: URLSession = CloudNetworking.session) {
+        self.auth = auth
+        http = CloudHTTP(
+            session: session,
+            auth: auth,
+            placement: .cookie,
+            extraHeaders: ["User-Agent": Self.userAgent, "Referer": Self.referer],
+            bodyError: { json in
+                if let code = J.number(json["code"]), code != 0 {
+                    return "夸克网盘 \(code): \(J.string(json["message"]) ?? "")"
+                }
+                if let status = J.number(json["status"]), status >= 400 {
+                    return "夸克网盘 HTTP \(status): \(J.string(json["message"]) ?? "")"
+                }
+                return nil
+            }
+        )
+    }
+
+    func list(folder: CloudItem?, marker: String?) async throws -> CloudPage {
+        let page = max(1, Int(marker ?? "1") ?? 1)
+        let json = try await http.json("GET", url("\(Self.base)/file/sort"), query: [
+            "pr": "ucpro",
+            "fr": "pc",
+            "uc_param_str": "",
+            "pdir_fid": folder?.id ?? "0",
+            "_page": "\(page)",
+            "_size": "\(Self.pageSize)",
+            "_fetch_total": "1",
+            "_fetch_sub_dirs": "0",
+            "_sort": "file_type:asc,file_name:asc",
+        ])
+        let data = J.dict(json["data"])
+        guard data["list"] is [[String: Any]] else { throw MediaSourceError.decoding("Quark list missing") }
+        let raw = J.dicts(data["list"])
+        let items = raw.compactMap { e -> CloudItem? in
+            guard let id = J.string(e["fid"]), let name = J.string(e["file_name"]) else { return nil }
+            let isFolder = J.bool(e["dir"]) ?? (J.number(e["file_type"]) == 0)
+            return CloudItem(id: id, name: name, isFolder: isFolder, size: J.number(e["size"]),
+                             modified: J.date(e["updated_at"] ?? e["l_updated_at"]))
+        }
+        let meta = J.dict(json["metadata"])
+        let total = Int(J.number(meta["_total"]) ?? J.number(data["_total"]) ?? 0)
+        let hasMore = total > 0 ? (page * Self.pageSize < total && !raw.isEmpty) : (raw.count == Self.pageSize)
+        return CloudPage(items: items, next: hasMore ? "\(page + 1)" : nil)
+    }
+
+    func link(for file: CloudItem) async throws -> ResolvedLink {
+        let json = try await http.json("POST", url("\(Self.base)/file/download"),
+                                       query: ["pr": "ucpro", "fr": "pc"],
+                                       body: .json(["fids": [file.id]]))
+        let first = (json["data"] as? [[String: Any]])?.first ?? J.dict(json["data"])
+        guard let dlink = J.string(first["download_url"]).flatMap(J.downloadURL) else {
+            throw MediaSourceError.decoding("夸克网盘 download_url")
+        }
+        let cookie = try await auth.accessToken()
+        return ResolvedLink(
+            url: dlink,
+            headers: ["Cookie": cookie, "Referer": Self.referer, "User-Agent": Self.userAgent],
+            expires: Date().addingTimeInterval(3600)
+        )
+    }
+    var linksRedirectCrossOrigin: Bool { true }
+
+    func accountName() async throws -> String {
+        let json = try await http.json("GET", url("\(Self.base)/account/info"), query: ["pr": "ucpro", "fr": "pc"])
+        return J.string(J.dict(json["data"])["nickname"]) ?? J.string(json["nickname"]) ?? "夸克网盘"
+    }
+
+    var supportsFileOperations: Bool { true }
+    var deletionIsPermanent: Bool { false }
+    func rename(_ item: CloudItem, in folder: CloudItem?, to name: String) async throws {
+        _ = try await http.json("POST", url("\(Self.base)/file/rename"),
+                                query: ["pr": "ucpro", "fr": "pc"],
+                                body: .json(["fid": item.id, "file_name": name]))
+    }
+    func delete(_ item: CloudItem) async throws {
+        _ = try await http.json("POST", url("\(Self.base)/file/delete"),
+                                query: ["pr": "ucpro", "fr": "pc"],
+                                body: .json(["action_type": 2, "filelist": [item.id], "exclude_fids": [String]()]))
+    }
+}
+
+// MARK: - 天翼云盘 (cloud.189.cn; cookie session)
+
+struct Tianyi189API: CloudDriveAPI {
+    let provider = CloudProvider.tianyi189
+    let http: CloudHTTP
+    static let base = "https://cloud.189.cn/api/open"
+    static let referer = "https://cloud.189.cn/"
+    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    static let pageSize = 100
+
+    init(auth: OAuthSession, session: URLSession = CloudNetworking.session) {
+        http = CloudHTTP(
+            session: session,
+            auth: auth,
+            placement: .cookie,
+            extraHeaders: ["Accept": "application/json;charset=UTF-8", "Referer": Self.referer, "User-Agent": Self.userAgent],
+            bodyError: { json in
+                if let code = J.number(json["res_code"]), code != 0 {
+                    return "天翼云盘 \(code): \(J.string(json["res_message"]) ?? "")"
+                }
+                if let err = J.string(json["errorCode"]), !err.isEmpty {
+                    return "天翼云盘 \(err): \(J.string(json["errorMsg"]) ?? "")"
+                }
+                return nil
+            }
+        )
+    }
+
+    func list(folder: CloudItem?, marker: String?) async throws -> CloudPage {
+        let page = max(1, Int(marker ?? "1") ?? 1)
+        let json = try await http.json("GET", url("\(Self.base)/file/listFiles.action"), query: [
+            "folderId": folder?.id ?? "-11",
+            "pageNum": "\(page)",
+            "pageSize": "\(Self.pageSize)",
+            "mediaType": "0",
+            "orderBy": "lastOpTime",
+            "descending": "true",
+            "iconOption": "5",
+        ])
+        guard let data = json["fileListAO"] as? [String: Any] else {
+            throw MediaSourceError.decoding("Tianyi189 fileListAO missing")
+        }
+        let folders = J.dicts(data["folderList"]).compactMap { e -> CloudItem? in
+            guard let id = J.string(e["id"]), let name = J.string(e["name"]) else { return nil }
+            return CloudItem(id: id, name: name, isFolder: true, modified: J.date(e["lastOpTime"] ?? e["createDate"]))
+        }
+        let files = J.dicts(data["fileList"]).compactMap { e -> CloudItem? in
+            guard let id = J.string(e["id"]), let name = J.string(e["name"]) else { return nil }
+            return CloudItem(id: id, name: name, isFolder: false, size: J.number(e["size"]),
+                             modified: J.date(e["lastOpTime"] ?? e["createDate"]))
+        }
+        let items = folders + files
+        let total = Int(J.number(data["count"]) ?? 0)
+        let hasMore = total > 0 && page * Self.pageSize < total && !items.isEmpty
+        return CloudPage(items: items, next: hasMore ? "\(page + 1)" : nil)
+    }
+
+    func link(for file: CloudItem) async throws -> ResolvedLink {
+        let json = try await http.json("GET", url("\(Self.base)/file/getFileDownloadUrl.action"), query: ["fileId": file.id])
+        guard let dlink = J.string(json["fileDownloadUrl"]).flatMap(J.downloadURL) else {
+            throw MediaSourceError.decoding("天翼云盘 fileDownloadUrl")
+        }
+        return ResolvedLink(url: dlink, headers: ["User-Agent": Self.userAgent, "Referer": Self.referer],
+                            expires: Date().addingTimeInterval(3600))
+    }
+    var linksRedirectCrossOrigin: Bool { true }
+
+    func accountName() async throws -> String {
+        let json = try await http.json("GET", url("\(Self.base)/user/getUserInfoForPortal.action"))
+        return J.string(json["loginName"]) ?? J.string(json["userAccount"]) ?? J.string(J.dict(json["data"])["loginName"]) ?? "天翼云盘"
+    }
+
+    var supportsFileOperations: Bool { true }
+    var deletionIsPermanent: Bool { false }
+    func rename(_ item: CloudItem, in folder: CloudItem?, to name: String) async throws {
+        if item.isFolder {
+            _ = try await http.json("POST", url("\(Self.base)/file/renameFolder.action"),
+                                    body: .form(["folderId": item.id, "destFolderName": name]))
+        } else {
+            _ = try await http.json("POST", url("\(Self.base)/file/renameFile.action"),
+                                    body: .form(["fileId": item.id, "destFileName": name]))
+        }
+    }
+    func delete(_ item: CloudItem) async throws {
+        let payload = try JSONSerialization.data(withJSONObject: [["fileId": item.id, "fileName": item.name, "isFolder": item.isFolder ? 1 : 0]])
+        _ = try await http.json("POST", url("\(Self.base)/batch/createBatchTask.action"),
+                                body: .form(["type": "DELETE", "taskInfos": String(decoding: payload, as: UTF8.self), "targetFolderId": ""]))
+    }
+}
+
 // MARK: - Factory
 
 public enum CloudDrives {
     /// Builds the API for a stored source: credential + token from the Keychain, refresh wired to the provider.
     public static func make(_ provider: CloudProvider, sourceID: UUID, keychain: KeychainStore, session: URLSession = CloudNetworking.session) throws -> any CloudDriveAPI {
         guard provider.isAvailable else { throw MediaSourceError.unsupported("光鸭云盘公开接口尚未核实") }
-        guard let credential = CloudAppCredential.load(provider, keychain: keychain) else {
-            throw MediaSourceError.invalidConfiguration("请先在设置里填写 \(provider.displayName) 开发者凭据")
+        let credential: CloudAppCredential
+        if provider.authStyle == .cookieSession {
+            credential = CloudAppCredential.load(provider, keychain: keychain) ?? CloudAppCredential(clientID: "")
+        } else {
+            guard let loaded = CloudAppCredential.load(provider, keychain: keychain) else {
+                throw MediaSourceError.invalidConfiguration("请先在设置里填写 \(provider.displayName) 开发者凭据")
+            }
+            credential = loaded
         }
-        guard let token = OAuthToken.load(source: sourceID, keychain: keychain) else { throw MediaSourceError.authenticationFailed }
+        guard let token = OAuthToken.load(source: sourceID, keychain: keychain),
+              !token.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw MediaSourceError.authenticationFailed
+        }
         try credential.validate(for: provider)
         let auth = CloudOAuth.session(provider, sourceID: sourceID, credential: credential, token: token, keychain: keychain, urlSession: session)
         return try make(provider, auth: auth, token: token, credential: credential, session: session)
@@ -273,6 +466,8 @@ public enum CloudDrives {
         case .baidu: BaiduAPI(auth: auth, session: session)
         case .pan115: Pan115API(auth: auth, session: session)
         case .pan123: Pan123API(auth: auth, session: session)
+        case .quark: QuarkAPI(auth: auth, session: session)
+        case .tianyi189: Tianyi189API(auth: auth, session: session)
         case .guangya: throw MediaSourceError.unsupported("光鸭云盘公开接口尚未核实")
         }
     }

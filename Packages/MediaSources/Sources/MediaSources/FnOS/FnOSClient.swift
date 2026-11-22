@@ -1,0 +1,419 @@
+import Foundation
+
+/// 飞牛影视 (FnOS Trim Media) native server adapter implementing `ServerLibrary`.
+public actor FnOSClient: ServerLibrary {
+    public nonisolated let id: UUID
+    public nonisolated let kind: SourceKind = .fnos
+    public nonisolated let displayName: String
+    public nonisolated let serverURL: URL
+    public nonisolated let username: String
+
+    private let password: String?
+    private let keychain: KeychainStore?
+    private let http: HTTPClient
+    public private(set) var accessToken: String?
+    public private(set) var userID: String?
+
+    public init(id: UUID = UUID(), displayName: String? = nil, serverURL: URL, username: String,
+                password: String? = nil, accessToken: String? = nil, userID: String? = nil,
+                keychain: KeychainStore? = nil, session: URLSession? = nil) {
+        self.id = id
+        self.displayName = displayName ?? serverURL.host() ?? "飞牛影视"
+        self.serverURL = serverURL
+        self.username = username
+        self.password = password
+        self.keychain = keychain
+        self.http = HTTPClient(session: session)
+        var token = accessToken
+        var uid = userID
+        if token == nil, let keychain, let saved = try? keychain.session(for: id) {
+            token = saved.token
+            uid = uid ?? saved.userID
+        }
+        self.accessToken = token
+        self.userID = uid
+    }
+
+    // MARK: Auth
+
+    public func authHeaders() -> [String: String] {
+        guard let token = accessToken else { return [:] }
+        return ["Authorization": token]
+    }
+
+    public func authenticate() async throws {
+        if accessToken != nil { return }
+        try await login()
+    }
+
+    public func login() async throws {
+        guard let password else {
+            throw MediaSourceError.invalidConfiguration("未配置飞牛影视密码或有效会话")
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["username": username, "password": password])
+        let req = makeRequest("/v/api/v1/login", method: "POST", token: nil, body: body)
+        let (data, resp) = try await http.raw(req)
+        if resp.statusCode == 400 || resp.statusCode == 401 || resp.statusCode == 403 {
+            throw MediaSourceError.authenticationFailed
+        }
+        try HTTPClient.check(resp, data: data, url: req.url)
+        let root = try decodeEnvelope(data, context: "login")
+        let payload = (root["data"] as? [String: Any]) ?? root
+        guard let token = FnOSMapper.string(payload["token"] ?? payload["access_token"]), !token.isEmpty else {
+            throw MediaSourceError.authenticationFailed
+        }
+        let uid = FnOSMapper.string(payload["uid"] ?? payload["user_id"] ?? payload["userId"])
+        accessToken = token
+        userID = uid
+        try? keychain?.setSession(KeychainStore.ServerSession(token: token, userID: uid), for: id)
+    }
+
+    public func testConnection() async throws {
+        try await authenticate()
+        _ = try await libraries()
+    }
+
+    // MARK: ServerLibrary
+
+    public func libraries() async throws -> [ServerLibraryInfo] {
+        let root = try await requestJSON("/v/api/v1/mediadb/list")
+        let list = FnOSMapper.dicts(root["data"])
+        return list.compactMap { row -> ServerLibraryInfo? in
+            guard let guid = FnOSMapper.string(row["guid"] ?? row["id"]),
+                  let name = FnOSMapper.string(row["name"] ?? row["title"]) else { return nil }
+            let kind = FnOSMapper.libraryKind(FnOSMapper.string(row["type"] ?? row["category"]))
+            let imageURL = FnOSMapper.resolveImage(FnOSMapper.string(row["poster"] ?? row["cover"]), base: serverURL)
+            return ServerLibraryInfo(id: guid, name: name, kind: kind, imageURL: imageURL)
+        }
+    }
+
+    public func items(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> [ServerItem] {
+        let pageSize = max(1, limit)
+        let page = (max(0, offset) / pageSize) + 1
+        return try await items(libraryID: library.id, page: page, pageSize: pageSize)
+    }
+
+    public func items(libraryID: String, page: Int = 1, pageSize: Int = 100) async throws -> [ServerItem] {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "parent_guid": libraryID,
+            "page": max(1, page),
+            "page_size": max(1, pageSize),
+        ])
+        let root = try await requestJSON("/v/api/v1/item/list", method: "POST", body: body)
+        let list = FnOSMapper.extractList(root["data"])
+        return list.compactMap { FnOSMapper.item($0, base: serverURL) }
+    }
+
+    public func seasons(ofShow showID: String) async throws -> [ServerItem] {
+        let root = try await requestJSON("/v/api/v1/season/list", query: ["item_guid": showID])
+        return FnOSMapper.extractList(root["data"]).compactMap { row in
+            guard var item = FnOSMapper.item(row, base: serverURL, defaultKind: .season) else { return nil }
+            if item.seriesID == nil { item.seriesID = showID }
+            return item
+        }
+    }
+
+    public func episodes(ofShow showID: String, season seasonID: String?) async throws -> [ServerItem] {
+        var q: [String: String?] = ["item_guid": showID]
+        if let seasonID { q["season_guid"] = seasonID }
+        let root = try await requestJSON("/v/api/v1/episode/list", query: q)
+        return FnOSMapper.extractList(root["data"]).compactMap { row in
+            guard var item = FnOSMapper.item(row, base: serverURL, defaultKind: .episode) else { return nil }
+            if item.seriesID == nil { item.seriesID = showID }
+            if item.seasonID == nil { item.seasonID = seasonID }
+            return item
+        }
+    }
+
+    public func episodes(seriesID: String, season: Int?) async throws -> [ServerItem] {
+        try await episodes(ofShow: seriesID, season: season.map(String.init))
+    }
+
+    public func item(id: String) async throws -> ServerItem {
+        let root = try await requestJSON("/v/api/v1/item/detail", query: ["guid": id])
+        let payload = (root["data"] as? [String: Any]) ?? root
+        guard let item = FnOSMapper.item(payload, base: serverURL) else {
+            throw MediaSourceError.decoding("FnOS item detail missing")
+        }
+        return item
+    }
+
+    public func detail(itemID: String) async throws -> ServerItem {
+        try await item(id: itemID)
+    }
+
+    public func continueWatching(limit: Int) async throws -> [ServerItem] {
+        let root = try await requestJSON("/v/api/v1/item/continue", query: ["limit": "\(limit)"])
+        return FnOSMapper.extractList(root["data"]).compactMap { FnOSMapper.item($0, base: serverURL) }
+    }
+
+    public func search(_ query: String, limit: Int) async throws -> [ServerItem] {
+        let root = try await requestJSON("/v/api/v1/search", query: ["keyword": query, "limit": "\(limit)"])
+        return FnOSMapper.extractList(root["data"]).compactMap { FnOSMapper.item($0, base: serverURL) }
+    }
+
+    public func search(query: String) async throws -> [ServerItem] {
+        try await search(query, limit: 50)
+    }
+
+    public func playable(for item: ServerItem, version: ServerMediaVersion?) async throws -> PlayableItem {
+        try await authenticate()
+        let chosen = version ?? item.versions.first
+        var payloadObj: [String: Any] = ["item_guid": item.id]
+        if let chosen { payloadObj["media_guid"] = chosen.id }
+        let body = try JSONSerialization.data(withJSONObject: payloadObj)
+        let root = try await requestJSON("/v/api/v1/play/info", method: "POST", body: body)
+        let data = (root["data"] as? [String: Any]) ?? root
+        let rawURL = FnOSMapper.string(data["direct_url"] ?? data["url"] ?? data["stream_url"])
+            ?? "/v/api/v1/stream/\(chosen?.id ?? item.id)"
+        let streamURL = try ServerStreamURL.resolve(rawURL, base: serverURL)
+        return PlayableItem(
+            url: streamURL,
+            headers: authHeaders(),
+            title: item.title,
+            itemID: item.id,
+            mediaSourceID: chosen?.id,
+            resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil
+        )
+    }
+
+    public func playback(itemID: String, options: ServerPlaybackOptions = .init()) async throws -> ServerPlaybackSession {
+        let item = try await detail(itemID: itemID)
+        return try await negotiatePlayback(for: item, version: item.versions.first, options: options)
+    }
+
+    public func report(_ event: PlaybackEvent, _ report: PlaybackReport) async throws {
+        var obj: [String: Any] = [
+            "item_guid": report.itemID,
+            "ts": Int64(report.position),
+            "duration": Int64(report.duration ?? 0),
+            "paused": report.isPaused,
+            "event": event.rawValue,
+        ]
+        if let mediaSourceID = report.mediaSourceID { obj["media_guid"] = mediaSourceID }
+        let body = try JSONSerialization.data(withJSONObject: obj)
+        _ = try await requestJSON("/v/api/v1/play/record", method: "POST", body: body)
+    }
+
+    public func reportProgress(itemID: String, position: Double, duration: Double? = nil, paused: Bool = false) async throws {
+        let report = PlaybackReport(itemID: itemID, position: position, duration: duration, isPaused: paused)
+        try await self.report(.progress, report)
+    }
+
+    public func setPlayed(_ played: Bool, itemID: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["item_guid": itemID, "watched": played])
+        _ = try await requestJSON("/v/api/v1/item/watched", method: "POST", body: body)
+    }
+
+    public func markWatched(itemID: String, watched: Bool) async throws {
+        try await setPlayed(watched, itemID: itemID)
+    }
+
+    public func segments(itemID: String) async throws -> [MediaSegment] {
+        let root = try await requestJSON("/v/api/v1/item/detail", query: ["guid": itemID])
+        let data = (root["data"] as? [String: Any]) ?? root
+        var out: [MediaSegment] = []
+        if let introStart = FnOSMapper.double(data["intro_start"]),
+           let introEnd = FnOSMapper.double(data["intro_end"]) {
+            out.append(MediaSegment(kind: .intro, start: introStart, end: introEnd))
+        }
+        if let creditsStart = FnOSMapper.double(data["credits_start"]),
+           let creditsEnd = FnOSMapper.double(data["credits_end"]) {
+            out.append(MediaSegment(kind: .credits, start: creditsStart, end: creditsEnd))
+        }
+        return MediaSegment.sanitized(out, duration: FnOSMapper.double(data["duration"]))
+    }
+
+    // MARK: MediaSource folder browsing
+
+    public func list(path: String) async throws -> [SourceEntry] {
+        let parts = SourcePath.components(path)
+        if parts.isEmpty {
+            return try await libraries().map {
+                SourceEntry(name: $0.name, isDirectory: true, path: SourcePath.join("/", $0.id), identity: $0.id)
+            }
+        }
+        if parts.count == 1 {
+            let lib = ServerLibraryInfo(id: parts[0], name: parts[0], kind: .mixed)
+            return try await items(in: lib, offset: 0, limit: 500).map { item in
+                let isDir = !item.isPlayable
+                return SourceEntry(name: item.title, isDirectory: isDir, path: SourcePath.join(path, item.id), identity: item.id)
+            }
+        }
+        let eps = try await episodes(ofShow: parts[1], season: nil)
+        return eps.map { ep in
+            SourceEntry(name: ep.title, isDirectory: false, path: SourcePath.join(path, ep.id), identity: ep.id)
+        }
+    }
+
+    public func playable(for entry: SourceEntry) async throws -> PlayableItem {
+        let id = entry.identity ?? SourcePath.components(entry.path).last ?? ""
+        guard !id.isEmpty else { throw MediaSourceError.notFound(entry.path) }
+        let full = try await item(id: id)
+        return try await playable(for: full, version: nil)
+    }
+
+    // MARK: Plumbing
+
+    private func makeRequest(_ path: String, method: String = "GET", token: String?,
+                             query: [String: String?] = [:], body: Data? = nil) -> URLRequest {
+        var c = URLComponents(url: serverURL.appendingSourcePath(path), resolvingAgainstBaseURL: false)!
+        c.addQuery(query)
+        var req = URLRequest(url: c.url!)
+        req.httpMethod = method
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token { req.setValue(token, forHTTPHeaderField: "Authorization") }
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private func requestJSON(_ path: String, method: String = "GET",
+                             query: [String: String?] = [:], body: Data? = nil) async throws -> [String: Any] {
+        try await authenticate()
+        let req = makeRequest(path, method: method, token: accessToken, query: query, body: body)
+        let data = try await sendAuthed(req)
+        return try decodeEnvelope(data, context: path)
+    }
+
+    private func sendAuthed(_ request: URLRequest) async throws -> Data {
+        let (data, resp) = try await http.raw(request)
+        if resp.statusCode == 401, password != nil {
+            accessToken = nil
+            try await login()
+            var retry = request
+            if let token = accessToken { retry.setValue(token, forHTTPHeaderField: "Authorization") }
+            return try await http.send(retry)
+        }
+        try HTTPClient.check(resp, data: data, url: request.url)
+        return data
+    }
+
+    private func decodeEnvelope(_ data: Data, context: String) throws -> [String: Any] {
+        if data.isEmpty { return [:] }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MediaSourceError.decoding("FnOS \(context): not JSON")
+        }
+        if let code = FnOSMapper.int(obj["code"]), code != 0 {
+            if code == 401 || code == 403 { throw MediaSourceError.authenticationFailed }
+            throw MediaSourceError.unsupported("飞牛影视错误 \(code): \(FnOSMapper.string(obj["msg"] ?? obj["message"]) ?? "")")
+        }
+        return obj
+    }
+}
+
+private enum FnOSMapper {
+    static func string(_ v: Any?) -> String? {
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    static func int(_ v: Any?) -> Int? {
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String { return Int(s) }
+        return nil
+    }
+
+    static func int64(_ v: Any?) -> Int64? {
+        if let n = v as? NSNumber { return n.int64Value }
+        if let s = v as? String { return Int64(s) }
+        return nil
+    }
+
+    static func double(_ v: Any?) -> Double? {
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let s = v as? String { return Double(s) }
+        return nil
+    }
+
+    static func bool(_ v: Any?) -> Bool? {
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.intValue != 0 }
+        if let s = v as? String { return ["1", "true", "yes"].contains(s.lowercased()) }
+        return nil
+    }
+
+    static func dicts(_ v: Any?) -> [[String: Any]] {
+        v as? [[String: Any]] ?? []
+    }
+
+    static func extractList(_ v: Any?) -> [[String: Any]] {
+        if let arr = v as? [[String: Any]] { return arr }
+        if let dict = v as? [String: Any] {
+            return dicts(dict["list"] ?? dict["items"] ?? dict["records"])
+        }
+        return []
+    }
+
+    static func libraryKind(_ raw: String?) -> ServerLibraryInfo.Kind {
+        switch raw?.lowercased() {
+        case "movie", "movies": .movies
+        case "tv", "series", "show", "shows": .shows
+        case "music", "audio": .music
+        case "mixed": .mixed
+        default: .other
+        }
+    }
+
+    static func itemKind(_ raw: String?, fallback: ServerItem.Kind = .movie) -> ServerItem.Kind {
+        switch raw?.lowercased() {
+        case "movie": .movie
+        case "tv", "series", "show": .show
+        case "season": .season
+        case "episode": .episode
+        case "folder": .folder
+        case "video": .video
+        default: fallback
+        }
+    }
+
+    static func resolveImage(_ raw: String?, base: URL) -> URL? {
+        guard let raw, !raw.isEmpty else { return nil }
+        return try? ServerStreamURL.resolve(raw, base: base)
+    }
+
+    static func item(_ row: [String: Any], base: URL, defaultKind: ServerItem.Kind = .movie) -> ServerItem? {
+        guard let id = string(row["guid"] ?? row["id"]),
+              let title = string(row["title"] ?? row["name"] ?? row["original_title"]) else { return nil }
+        let kind = itemKind(string(row["type"] ?? row["item_type"]), fallback: defaultKind)
+        let versions = dicts(row["media_list"] ?? row["files"] ?? row["versions"]).compactMap { m -> ServerMediaVersion? in
+            guard let mid = string(m["guid"] ?? m["id"]) else { return nil }
+            return ServerMediaVersion(
+                id: mid,
+                name: string(m["name"] ?? m["title"]),
+                container: string(m["container"] ?? m["ext"]),
+                size: int64(m["size"]),
+                bitrate: int(m["bitrate"]),
+                width: int(m["width"]),
+                height: int(m["height"]),
+                videoCodec: string(m["video_codec"] ?? m["vcodec"]),
+                audioCodec: string(m["audio_codec"] ?? m["acodec"]),
+                path: string(m["path"])
+            )
+        }
+        return ServerItem(
+            id: id,
+            kind: kind,
+            title: title,
+            overview: string(row["overview"] ?? row["summary"]),
+            year: int(row["year"]),
+            rating: double(row["rating"] ?? row["score"]),
+            posterURL: resolveImage(string(row["poster"] ?? row["cover"]), base: base),
+            backdropURL: resolveImage(string(row["backdrop"] ?? row["fanart"]), base: base),
+            duration: double(row["duration"]),
+            seriesID: string(row["series_guid"] ?? row["tv_guid"]),
+            seriesTitle: string(row["series_title"] ?? row["tv_title"]),
+            seasonID: string(row["season_guid"]),
+            seasonNumber: int(row["season_number"] ?? row["season"]),
+            episodeNumber: int(row["episode_number"] ?? row["episode"]),
+            isPlayed: bool(row["watched"] ?? row["is_played"]) ?? false,
+            playbackPosition: double(row["ts"] ?? row["position"] ?? row["playback_position"]) ?? 0,
+            versions: versions,
+            tmdbID: int(row["tmdb_id"]),
+            imdbID: string(row["imdb_id"])
+        )
+    }
+}
