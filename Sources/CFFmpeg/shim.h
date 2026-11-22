@@ -22,6 +22,9 @@
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 #include <libbluray/bluray.h>
+#include <libbluray/overlay.h>
+#include <libbluray/keys.h>
+#include <libbluray/player_settings.h>
 
 // Swift cannot import function-like macros; expose helpers.
 static inline int ff_averror(int e) { return AVERROR(e); }
