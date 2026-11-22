@@ -52,30 +52,44 @@
    - 支持 15/30/45/60 分钟倒计时或“本集结束后暂停”，标题栏实时显示剩余时间胶囊。
    - 修复了窄竖屏窗口（如 `300×533`）下悬浮控制条左右边缘裁切问题（`width < 420` 自动进入紧凑模式）。
 
-### 本轮验证结果
-- `swift test --filter FuseCoreTests`：**105 项测试执行，1 项预置缺失跳过，0 失败**（包含新增 `testVideoEqualizerIdentityAndAdjustmentsAndFlip`、`testFramePresenterStepForwardAdvancesOneFrame`、`testAudioEqualizerBoostsTargetBand`、`testDanmakuXMLParsingAndASSGeneration`、`testDanmakuOverlayRendersVisiblePixelsOnOffscreenFrame`、`testDualSubtitleTopAlignedVsBottomAligned`）。
-- `./scripts/build_app.sh`：Debug 签名版 `FreeFuse.app` 编译成功（0 错误）。
-- 窄竖屏（`300×533`）GUI 快照冒烟验证：OSC 完整居中无裁切。
+### 本轮补充落地（P1–P3 满血补齐，Commit `38b01e1` / `3ad1c89` / `df87354` / `5f4a1d7` / `30795d4` / `14e693c`）
+9. **Anime4K / 去色带 / AMD CAS / 自定义 Metal 着色器管线（二次元画质独立开关）**（Commit `38b01e1` / `30795d4` / `14e693c`）
+   - 内核：`Sources/FuseCore/Render/Shaders/postprocess.metal`、`ShaderPipeline.swift`、`MetalContext.swift`，接入 `MetalVideoView` 后处理管线。
+   - 支持 Anime4K Fast / HQ（独立二次元增强开关）、去色带（Deband）、AMD CAS 锐化与自定义 `.metal` 热重载。
+10. **MusicPlayer Hi-Fi 硬件采样率自动匹配与独占模式**（Commit `38b01e1` / `14e693c`）
+    - 内核：`Sources/FuseCore/Audio/CoreAudioHardwareControl.swift`（HAL 标称采样率切换、可选独占 Hog Mode、关闭时安全恢复）。
+    - 交互：`MusicPlayer.swift` 状态胶囊显示 `Hi-Fi · XX kHz`，窗口关闭无条件恢复原设备配置。
+11. **满血杜比视界（DV L1/L2/L8 Target Trim + P7 FEL 12-bit 双层重建）与多窗口 HDR10+**（Commit `3ad1c89` / `14e693c`）
+    - 内核：`DolbyVision.swift`、`DolbyRPUParser.swift`、`DoviELDecoder.swift`、`NativeVTDecoder.swift`、`HDR10Plus.swift`（1–3 窗口）、`video.metal`、`VideoRenderer.swift`、`PlayerEngine.swift`。
+    - 支持基于 RPU L1/L2/L8 的 Target Trim 插值、P7 FEL BL+EL 双路硬解与 Metal 12-bit 重建。
+12. **完整蓝光（HDMV IGS / BD-J）与纯 Swift DVD 交互菜单引擎**（Commit `df87354` / `30795d4` / `14e693c`）
+    - 内核：`DiscMenuEngine.swift`、`BlurayMenuSource.swift`（`libbluray` HDMV IGS 与 BD-J 叠加/输入事件）、`DVDMenuSource.swift`（纯 Swift DVD PCI NAV 解析 + DVD VM 状态机 + Metal 菜单叠加层，零外部下载）。
+    - 交互：`PlayerController`、`PlayerInteractionView`、`AdvancedOptionsPanel` 支持鼠标悬停/点击、键盘方向/确认/返回与光盘菜单遥控面板。
+13. **IINA 级 JS 插件系统**（Commit `14e693c`）
+    - 内核：`App/FreeFuse/Plugins/{PluginManifest,PluginRuntime,PluginManager}.swift`（原生 `JavaScriptCore` 沙盒、`manifest.json` 权限模型、`ff.core` / `ff.event` / `ff.osd` / `ff.menu` / `ff.preferences` / `ff.http` / `ff.console` 与定时器）。
+    - 界面：设置页“插件”面板支持重载/安装/打开目录/查看控制台日志，首次启动在 `~/Library/Application Support/FreeFuse/Plugins/` 生成 2 个默认启用的示例脚本开关文件夹（`auto-speed-by-genre`、`chapter-skip-helper`）。
+14. **国内网盘与 NAS 专协议直连**（Commit `5f4a1d7` / `14e693c`）
+    - 内核：`Packages/MediaSources` 新增夸克网盘（Quark）、天翼云盘（Tianyi 189，`.cookieSession` 凭据存 Keychain）以及飞牛影视（`FnOSClient`）、极空间（`ZSpaceClient`）专连适配器。
+    - 界面：`CloudShareForm`、`AddShareSheet`、`FilesViews`、`Components.swift` 补齐对应表单与图标配色。
+
+### 最新验证结果
+- `swift test --filter FuseCoreTests`：**119 项执行，1 项预置缺失跳过（`SubtitleSyncTests.testAlignerOnRealDialogue`），0 失败**（涵盖 `ShaderAndHiFiTests` 5/5、`DolbyVisionFullTests` 5/5、`ProcessingTests` 11/11、`DiscMenuTests` 4/4、`DisplayPipelineTests` 等全部核心测试）。
+- `swift test --filter BackendTests`：**22 项执行，2 项预置测试服务跳过，0 失败**。
+- `(cd Packages/MediaSources && swift test)`：**7 项 XCTest + 89 项 Swift Testing 全部通过，0 失败**（包含 `CloudTests` 与 `ChinaServerTests`）。
+- `./scripts/build_app.sh`：Debug 签名版 `FreeFuse.app` 编译成功（0 错误），静默无声启动冒烟通过（macOS 输出保持静音，示例插件目录成功生成）。
 
 ---
 
-## 三、暂未实现、留待排期决策的功能清单
+## 三、明确暂缓 / 留待后续排期的功能清单
 
-以下功能因涉及 **外部资源下载 / 第三方平台私有协议或密钥 / 真机硬件 / 较大独立子系统**，本次未擅自引入，按推荐优先级列出供排期选择：
+以下功能按用户要求 **本轮暂不做** 或留待后续排期：
 
-| 优先级 | 功能模块 | 代表竞品 | 缺失原因 / 前置条件 | 预估工作量 |
-| --- | --- | --- | --- | --- |
-| **P1** | **Anime4K / 自定义 Metal 着色器管线** | mpv / IINA | 需引入或自研 GLSL→Metal 超分/去噪/锐化着色器包 | 中（2–3 天） |
-| **P1** | **Hi-Fi 音乐独占与硬件采样率自动匹配** | Audirvana / mpv | 需 `AudioObjectSetPropertyData` 切换设备标称采样率（`MusicPlayer` 适用） | 中（1–2 天） |
-| **P1** | **在线弹幕自动匹配源（如弹弹 play API）** | SenPlayer / Fileball | 涉及外部网络 API 与指纹匹配策略，需用户确认数据源 | 中（2 天） |
-| **P1** | **DV Target Trim (L1/L2/L8) 与多窗口 HDR10+** | mpv `libplacebo` | 需深化 `video.metal` 元数据逐窗插值与硬件 EDR 对比校色 | 中高（3–5 天） |
-| **P2** | **国内网盘专连（阿里云盘 / 115 / 百度 / 夸克 / 天翼）** | VidHub / 网易爆米花 | 需各家开放平台 OAuth / 开发者密钥或授权机制 | 高（每家 2–3 天） |
-| **P2** | **飞牛影视 (fnOS) / 极空间专协议直连** | SenPlayer / VidHub | 需私有 API 文档或局域网实机抓包调试 | 中（2–4 天） |
-| **P2** | **iCloud / CloudKit 跨端同步** | Infuse 8 | 需 Apple 付费开发者账号开启 iCloud Entitlements | 中（2–3 天） |
-| **P2** | **Chromecast / DLNA 主动投屏** | Elmedia / VLC | 需额外引入或实现 Cast V2 / UPnP AVTransport 控制端，且需真机电视测试 | 中高（3–5 天） |
-| **P2** | **外链视频解析（`yt-dlp`）与 SponsorBlock 跳广告** | mpv / Haruna | 需用户批准安装/内嵌 `yt-dlp` 二进制及网络请求 | 中（2 天） |
-| **P2** | **AI 智能插帧（光流补帧）** | SenPlayer | 需 Apple `Vision` / `Metal` 光流估算与高帧率帧调度，GPU 功耗高 | 高（4–6 天） |
-| **P3** | **完整蓝光 BD-J 与 DVD 交互菜单** | PowerDVD / Kodi / SenPlayer | `libbluray` BD-J 依赖 JVM 运行时，DVD 需完整 VM 状态机 | 高（1–2 周） |
-| **P3** | **字幕离线/AI 实时翻译与 TTS 朗读** | PotPlayer / Movist Pro | 需对接翻译模型/API 或 macOS `Translation` / `AVSpeechSynthesizer` | 中（2–3 天） |
-| **P3** | **IINA 级插件脚本体系（JS / Lua）** | IINA / mpv | 需设计稳定的 JSContext / 沙盒权限与事件总线 | 高（1–2 周） |
-| **P3** | **Dolby Vision P7 FEL 完整重建 / VR 360° 全景** | Infuse / VLC 4.0 | P7 FEL 需双层解码合成；VR 需球面投影与头部/陀螺仪映射 | 高（1 周+） |
+| 优先级 | 功能模块 | 代表竞品 | 说明 / 暂缓原因 |
+| --- | --- | --- | --- |
+| **暂缓** | **在线弹幕自动匹配源（如弹弹 play API）** | SenPlayer / Fileball | 用户明确不需要在线弹幕（本地 XML 弹幕引擎已保留） |
+| **暂缓** | **外链视频解析（`yt-dlp`）与 SponsorBlock 跳广告** | mpv / Haruna | 用户要求本轮先不做网页/外链抓取 |
+| **暂缓** | **iCloud / CloudKit 跨端同步** | Infuse 8 | 用户要求本轮先不做跨端同步（且需 Apple 付费开发者账号 Entitlements） |
+| **暂缓** | **Chromecast / DLNA 主动投屏** | Elmedia / VLC | 用户要求本轮先不做投屏 |
+| **暂缓** | **字幕离线/AI 实时翻译与 TTS 朗读** | PotPlayer / Movist Pro | 用户要求本轮先不做字幕翻译与 TTS |
+| **远期** | **AI 智能插帧（光流补帧）** | SenPlayer | 需 Apple `Vision` / `Metal` 光流估算与高帧率帧调度，GPU 功耗高 |
+| **远期** | **VR 360° 全景播放** | VLC 4.0 | 需球面投影与头部/陀螺仪映射 |
