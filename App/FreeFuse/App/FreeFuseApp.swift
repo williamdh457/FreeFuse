@@ -185,8 +185,13 @@ struct FreeFuseCommands: Commands {
             Button("上一个视频") { run(.prevItem) }
             Button("快进") { run(.skipForward) }
             Button("后退") { run(.skipBack) }
+            Button("下一帧") { run(.stepForward) }
+            Button("上一帧") { run(.stepBackward) }
             Button("下一章") { run(.nextChapter) }
             Button("上一章") { run(.prevChapter) }
+            Divider()
+            Button("A-B 循环") { run(.toggleABLoop) }
+            Button("添加书签") { run(.addBookmark) }.keyboardShortcut("b", modifiers: .command)
             Divider()
             Button("高级选项") { run(.advancedOptions) }.keyboardShortcut("s", modifiers: .command)
         }
@@ -195,6 +200,9 @@ struct FreeFuseCommands: Commands {
             Button("原始大小 (100%)") { run(.windowNormal) }.keyboardShortcut("1", modifiers: .command)
             Button("双倍大小 (200%)") { run(.windowDouble) }.keyboardShortcut("2", modifiers: .command)
             Button("适应屏幕") { run(.windowFitScreen) }.keyboardShortcut("3", modifiers: .command)
+            Divider()
+            Button("顺时针旋转 90°") { run(.rotateVideo) }.keyboardShortcut("r", modifiers: .command)
+            Button("截取画面") { run(.snapshot) }.keyboardShortcut("s", modifiers: [.command, .shift])
             Divider()
             Button("切换全屏") { run(.fullscreen) }
             Button("画中画") { run(.pip) }
@@ -215,6 +223,7 @@ struct FreeFuseCommands: Commands {
         CommandMenu("字幕") {
             Button("切换字幕轨") { run(.cycleSubtitle) }
             Button("显示 / 隐藏字幕") { run(.toggleSubtitles) }
+            Button("显示 / 隐藏弹幕") { run(.toggleDanmaku) }
         }
     }
 

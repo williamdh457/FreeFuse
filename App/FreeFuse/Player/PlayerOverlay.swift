@@ -70,8 +70,8 @@ struct PlayerOverlay: View {
 
             GeometryReader { geo in
                 if chromeVisible {
-                    let maxW = max(320, geo.size.width - (player.sidebar != .none ? 368 : 64))
-                    let width = min(620, max(min(400, maxW), maxW))
+                    let availW = max(240, geo.size.width - (player.sidebar != .none ? 344 : 24))
+                    let width = min(620, availW)
                     let centre = PlayerControlBar.centre(for: player.dockAnchor, size: geo.size, width: width)
                     PlayerControlBar(size: geo.size, width: width, flipPreviewBelow: centre.y < 210)
                         .position(centre)
@@ -203,6 +203,29 @@ private struct PlayerTitleBar: View {
                     .padding(.vertical, 3)
                     .background(.white.opacity(0.15), in: Capsule())
             }
+            if player.loopA != nil {
+                Button { player.clearABLoop() } label: {
+                    let text = player.loopB != nil ? "A-B" : "A…"
+                    Label(text, systemImage: "repeat")
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Theme.accent.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("点击取消 A-B 循环")
+            }
+            if let sleepText = player.sleepRemainingText {
+                Button { player.cancelSleepTimer() } label: {
+                    Label(sleepText, systemImage: "moon.fill")
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.indigo.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("点击取消睡眠定时")
+            }
 
             if player.isFullScreen && player.prefs.showFullScreenStatus {
                 FullScreenStatusView()
@@ -275,83 +298,92 @@ struct PlayerControlBar: View {
     }
 
     var body: some View {
+        let compact = width < 420
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: compact ? 4 : 8) {
                 // Left: Mute + Volume slider
                 HStack(spacing: 6) {
-                    barButton(volumeIcon, size: 14) { player.toggleMute() }
+                    barButton(volumeIcon, size: compact ? 13 : 14) { player.toggleMute() }
                         .help("静音")
-                    Slider(
-                        value: Binding(
-                            get: { player.muted ? 0 : player.volume },
-                            set: { player.setVolume($0) }
-                        ),
-                        in: 0...maxVolume
-                    )
-                    .controlSize(.mini)
-                    .tint(.white)
-                    .frame(width: 72)
+                    if !compact {
+                        Slider(
+                            value: Binding(
+                                get: { player.muted ? 0 : player.volume },
+                                set: { player.setVolume($0) }
+                            ),
+                            in: 0...maxVolume
+                        )
+                        .controlSize(.mini)
+                        .tint(.white)
+                        .frame(width: 72)
+                    }
                 }
-                .frame(minWidth: 104, alignment: .leading)
+                .frame(minWidth: compact ? 26 : 104, alignment: .leading)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 // Center: Previous, Gobackward 10s, Play/Pause, Goforward 10s, Next
-                HStack(spacing: 14) {
-                    barButton("backward.end.fill", size: 14, enabled: player.hasPrevious || player.position > 5) {
-                        player.previous()
+                HStack(spacing: compact ? 8 : 14) {
+                    if !compact {
+                        barButton("backward.end.fill", size: 14, enabled: player.hasPrevious || player.position > 5) {
+                            player.previous()
+                        }
+                        .help("上一个")
                     }
-                    .help("上一个")
-                    barButton("gobackward.10", size: 15) { player.skip(false) }
+                    barButton("gobackward.10", size: compact ? 13 : 15) { player.skip(false) }
                         .help("后退 10 秒")
-                    barButton(player.isPlaying ? "pause.fill" : "play.fill", size: 22) {
+                    barButton(player.isPlaying ? "pause.fill" : "play.fill", size: compact ? 19 : 22) {
                         player.togglePlay()
                     }
                     .help(player.isPlaying ? "暂停" : "播放")
-                    barButton("goforward.10", size: 15) { player.skip(true) }
+                    barButton("goforward.10", size: compact ? 13 : 15) { player.skip(true) }
                         .help("快进 10 秒")
-                    barButton("forward.end.fill", size: 14, enabled: player.hasNext) {
-                        player.next()
+                    if !compact {
+                        barButton("forward.end.fill", size: 14, enabled: player.hasNext) {
+                            player.next()
+                        }
+                        .help("下一个")
                     }
-                    .help("下一个")
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 // Right: Settings, Playlist/Chapters, PiP, AirPlay, Fullscreen
-                HStack(spacing: 6) {
-                    barButton("gearshape.fill", size: 14, active: player.sidebar == .settings) {
+                HStack(spacing: compact ? 3 : 6) {
+                    barButton("gearshape.fill", size: compact ? 13 : 14, active: player.sidebar == .settings) {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             player.sidebar = player.sidebar == .settings ? .none : .settings
                         }
                     }
                     .help("设置侧边栏")
-                    barButton("list.bullet", size: 14, active: player.sidebar == .playlist) {
+                    barButton("list.bullet", size: compact ? 13 : 14, active: player.sidebar == .playlist) {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             player.sidebar = player.sidebar == .playlist ? .none : .playlist
                         }
                     }
-                    .help("播放列表与章节")
-                    barButton("pip", size: 14, active: player.pictureInPictureActive) {
-                        player.togglePiP()
+                    .help("播放列表、章节与书签")
+                    if !compact {
+                        barButton("pip", size: 14, active: player.pictureInPictureActive) {
+                            player.togglePiP()
+                        }
+                        .help("画中画")
+                        RoutePicker(controller: player.airPlay)
+                            .frame(width: 22, height: 22)
+                            .help("AirPlay")
                     }
-                    .help("画中画")
-                    RoutePicker(controller: player.airPlay)
-                        .frame(width: 22, height: 22)
-                        .help("AirPlay")
                     barButton(player.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", size: 13) {
                         player.toggleFullScreen()
                     }
                     .help(player.isFullScreen ? "退出全屏" : "全屏")
                 }
-                .frame(minWidth: 132, alignment: .trailing)
+                .frame(minWidth: compact ? 78 : 132, alignment: .trailing)
             }
 
             PlayerScrubber(flipPreviewBelow: flipPreviewBelow)
         }
         .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, compact ? 11 : 16)
+        .padding(.vertical, compact ? 9 : 11)
         .frame(width: width)
         .background {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -477,6 +509,26 @@ struct PlayerScrubber: View {
                                 .fill(.black.opacity(0.6))
                                 .frame(width: 2, height: 5)
                                 .offset(x: w * min(1, max(0, c.start / player.duration)))
+                        }
+                    }
+                    if player.duration > 0, let a = player.loopA {
+                        let aFrac = min(1, max(0, a / player.duration))
+                        if let b = player.loopB, b > a {
+                            let bFrac = min(1, max(aFrac, b / player.duration))
+                            Capsule()
+                                .fill(Theme.accent.opacity(0.75))
+                                .frame(width: max(3, w * (bFrac - aFrac)), height: 5)
+                                .offset(x: w * aFrac)
+                            Rectangle().fill(.white).frame(width: 2, height: 9).offset(x: w * bFrac - 1)
+                        }
+                        Rectangle().fill(Theme.accent).frame(width: 2, height: 9).offset(x: w * aFrac - 1)
+                    }
+                    if player.duration > 0 {
+                        ForEach(player.bookmarks) { bm in
+                            Circle()
+                                .fill(.yellow)
+                                .frame(width: 6, height: 6)
+                                .offset(x: w * min(1, max(0, bm.time / player.duration)) - 3, y: -5)
                         }
                     }
                     Circle()

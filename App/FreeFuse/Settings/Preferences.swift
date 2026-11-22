@@ -38,6 +38,15 @@ enum AutoSkipMode: String, Codable, CaseIterable { case off, on, autoDelay, auto
 enum ToggleAuto: String, Codable, CaseIterable { case on, off
     var title: String { self == .on ? "开" : "关" }
 }
+enum PlaylistLoopMode: String, Codable, CaseIterable {
+    case off, single, all
+    var title: String {
+        switch self { case .off: "不循环"; case .single: "单曲循环"; case .all: "列表循环" }
+    }
+    var icon: String {
+        switch self { case .off: "repeat"; case .single: "repeat.1"; case .all: "repeat" }
+    }
+}
 
 enum HomeRow: String, Codable, CaseIterable, Identifiable {
     case continueWatching, watchlist, recentMovies, recentSeries, dailyPicks, unwatchedMovies, favorites, servers
@@ -110,11 +119,15 @@ struct Preferences: Codable, Equatable {
     var skipIntros: AutoSkipMode = .on
     var skipCredits: AutoSkipMode = .on
     var hud: HUDMode = .off
+    var snapshotIncludeSubtitles = true
+    var snapshotCopyToClipboard = false
     // Audio
     var volumeBoost: Double = 1          // 1…3 (Infuse: 最大 300%)
     var downmixVolume = "original"
     var lfeInDownmix = false
     var nightMode = false
+    var preserveAudioPitch = true
+    var audioEqualizer = AudioEqualizer()
     var dolbyAtmos = true
     var audioPassthrough = true
     var audioOutputMode = AudioOutputMode.automatic.rawValue
@@ -124,8 +137,9 @@ struct Preferences: Codable, Equatable {
     var preferredSubtitleLanguages = ["zh", "chi", "zho", "chs", "sc", "cht", "en", "eng"]
     var metadataLanguage = "zh-CN"
     var artworkLanguage = "auto"
-    // Subtitles appearance
+    // Subtitles & danmaku appearance
     var subtitleStyle = SubtitleStyle()
+    var danmakuSettings = DanmakuSettings()
     // Hot keys: action -> combo
     var hotkeys: [String: KeyCombo] = HotkeyAction.defaults
     // Parental controls
@@ -246,47 +260,56 @@ struct KeyCombo: Codable, Equatable, Hashable {
 }
 
 enum HotkeyAction: String, CaseIterable, Identifiable {
-    case playPause, stop, skipBack, skipForward, prevChapter, nextChapter, prevItem, nextItem, advancedOptions,
-         fullscreen, pip, floatOnTop, windowHalf, windowNormal, windowDouble, windowFitScreen,
+    case playPause, stop, skipBack, skipForward, stepBackward, stepForward, prevChapter, nextChapter, prevItem, nextItem, advancedOptions,
+         toggleABLoop, addBookmark,
+         fullscreen, pip, floatOnTop, windowHalf, windowNormal, windowDouble, windowFitScreen, rotateVideo, snapshot,
          speedUp, speedDown, speedNormal,
-         volumeUp, volumeDown, mute, cycleAudio, cycleSubtitle, toggleSubtitles, hud, exitFullscreen
+         volumeUp, volumeDown, mute, cycleAudio, cycleSubtitle, toggleSubtitles, toggleDanmaku, hud, exitFullscreen
     var id: String { rawValue }
     var group: String {
         switch self {
-        case .playPause, .stop, .skipBack, .skipForward, .prevChapter, .nextChapter, .prevItem, .nextItem, .advancedOptions: "播放"
-        case .fullscreen, .pip, .floatOnTop, .windowHalf, .windowNormal, .windowDouble, .windowFitScreen, .speedUp, .speedDown, .speedNormal, .hud, .exitFullscreen: "视频"
+        case .playPause, .stop, .skipBack, .skipForward, .stepBackward, .stepForward, .prevChapter, .nextChapter, .prevItem, .nextItem, .advancedOptions, .toggleABLoop, .addBookmark: "播放"
+        case .fullscreen, .pip, .floatOnTop, .windowHalf, .windowNormal, .windowDouble, .windowFitScreen, .rotateVideo, .snapshot, .speedUp, .speedDown, .speedNormal, .hud, .exitFullscreen: "视频"
         case .volumeUp, .volumeDown, .mute, .cycleAudio: "音频"
-        case .cycleSubtitle, .toggleSubtitles: "字幕"
+        case .cycleSubtitle, .toggleSubtitles, .toggleDanmaku: "字幕"
         }
     }
     var title: String {
         switch self {
         case .playPause: "播放 / 暂停"; case .stop: "停止"; case .skipBack: "后退"; case .skipForward: "快进"
+        case .stepBackward: "上一帧"; case .stepForward: "下一帧"
         case .prevChapter: "上一章"; case .nextChapter: "下一章"; case .prevItem: "上一个视频"; case .nextItem: "下一个视频"
-        case .advancedOptions: "高级选项"
+        case .advancedOptions: "高级选项"; case .toggleABLoop: "A-B 循环"; case .addBookmark: "添加书签"
         case .volumeUp: "音量 +"; case .volumeDown: "音量 −"; case .mute: "静音"; case .fullscreen: "切换全屏"
         case .windowHalf: "半倍大小 (50%)"; case .windowNormal: "原始大小 (100%)"; case .windowDouble: "双倍大小 (200%)"; case .windowFitScreen: "适应屏幕"
-        case .cycleAudio: "切换音轨"; case .cycleSubtitle: "切换字幕轨"; case .toggleSubtitles: "显示 / 隐藏字幕"
+        case .rotateVideo: "顺时针旋转 90°"; case .snapshot: "截取画面"
+        case .cycleAudio: "切换音轨"; case .cycleSubtitle: "切换字幕轨"; case .toggleSubtitles: "显示 / 隐藏字幕"; case .toggleDanmaku: "显示 / 隐藏弹幕"
         case .pip: "画中画"; case .floatOnTop: "窗口置顶"; case .hud: "播放统计"
         case .speedDown: "减速"; case .speedUp: "加速"; case .speedNormal: "正常速度"; case .exitFullscreen: "退出全屏"
         }
     }
     static var defaults: [String: KeyCombo] {
         [
-            playPause.rawValue: KeyCombo(keyCode: 49), stop.rawValue: KeyCombo(keyCode: 1, modifiers: [.command, .shift]),
+            playPause.rawValue: KeyCombo(keyCode: 49), stop.rawValue: KeyCombo(keyCode: 47, modifiers: .command),
             skipBack.rawValue: KeyCombo(keyCode: 123), skipForward.rawValue: KeyCombo(keyCode: 124),
+            stepBackward.rawValue: KeyCombo(keyCode: 43), stepForward.rawValue: KeyCombo(keyCode: 47),
             prevChapter.rawValue: KeyCombo(keyCode: 123, modifiers: .command), nextChapter.rawValue: KeyCombo(keyCode: 124, modifiers: .command),
             prevItem.rawValue: KeyCombo(keyCode: 123, modifiers: .shift), nextItem.rawValue: KeyCombo(keyCode: 124, modifiers: .shift),
             advancedOptions.rawValue: KeyCombo(keyCode: 1, modifiers: .command),
+            toggleABLoop.rawValue: KeyCombo(keyCode: 37, modifiers: .shift),
+            addBookmark.rawValue: KeyCombo(keyCode: 11, modifiers: .command),
             volumeUp.rawValue: KeyCombo(keyCode: 126), volumeDown.rawValue: KeyCombo(keyCode: 125), mute.rawValue: KeyCombo(keyCode: 46),
             fullscreen.rawValue: KeyCombo(keyCode: 3, modifiers: [.control, .command]),
             windowHalf.rawValue: KeyCombo(keyCode: 29, modifiers: .command),
             windowNormal.rawValue: KeyCombo(keyCode: 18, modifiers: .command),
             windowDouble.rawValue: KeyCombo(keyCode: 19, modifiers: .command),
             windowFitScreen.rawValue: KeyCombo(keyCode: 20, modifiers: .command),
+            rotateVideo.rawValue: KeyCombo(keyCode: 15, modifiers: .command),
+            snapshot.rawValue: KeyCombo(keyCode: 1, modifiers: [.command, .shift]),
             cycleAudio.rawValue: KeyCombo(keyCode: 0, modifiers: [.control, .command]),
             cycleSubtitle.rawValue: KeyCombo(keyCode: 1, modifiers: [.control, .command]),
             toggleSubtitles.rawValue: KeyCombo(keyCode: 4, modifiers: [.control, .command]),
+            toggleDanmaku.rawValue: KeyCombo(keyCode: 2, modifiers: .shift),
             pip.rawValue: KeyCombo(keyCode: 35, modifiers: [.control, .command]),
             floatOnTop.rawValue: KeyCombo(keyCode: 17, modifiers: [.control, .command]),
             hud.rawValue: KeyCombo(keyCode: 34, modifiers: [.control, .command]),

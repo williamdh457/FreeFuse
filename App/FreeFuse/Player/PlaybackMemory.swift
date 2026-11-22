@@ -27,12 +27,39 @@ struct ViewMemory: Codable, Equatable {
     var verticalShift: Double?
     var subtitleDelay: Double?
     var audioDelay: Double?
+    var userRotation: Int?
+    var flipHorizontal: Bool?
+    var flipVertical: Bool?
     var updatedAt: Date
+}
+
+struct PlaybackBookmark: Codable, Equatable, Identifiable {
+    var id: UUID
+    var time: Double
+    var note: String
+    var createdAt: Date
+
+    init(id: UUID = UUID(), time: Double, note: String, createdAt: Date = Date()) {
+        self.id = id
+        self.time = time
+        self.note = note
+        self.createdAt = createdAt
+    }
 }
 
 private struct PlaybackMemoryStore: Codable {
     var tracks: [String: TrackMemory] = [:]
     var views: [String: ViewMemory] = [:]
+    var bookmarks: [String: [PlaybackBookmark]] = [:]
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tracks = try c.decodeIfPresent([String: TrackMemory].self, forKey: .tracks) ?? [:]
+        views = try c.decodeIfPresent([String: ViewMemory].self, forKey: .views) ?? [:]
+        bookmarks = try c.decodeIfPresent([String: [PlaybackBookmark]].self, forKey: .bookmarks) ?? [:]
+    }
 }
 
 /// Remembers per-series / per-item audio & subtitle track choices as well as per-item aspect/zoom/shift/delays.
@@ -140,6 +167,34 @@ final class PlaybackMemory {
         mutate(&entry)
         entry.updatedAt = Date()
         store.views[key] = entry
+        save()
+    }
+
+    // MARK: - Bookmarks
+
+    func bookmarks(forKey key: String) -> [PlaybackBookmark] {
+        (store.bookmarks[key] ?? []).sorted { $0.time < $1.time }
+    }
+
+    func addBookmark(_ bookmark: PlaybackBookmark, forKey key: String) {
+        var list = store.bookmarks[key] ?? []
+        list.append(bookmark)
+        list.sort { $0.time < $1.time }
+        store.bookmarks[key] = list
+        save()
+    }
+
+    func removeBookmark(id: UUID, forKey key: String) {
+        guard var list = store.bookmarks[key] else { return }
+        list.removeAll { $0.id == id }
+        store.bookmarks[key] = list.isEmpty ? nil : list
+        save()
+    }
+
+    func updateBookmarkNote(id: UUID, note: String, forKey key: String) {
+        guard var list = store.bookmarks[key], let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        list[idx].note = note
+        store.bookmarks[key] = list
         save()
     }
 

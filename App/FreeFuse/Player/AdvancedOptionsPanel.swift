@@ -17,12 +17,15 @@ struct PlayerSidebarView: View {
     enum PlaylistTab: String, CaseIterable {
         case playlist = "播放列表"
         case chapters = "章节"
+        case bookmarks = "书签"
     }
 
     @State private var settingsTab: SettingsTab = .video
     @State private var playlistTab: PlaylistTab = .playlist
     @State private var showMediaInfo = false
     @State private var showOnlineSubs = false
+    @State private var showVideoEQ = false
+    @State private var showAudioEQ = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -48,6 +51,7 @@ struct PlayerSidebarView: View {
                         switch playlistTab {
                         case .playlist: playlistContent
                         case .chapters: chaptersContent
+                        case .bookmarks: bookmarksContent
                         }
                     }
                 }
@@ -143,7 +147,60 @@ struct PlayerSidebarView: View {
                 step: 0.05,
                 reset: player.verticalShift != 0 ? { player.setVerticalShift(0) } : nil
             )
+            HStack(spacing: 5) {
+                pill("旋转 \(player.userRotation)°", selected: player.userRotation != 0) { player.rotateVideoClockwise() }
+                pill("水平翻转", selected: player.flipHorizontal) { player.toggleFlipHorizontal() }
+                pill("垂直翻转", selected: player.flipVertical) { player.toggleFlipVertical() }
+                if player.userRotation != 0 || player.flipHorizontal || player.flipVertical {
+                    pill("重置", selected: false) { player.resetVideoGeometry() }
+                }
+            }
         }
+
+        DisclosureGroup("画面调色", isExpanded: $showVideoEQ) {
+            VStack(spacing: 8) {
+                sliderRow(
+                    title: "亮度",
+                    valueText: String(format: "%+.2f", player.videoEqualizer.brightness),
+                    value: Binding(get: { Double(player.videoEqualizer.brightness) }, set: { var eq = player.videoEqualizer; eq.brightness = Float($0); player.setVideoEqualizer(eq) }),
+                    range: -0.5...0.5, step: 0.02,
+                    reset: abs(player.videoEqualizer.brightness) > 1e-4 ? { var eq = player.videoEqualizer; eq.brightness = 0; player.setVideoEqualizer(eq) } : nil
+                )
+                sliderRow(
+                    title: "对比度",
+                    valueText: String(format: "%.2f", player.videoEqualizer.contrast),
+                    value: Binding(get: { Double(player.videoEqualizer.contrast) }, set: { var eq = player.videoEqualizer; eq.contrast = Float($0); player.setVideoEqualizer(eq) }),
+                    range: 0.5...1.5, step: 0.02,
+                    reset: abs(player.videoEqualizer.contrast - 1) > 1e-4 ? { var eq = player.videoEqualizer; eq.contrast = 1; player.setVideoEqualizer(eq) } : nil
+                )
+                sliderRow(
+                    title: "饱和度",
+                    valueText: String(format: "%.2f", player.videoEqualizer.saturation),
+                    value: Binding(get: { Double(player.videoEqualizer.saturation) }, set: { var eq = player.videoEqualizer; eq.saturation = Float($0); player.setVideoEqualizer(eq) }),
+                    range: 0.0...2.0, step: 0.05,
+                    reset: abs(player.videoEqualizer.saturation - 1) > 1e-4 ? { var eq = player.videoEqualizer; eq.saturation = 1; player.setVideoEqualizer(eq) } : nil
+                )
+                sliderRow(
+                    title: "伽马",
+                    valueText: String(format: "%.2f", player.videoEqualizer.gamma),
+                    value: Binding(get: { Double(player.videoEqualizer.gamma) }, set: { var eq = player.videoEqualizer; eq.gamma = Float($0); player.setVideoEqualizer(eq) }),
+                    range: 0.5...2.0, step: 0.05,
+                    reset: abs(player.videoEqualizer.gamma - 1) > 1e-4 ? { var eq = player.videoEqualizer; eq.gamma = 1; player.setVideoEqualizer(eq) } : nil
+                )
+                sliderRow(
+                    title: "色调",
+                    valueText: String(format: "%+.0f°", player.videoEqualizer.hue),
+                    value: Binding(get: { Double(player.videoEqualizer.hue) }, set: { var eq = player.videoEqualizer; eq.hue = Float($0); player.setVideoEqualizer(eq) }),
+                    range: -180...180, step: 5,
+                    reset: abs(player.videoEqualizer.hue) > 1e-2 ? { var eq = player.videoEqualizer; eq.hue = 0; player.setVideoEqualizer(eq) } : nil
+                )
+                if !player.videoEqualizer.isIdentity {
+                    Button("重置全部调色") { player.resetVideoEqualizer() }.buttonStyle(.bordered).controlSize(.small)
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(.system(size: 12.5, weight: .semibold))
 
         section("窗口大小") {
             HStack(spacing: 6) {
@@ -221,6 +278,38 @@ struct PlayerSidebarView: View {
                 if player.airPlayActive { Text("正在投放").font(.caption).foregroundStyle(Theme.accent) }
             }
             .padding(.top, 2)
+        }
+
+        section("实用工具") {
+            HStack(spacing: 6) {
+                pill("截图", selected: false) { player.captureSnapshot() }
+                pill("复制帧", selected: false) { player.captureSnapshot(copyOnly: true) }
+                pill("上一帧", selected: false) { player.stepFrame(forward: false) }
+                pill("下一帧", selected: false) { player.stepFrame(forward: true) }
+            }
+            HStack(spacing: 6) {
+                let abLabel = player.loopA == nil ? "设 A-B 起点" : (player.loopB == nil ? "设 B 点" : "关闭 A-B")
+                pill(abLabel, selected: player.loopA != nil) { player.toggleABLoop() }
+                pill("加书签", selected: false) { player.addBookmark() }
+                Menu {
+                    Button("关闭") { player.cancelSleepTimer() }
+                    Divider()
+                    Button("15 分钟后暂停") { player.setSleepTimer(minutes: 15) }
+                    Button("30 分钟后暂停") { player.setSleepTimer(minutes: 30) }
+                    Button("45 分钟后暂停") { player.setSleepTimer(minutes: 45) }
+                    Button("60 分钟后暂停") { player.setSleepTimer(minutes: 60) }
+                    Button("本集结束后暂停") { player.setSleepTimer(minutes: nil) }
+                } label: {
+                    Text(player.sleepRemainingText.map { "定时 \($0)" } ?? "睡眠定时")
+                        .font(.caption.weight(player.sleepTimer != .off ? .semibold : .regular))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 4)
+                        .background(player.sleepTimer != .off ? Theme.accent.opacity(0.85) : .white.opacity(0.1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+            }
         }
 
         DisclosureGroup("媒体信息与诊断", isExpanded: $showMediaInfo) {
@@ -340,7 +429,49 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+
+            Toggle("变速不变调", isOn: Binding(
+                get: { player.preserveAudioPitch },
+                set: { player.setPreserveAudioPitch($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
         }
+
+        DisclosureGroup("10 段音频均衡器", isExpanded: $showAudioEQ) {
+            VStack(alignment: .leading, spacing: 8) {
+                pillGrid(AudioEqualizer.Preset.allCases, columns: 3) { preset in
+                    let active = player.audioEqualizer == AudioEqualizer(preset: preset)
+                    pill(preset.title, selected: active) { player.applyAudioEQPreset(preset) }
+                }
+                ForEach(0..<10, id: \.self) { idx in
+                    let db = player.audioEqualizer.normalizedBands[idx]
+                    sliderRow(
+                        title: "\(AudioEqualizer.bandLabels[idx]) Hz",
+                        valueText: String(format: "%+.1f dB", db),
+                        value: Binding(
+                            get: { player.audioEqualizer.normalizedBands[idx] },
+                            set: { val in
+                                var eq = player.audioEqualizer
+                                var bands = eq.normalizedBands
+                                bands[idx] = val
+                                eq.bands = bands
+                                player.setAudioEqualizer(eq)
+                            }
+                        ),
+                        range: -12...12,
+                        step: 0.5
+                    )
+                }
+                if !player.audioEqualizer.isFlat {
+                    Button("重置为平坦") { player.applyAudioEQPreset(.flat) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+            .padding(.top, 6)
+        }
+        .font(.system(size: 12.5, weight: .semibold))
     }
 
     // MARK: - Subtitle Settings
@@ -372,6 +503,76 @@ struct PlayerSidebarView: View {
                         .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
+            }
+        }
+
+        section("第二字幕（双语顶部）") {
+            VStack(spacing: 4) {
+                trackRow("关", detail: nil, checked: player.selectedSecondarySubtitle == nil) {
+                    player.selectSecondarySubtitle(nil)
+                }
+                ForEach(player.subtitleOptions.filter { $0.source != player.selectedSubtitle }) { t in
+                    trackRow(t.title, detail: t.detail, checked: t.source == player.selectedSecondarySubtitle) {
+                        player.selectSecondarySubtitle(t.source)
+                    }
+                }
+                Button { player.loadExternalSecondarySubtitle() } label: {
+                    Label("载入第二外挂字幕…", systemImage: "plus.circle")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+
+        section("弹幕（本地 XML）") {
+            HStack(spacing: 6) {
+                pill(player.danmakuPath == nil ? "载入 XML…" : "更换 XML…", selected: false) { player.loadDanmaku() }
+                if player.danmakuPath != nil {
+                    pill(player.danmakuVisible ? "隐藏弹幕" : "显示弹幕", selected: player.danmakuVisible) { player.toggleDanmaku() }
+                    pill("清除", selected: false) { player.clearDanmaku() }
+                } else if let sidecar = player.availableSidecarDanmaku {
+                    pill("一键载入同名弹幕", selected: false) { player.loadDanmaku(url: sidecar) }
+                }
+            }
+            if player.danmakuPath != nil {
+                sliderRow(
+                    title: "透明度",
+                    valueText: "\(Int((player.prefs.danmakuSettings.opacity * 100).rounded()))%",
+                    value: Binding(
+                        get: { player.prefs.danmakuSettings.opacity },
+                        set: { var s = player.prefs.danmakuSettings; s.opacity = $0; player.updateDanmakuSettings(s) }
+                    ),
+                    range: 0.2...1.0, step: 0.05
+                )
+                sliderRow(
+                    title: "字号缩放",
+                    valueText: String(format: "%.1f×", player.prefs.danmakuSettings.fontScale),
+                    value: Binding(
+                        get: { player.prefs.danmakuSettings.fontScale },
+                        set: { var s = player.prefs.danmakuSettings; s.fontScale = $0; player.updateDanmakuSettings(s) }
+                    ),
+                    range: 0.6...1.6, step: 0.1
+                )
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("显示区域").font(.caption).foregroundStyle(.secondary)
+                    pillGrid([(0.25, "1/4 屏"), (0.5, "半屏"), (0.75, "3/4 屏"), (1.0, "全屏")], columns: 4) { item in
+                        pill(item.1, selected: abs(player.prefs.danmakuSettings.screenArea - item.0) < 0.05) {
+                            var s = player.prefs.danmakuSettings; s.screenArea = item.0; player.updateDanmakuSettings(s)
+                        }
+                    }
+                }
+                sliderRow(
+                    title: "滚屏时长",
+                    valueText: "\(Int(player.prefs.danmakuSettings.scrollDuration)) 秒",
+                    value: Binding(
+                        get: { player.prefs.danmakuSettings.scrollDuration },
+                        set: { var s = player.prefs.danmakuSettings; s.scrollDuration = $0; player.updateDanmakuSettings(s) }
+                    ),
+                    range: 6...16, step: 1
+                )
             }
         }
 
@@ -500,6 +701,10 @@ struct PlayerSidebarView: View {
 
     @ViewBuilder
     private var playlistContent: some View {
+        HStack(spacing: 6) {
+            pill(player.loopMode.title, selected: player.loopMode != .off) { player.cycleLoopMode() }
+            pill(player.shuffleMode ? "随机：开" : "随机：关", selected: player.shuffleMode) { player.toggleShuffle() }
+        }
         if player.playlistItems.isEmpty {
             Text("播放列表为空")
                 .foregroundStyle(.secondary)
@@ -524,6 +729,55 @@ struct PlayerSidebarView: View {
                         .background(item.isCurrent ? Theme.accent.opacity(0.22) : .white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                     }
                     .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var bookmarksContent: some View {
+        Button { player.addBookmark() } label: {
+            Label("添加当前时间书签 (\(formatTime(player.position)))", systemImage: "bookmark.fill")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Theme.accent.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+
+        if player.bookmarks.isEmpty {
+            Text("暂无书签，按 ⌘B 可快速标记")
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, 24)
+        } else {
+            VStack(spacing: 4) {
+                ForEach(player.bookmarks) { bm in
+                    HStack(spacing: 6) {
+                        Button { player.jumpToBookmark(bm) } label: {
+                            HStack(spacing: 8) {
+                                Text(formatTime(bm.time))
+                                    .font(.caption.monospacedDigit().bold())
+                                    .foregroundStyle(.yellow)
+                                Text(bm.note)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Button { player.removeBookmark(id: bm.id) } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除书签")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
         }

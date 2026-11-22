@@ -141,7 +141,7 @@ final class PlayerInteractionView: NSView {
 
     private func isSupportedDrop(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
-        return QuickPlayback.subtitleExtensions.contains(ext) || QuickPlayback.videoExtensions.contains(ext)
+        return ext == "xml" || QuickPlayback.subtitleExtensions.contains(ext) || QuickPlayback.videoExtensions.contains(ext)
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -154,7 +154,10 @@ final class PlayerInteractionView: NSView {
         var handled = false
         for url in urls {
             let ext = url.pathExtension.lowercased()
-            if QuickPlayback.subtitleExtensions.contains(ext) {
+            if ext == "xml" {
+                player.loadDanmaku(url: url)
+                handled = true
+            } else if QuickPlayback.subtitleExtensions.contains(ext) {
                 player.loadExternalSubtitle(url: url)
                 handled = true
             } else if QuickPlayback.videoExtensions.contains(ext) {
@@ -212,6 +215,32 @@ final class PlayerInteractionView: NSView {
         subItem.submenu = subMenu
         menu.addItem(subItem)
 
+        // Secondary Subtitle
+        let secSubItem = NSMenuItem(title: "第二字幕（顶部）", action: nil, keyEquivalent: "")
+        let secSubMenu = NSMenu(title: "第二字幕")
+        secSubMenu.addItem(makeItem("关", checked: player.selectedSecondarySubtitle == nil) { player.selectSecondarySubtitle(nil) })
+        for t in player.subtitleOptions where t.source != player.selectedSubtitle {
+            let title = t.detail.isEmpty ? t.title : "\(t.title)（\(t.detail)）"
+            secSubMenu.addItem(makeItem(title, checked: t.source == player.selectedSecondarySubtitle) {
+                player.selectSecondarySubtitle(t.source)
+            })
+        }
+        secSubMenu.addItem(.separator())
+        secSubMenu.addItem(makeItem("载入第二外挂字幕…") { player.loadExternalSecondarySubtitle() })
+        secSubItem.submenu = secSubMenu
+        menu.addItem(secSubItem)
+
+        // Danmaku
+        let dmItem = NSMenuItem(title: "弹幕", action: nil, keyEquivalent: "")
+        let dmMenu = NSMenu(title: "弹幕")
+        dmMenu.addItem(makeItem("载入本地 XML 弹幕…") { player.loadDanmaku() })
+        if player.danmakuPath != nil {
+            dmMenu.addItem(makeItem(player.danmakuVisible ? "隐藏弹幕" : "显示弹幕", checked: player.danmakuVisible) { player.toggleDanmaku() })
+            dmMenu.addItem(makeItem("清除弹幕") { player.clearDanmaku() })
+        }
+        dmItem.submenu = dmMenu
+        menu.addItem(dmItem)
+
         menu.addItem(.separator())
 
         // Aspect Ratio
@@ -224,6 +253,17 @@ final class PlayerInteractionView: NSView {
         aspectItem.submenu = aspectMenu
         menu.addItem(aspectItem)
 
+        // Rotation & Flip
+        let rotItem = NSMenuItem(title: "旋转与翻转", action: nil, keyEquivalent: "")
+        let rotMenu = NSMenu(title: "旋转与翻转")
+        rotMenu.addItem(makeItem("顺时针旋转 90°（当前 \(player.userRotation)°）") { player.rotateVideoClockwise() })
+        rotMenu.addItem(makeItem("水平翻转", checked: player.flipHorizontal) { player.toggleFlipHorizontal() })
+        rotMenu.addItem(makeItem("垂直翻转", checked: player.flipVertical) { player.toggleFlipVertical() })
+        rotMenu.addItem(.separator())
+        rotMenu.addItem(makeItem("重置旋转与翻转") { player.resetVideoGeometry() })
+        rotItem.submenu = rotMenu
+        menu.addItem(rotItem)
+
         // Window Size
         let sizeItem = NSMenuItem(title: "窗口大小", action: nil, keyEquivalent: "")
         let sizeMenu = NSMenu(title: "窗口大小")
@@ -234,6 +274,24 @@ final class PlayerInteractionView: NSView {
         sizeMenu.addItem(makeItem("适应屏幕") { player.fitWindowToScreen() })
         sizeItem.submenu = sizeMenu
         menu.addItem(sizeItem)
+
+        menu.addItem(.separator())
+        menu.addItem(makeItem("截取画面到桌面") { player.captureSnapshot() })
+        menu.addItem(makeItem("复制当前帧") { player.captureSnapshot(copyOnly: true) })
+        let abLabel = player.loopA == nil ? "A-B 循环：设起点 A" : (player.loopB == nil ? "A-B 循环：设终点 B" : "取消 A-B 循环")
+        menu.addItem(makeItem(abLabel, checked: player.loopA != nil) { player.toggleABLoop() })
+        menu.addItem(makeItem("添加当前时间书签") { player.addBookmark() })
+
+        let sleepItem = NSMenuItem(title: "睡眠定时", action: nil, keyEquivalent: "")
+        let sleepMenu = NSMenu(title: "睡眠定时")
+        sleepMenu.addItem(makeItem("关闭", checked: player.sleepTimer == .off) { player.cancelSleepTimer() })
+        sleepMenu.addItem(.separator())
+        for m in [15, 30, 45, 60] {
+            sleepMenu.addItem(makeItem("\(m) 分钟后暂停") { player.setSleepTimer(minutes: m) })
+        }
+        sleepMenu.addItem(makeItem("本集结束后暂停", checked: player.sleepTimer == .afterCurrent) { player.setSleepTimer(minutes: nil) })
+        sleepItem.submenu = sleepMenu
+        menu.addItem(sleepItem)
 
         menu.addItem(.separator())
         menu.addItem(makeItem("画中画", checked: player.pictureInPictureActive) { player.togglePiP() })
