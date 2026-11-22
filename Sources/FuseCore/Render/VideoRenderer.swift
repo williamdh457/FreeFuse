@@ -32,6 +32,26 @@ public struct OutputConfig: Equatable, Sendable {
 
 public enum VideoScaling: String, Sendable, Codable { case linear, lanczos }
 
+public struct VideoEqualizer: Equatable, Sendable, Codable {
+    public var brightness: Float = 0     // -0.5 ... 0.5
+    public var contrast: Float = 1       // 0.5 ... 1.5
+    public var saturation: Float = 1     // 0.0 ... 2.0
+    public var gamma: Float = 1          // 0.5 ... 2.0
+    public var hue: Float = 0            // -180 ... 180 degrees
+
+    public init(brightness: Float = 0, contrast: Float = 1, saturation: Float = 1, gamma: Float = 1, hue: Float = 0) {
+        self.brightness = brightness
+        self.contrast = contrast
+        self.saturation = saturation
+        self.gamma = gamma
+        self.hue = hue
+    }
+
+    public var isIdentity: Bool {
+        abs(brightness) < 1e-4 && abs(contrast - 1) < 1e-4 && abs(saturation - 1) < 1e-4 && abs(gamma - 1) < 1e-4 && abs(hue) < 1e-2
+    }
+}
+
 public struct RenderSettings: Sendable {
     public var toneMapping: ToneMapping = .bt2390
     public var sdrWhiteNits: Double = 203
@@ -41,7 +61,23 @@ public struct RenderSettings: Sendable {
     public var scaling: VideoScaling = .linear
     public var dynamicPeakDetection = false
     public var dolbyVisionEnabled = true
+    public var userRotation: Int = 0
+    public var flipHorizontal = false
+    public var flipVertical = false
+    public var equalizer = VideoEqualizer()
     public init() {}
+
+    public var normalizedUserRotation: Int {
+        let m = ((userRotation % 360) + 360) % 360
+        switch m {
+        case 90, 180, 270: return m
+        default: return 0
+        }
+    }
+
+    public var requiresMetalComposition: Bool {
+        normalizedUserRotation != 0 || flipHorizontal || flipVertical || !equalizer.isIdentity
+    }
 }
 
 /// Converts decoded frames to RGB on the GPU: zero-copy VideoToolbox buffers or uploaded software planes.
@@ -89,8 +125,8 @@ public final class VideoRenderer: @unchecked Sendable {
     struct VideoVertexParams {
         var rect: SIMD4<Float>
         var rotation: Int32
-        var pad0: Int32 = 0
-        var pad1: Int32 = 0
+        var flipH: Int32 = 0
+        var flipV: Int32 = 0
         var pad2: Int32 = 0
     }
 
@@ -102,6 +138,18 @@ public final class VideoRenderer: @unchecked Sendable {
         var p2: SIMD4<Float>
         var hdrKnee: SIMD4<Float> = .zero
         var hdrAnchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
+        var eq0: SIMD4<Float> = SIMD4(0, 1, 1, 1)
+        var eq1: SIMD4<Float> = SIMD4(1, 0, 0, 0)
+    }
+
+    public func effectiveRotation(for frame: VideoFrame) -> Int {
+        ((frame.rotation + settings.normalizedUserRotation) % 360 + 360) % 360
+    }
+
+    public func effectiveDisplaySize(for frame: VideoFrame) -> CGSize {
+        let base = frame.displaySize
+        let userRot = settings.normalizedUserRotation
+        return (userRot == 90 || userRot == 270) ? CGSize(width: base.height, height: base.width) : base
     }
 
     /// Encodes the frame into `pass` (already begun) covering `rect` (NDC x0,y0,x1,y1).
@@ -140,12 +188,17 @@ public final class VideoRenderer: @unchecked Sendable {
         let dstPeak = target.wantsEDR ? max(sdrWhite, sdrWhite * display.headroom) : sdrWhite
         let outPrimaries: ColorPrimaries = target.pixelFormat == .bgra8Unorm ? c.primaries : (target.wantsEDR ? .p3 : .bt709)
         let texScale: Double = bitDepth > 8 ? (msbAligned ? 65535.0 / Double(((1 << bitDepth) - 1) << (16 - bitDepth)) : 65535.0 / Double((1 << bitDepth) - 1)) : 1
+        let eq = settings.equalizer
+        let eqActive: Float = eq.isIdentity ? 0 : 1
+        let hueRad = eq.hue * Float.pi / 180.0
         var u = Uniforms(
             yuv: ColorMath.yuvToRGB(matrix: c.matrix, fullRange: c.fullRange, bitDepth: bitDepth),
             gamut: ColorMath.float4x4(ColorMath.gamut(from: c.primaries == .unknown ? .bt709 : c.primaries, to: outPrimaries)),
             p0: SIMD4(Float(texScale), Float(srcPeak), Float(srcMin), Float(dstPeak)),
             p1: SIMD4(0, Float(sdrWhite), Float(settings.hlgPeakNits), Float(sdrWhite)),
-            p2: SIMD4(0, settings.scaling == .lanczos ? 1 : 0, 0, 0))
+            p2: SIMD4(0, settings.scaling == .lanczos ? 1 : 0, 0, 0),
+            eq0: SIMD4(min(0.5, max(-0.5, eq.brightness)), min(1.5, max(0.5, eq.contrast)), min(2.0, max(0.0, eq.saturation)), min(2.0, max(0.5, eq.gamma))),
+            eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, 0))
         if let hdr = frame.hdr10Plus, doviBytes == nil {
             u.hdrKnee = SIMD4(Float(hdr.kneeX), Float(hdr.kneeY), Float(hdr.anchors.count), 1)
             let anchors = hdr.anchors.map(Float.init) + [Float](repeating: 0, count: 16 - hdr.anchors.count)
@@ -153,7 +206,7 @@ public final class VideoRenderer: @unchecked Sendable {
         }
         let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
         enc.setRenderPipelineState(pipe)
-        var vp = VideoVertexParams(rect: rect, rotation: Int32(frame.rotation))
+        var vp = VideoVertexParams(rect: rect, rotation: Int32(effectiveRotation(for: frame)), flipH: settings.flipHorizontal ? 1 : 0, flipV: settings.flipVertical ? 1 : 0)
         enc.setVertexBytes(&vp, length: MemoryLayout<VideoVertexParams>.stride, index: 0)
         for (i, t) in textures.enumerated() { enc.setFragmentTexture(t, index: i) }
         enc.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)

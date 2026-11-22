@@ -229,4 +229,80 @@ final class DisplayPipelineTests: XCTestCase {
             XCTAssertEqual(got?.width, 320)
         }
     }
+
+    func testVideoEqualizerIdentityAndAdjustmentsAndFlip() throws {
+        let f = Frame()
+        f.ptr.pointee.width = 16; f.ptr.pointee.height = 8
+        f.ptr.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        XCTAssertEqual(av_frame_get_buffer(f.ptr, 0), 0)
+        for p in 0..<3 {
+            let h = p == 0 ? 8 : 4, w = p == 0 ? 16 : 8
+            let base = try XCTUnwrap(f.ptr.pointee.data_ptr(p))
+            for y in 0..<h {
+                let row = base.advanced(by: y * Int(f.ptr.pointee.linesize_at(p)))
+                if p == 0 {
+                    for x in 0..<w { row[x] = x < w / 2 ? 40 : 200 }
+                } else {
+                    row.initialize(repeating: 128, count: w)
+                }
+            }
+        }
+        var c = ColorInfo(); c.primaries = .bt709; c.matrix = .bt709; c.fullRange = true
+        let vf = VideoFrame(frame: f, pts: 0, duration: 1 / 24, serial: 0, streamColor: c)
+
+        let baseline = OffscreenRenderer()
+        let imgBase = try baseline.render(vf)
+        let dataBase = try XCTUnwrap(imgBase.dataProvider?.data as Data?)
+
+        let offscreen = OffscreenRenderer()
+        XCTAssertTrue(offscreen.renderer.settings.equalizer.isIdentity)
+        let imgIdentity = try offscreen.render(vf)
+        let dataIdentity = try XCTUnwrap(imgIdentity.dataProvider?.data as Data?)
+        XCTAssertEqual(dataBase, dataIdentity)
+
+        // Brightness +0.2 should raise pixel luma on the dark left half
+        offscreen.renderer.settings.equalizer = VideoEqualizer(brightness: 0.2)
+        let imgBright = try offscreen.render(vf)
+        let dataBright = try XCTUnwrap(imgBright.dataProvider?.data as Data?)
+        // BGRA8: pixel (1, 1) offset = (1 * 16 + 1) * 4 + 1 (G channel)
+        XCTAssertGreaterThan(Int(dataBright[(1 * 16 + 1) * 4 + 1]), Int(dataBase[(1 * 16 + 1) * 4 + 1]) + 20)
+
+        // Flip horizontal should swap dark left (x=1) and bright right (x=14)
+        offscreen.renderer.settings.equalizer = VideoEqualizer()
+        offscreen.renderer.settings.flipHorizontal = true
+        let imgFlip = try offscreen.render(vf)
+        let dataFlip = try XCTUnwrap(imgFlip.dataProvider?.data as Data?)
+        XCTAssertGreaterThan(Int(dataFlip[(1 * 16 + 1) * 4 + 1]), 160)
+        XCTAssertLessThan(Int(dataFlip[(1 * 16 + 14) * 4 + 1]), 80)
+
+        // Manual 90° CW rotation swaps effective display size from 16x8 to 8x16
+        offscreen.renderer.settings.flipHorizontal = false
+        offscreen.renderer.settings.userRotation = 90
+        XCTAssertEqual(offscreen.renderer.effectiveDisplaySize(for: vf), CGSize(width: 8, height: 16))
+        let imgRot = try offscreen.render(vf)
+        XCTAssertEqual(imgRot.width, 8)
+        XCTAssertEqual(imgRot.height, 16)
+    }
+
+    func testFramePresenterStepForwardAdvancesOneFrame() throws {
+        let presenter = FramePresenter()
+        let queue = FrameQueue<VideoFrame>(capacity: 8)
+        presenter.attach(queue)
+        let f = Frame()
+        f.ptr.pointee.width = 16; f.ptr.pointee.height = 16
+        f.ptr.pointee.format = AV_PIX_FMT_YUV420P.rawValue
+        XCTAssertEqual(av_frame_get_buffer(f.ptr, 0), 0)
+        for i in 0..<4 {
+            queue.put(VideoFrame(frame: f.clone(), pts: Double(i) * 0.04, duration: 0.04, serial: 0, streamColor: ColorInfo()), serial: 0)
+        }
+        queue.putEOF(serial: 0)
+        let (first, changed) = presenter.frame(for: 0, force: true)
+        XCTAssertTrue(changed)
+        XCTAssertEqual(first?.pts ?? -1, 0, accuracy: 1e-6)
+        let step1 = presenter.stepForward()
+        XCTAssertEqual(step1?.pts ?? -1, 0.04, accuracy: 1e-6)
+        let step2 = presenter.stepForward()
+        XCTAssertEqual(step2?.pts ?? -1, 0.08, accuracy: 1e-6)
+        XCTAssertEqual(presenter.presented, 3)
+    }
 }

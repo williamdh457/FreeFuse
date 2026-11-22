@@ -69,6 +69,10 @@ public final class AudioOutput: @unchecked Sendable {
     /// Receives PCM exactly as submitted, before the system applies volume/downmix/spatialization.
     public var pcmTap: (@Sendable (AudioFrame) -> Void)? { get { sync { tap } } set { sync { tap = newValue } } }
     public var delay: Double { get { sync { storedDelay } } set { sync { if newValue.isFinite { storedDelay = min(3600, max(-3600, newValue)) } } } }
+    public var preservePitch: Bool {
+        get { sync { renderer.audioTimePitchAlgorithm == .timeDomain } }
+        set { sync { renderer.audioTimePitchAlgorithm = newValue ? .timeDomain : .varispeed } }
+    }
     public var volume: Float { get { sync { renderer.volume } } set { sync { renderer.volume = newValue.isFinite ? min(1, max(0, newValue)) : 1 } } }
     public var muted: Bool { get { sync { renderer.isMuted } } set { sync { renderer.isMuted = newValue } } }
     public var enqueuedUntil: Double { sync { stats.enqueuedUntil } }

@@ -68,6 +68,7 @@ public final class PlayerEngine: @unchecked Sendable {
     public var maxAudioChannels = 8
     /// Send AC-3 / E-AC-3 (Atmos) bitstreams to the system instead of decoding them (Infuse: 直通).
     public var audioPassthrough = true
+    public var preserveAudioPitch = true
     public private(set) var audioOutputMode: AudioOutputMode = .automatic
     public private(set) var passthrough: PassthroughAudio?
     public private(set) var audioCapabilities = AudioOutputCapabilities()
@@ -162,7 +163,8 @@ public final class PlayerEngine: @unchecked Sendable {
                 let st = d.info.streams[Int(v)]
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || req.requiresVideoComposition, interlaced: st.isInterlaced,
+                    needsComposition: req.subtitle != nil || req.requiresVideoComposition || renderSettings.requiresMetalComposition,
+                    interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
                 if route.path == .system {
@@ -213,6 +215,7 @@ public final class PlayerEngine: @unchecked Sendable {
     private func startAudio(_ index: Int, from ext: Demuxer? = nil) throws {
         guard let d = ext ?? demuxer else { return }
         let out = audioOutput ?? AudioOutput(clock: clock)
+        out.preservePitch = preserveAudioPitch
         audioOutput = out
         out.onOutputDeviceChange = { [weak self, weak out] in
             self?.control.async { [weak self] in
@@ -321,6 +324,40 @@ public final class PlayerEngine: @unchecked Sendable {
     public func seek(by delta: Double) { serialized { _seek(by: delta) } }
 
     private func _seek(by delta: Double) { seek(to: currentTime + delta) }
+
+    /// Pauses playback and steps one frame forward or backward.
+    public func stepFrame(forward: Bool) { serialized { _stepFrame(forward: forward) } }
+
+    private func _stepFrame(forward: Bool) {
+        guard demuxer != nil else { return }
+        _pause()
+        let fps = tracks.video.flatMap { info?.streams[safe: $0]?.frameRate } ?? 24.0
+        let step = 1.0 / max(1.0, fps.isFinite && fps > 0 ? fps : 24.0)
+        if forward, videoDecoder != nil, let next = presenter.stepForward() {
+            clock.setTime(next.pts, running: false)
+            return
+        }
+        let target = forward ? currentTime + step : max(0, currentTime - step)
+        _seek(to: target, precise: true)
+    }
+
+    /// Captures the currently presented video frame (with optional subtitle/danmaku overlays) as a CGImage.
+    public func captureCurrentFrame(includeSubtitles: Bool, display: DisplayCapabilities = .init(headroom: 1, edrAllowed: false)) throws -> CGImage {
+        let (frame, time, settings, subOverlay) = serialized {
+            (presenter.current, currentTime, renderSettings, includeSubtitles ? subtitles : nil)
+        }
+        guard let frame else {
+            throw FFError(code: -1, context: "no decoded video frame available for snapshot")
+        }
+        let offscreen = OffscreenRenderer()
+        offscreen.renderer.settings = settings
+        let size = offscreen.renderer.effectiveDisplaySize(for: frame)
+        return try offscreen.render(frame, display: display, size: size) { enc, cfg in
+            if let subOverlay, subOverlay.visible, subOverlay.track != nil {
+                subOverlay.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: CGRect(origin: .zero, size: size), time: time)
+            }
+        }
+    }
 
     /// Waits (off the caller's thread) until the first frame after a seek/open is decoded, then starts the clock.
     private func prerollThenStart(at t: Double, generation gen: Int, minVideoSerial: Int = 0, minAudioSerial: Int = 0) {
@@ -473,7 +510,8 @@ public final class PlayerEngine: @unchecked Sendable {
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || subtitleSource != nil, interlaced: st.isInterlaced,
+            needsComposition: requiresComposition || subtitleSource != nil || renderSettings.requiresMetalComposition,
+            interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
         let position = currentTime; clock.pause()
@@ -504,6 +542,11 @@ public final class PlayerEngine: @unchecked Sendable {
         guard mode != audioOutputMode else { return }
         audioOutputMode = mode
         if tracks.audio != nil { reconfigureAudio() }
+    } }
+
+    public func setPreserveAudioPitch(_ enabled: Bool) { serialized {
+        preserveAudioPitch = enabled
+        audioOutput?.preservePitch = enabled
     } }
 
     /// Called only on control. Coalesces the CoreAudio and AVFoundation notifications for the same route event.

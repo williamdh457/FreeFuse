@@ -16,6 +16,8 @@ struct Uniforms {
     float4   p2;      // scaling and reserved
     float4 hdrKnee;
     float4 hdrAnchors[4];
+    float4 eq0;       // brightness, contrast, saturation, gamma
+    float4 eq1;       // cosHue, sinHue, active (0/1), reserved
 };
 
 struct VSOut { float4 pos [[position]]; float2 uv; };
@@ -30,23 +32,22 @@ vertex VSOut quadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0
 struct VideoVertexParams {
     float4 rect;
     int rotation;   // clockwise degrees: 0, 90, 180, 270
-    int pad0;
-    int pad1;
+    int flipH;
+    int flipV;
     int pad2;
 };
 
 vertex VSOut videoVertex(uint vid [[vertex_id]], constant VideoVertexParams &vp [[buffer(0)]]) {
     float2 p[4] = { float2(vp.rect.x, vp.rect.y), float2(vp.rect.z, vp.rect.y), float2(vp.rect.x, vp.rect.w), float2(vp.rect.z, vp.rect.w) };
-    float2 t0[4]   = { float2(0, 1), float2(1, 1), float2(0, 0), float2(1, 0) };
-    float2 t90[4]  = { float2(1, 1), float2(1, 0), float2(0, 1), float2(0, 0) };
-    float2 t180[4] = { float2(1, 0), float2(0, 0), float2(1, 1), float2(0, 1) };
-    float2 t270[4] = { float2(0, 0), float2(0, 1), float2(1, 0), float2(1, 1) };
+    float2 s = float2((vid & 1) ? 1.0 : 0.0, (vid & 2) ? 0.0 : 1.0);
+    if (vp.flipH != 0) s.x = 1.0 - s.x;
+    if (vp.flipV != 0) s.y = 1.0 - s.y;
     VSOut o;
     o.pos = float4(p[vid], 0, 1);
-    if (vp.rotation == 90)       o.uv = t90[vid];
-    else if (vp.rotation == 180) o.uv = t180[vid];
-    else if (vp.rotation == 270) o.uv = t270[vid];
-    else                         o.uv = t0[vid];
+    if (vp.rotation == 90)       o.uv = float2(s.y, 1.0 - s.x);
+    else if (vp.rotation == 180) o.uv = float2(1.0 - s.x, 1.0 - s.y);
+    else if (vp.rotation == 270) o.uv = float2(1.0 - s.y, s.x);
+    else                         o.uv = s;
     return o;
 }
 
@@ -244,6 +245,17 @@ inline float3 sampleYUV(float2 uv, texture2d<float> t0, texture2d<float> t1, tex
     return float3(y, c);
 }
 
+inline float3 apply_eq(float3 rgb, float4 eq0, float4 eq1) {
+    if (eq1.z < 0.5) return rgb;
+    float3 c = (rgb - 0.5) * eq0.y + 0.5 + eq0.x;
+    c = pow(max(c, 0.0), 1.0 / max(eq0.w, 0.05));
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float3 chroma = c - y;
+    float3 k = float3(0.57735027);
+    float3 rot = chroma * eq1.x + cross(k, chroma) * eq1.y + k * dot(k, chroma) * (1.0 - eq1.x);
+    return max(float3(y) + rot * eq0.z, 0.0);
+}
+
 fragment float4 videoFragment(VSOut in [[stage_in]],
                               texture2d<float> t0 [[texture(0)]],
                               texture2d<float> t1 [[texture(1)]],
@@ -253,7 +265,11 @@ fragment float4 videoFragment(VSOut in [[stage_in]],
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float3 x = sampleYUV(in.uv, t0, t1, t2, s, u.p2.y > 0.5) * u.p0.x;
     float3 rgbp = (u.yuv * float4(x, 1.0)).rgb;          // non-linear R'G'B'
-    if (kMode == 0) return float4(saturate(rgbp), 1.0);  // SDR passthrough: tag layer with source colorspace
+    if (kMode == 0) {
+        float3 out0 = saturate(rgbp);
+        if (u.eq1.z > 0.5) out0 = saturate(apply_eq(out0, u.eq0, u.eq1));
+        return float4(out0, 1.0);                        // SDR passthrough: tag layer with source colorspace
+    }
 
     float3 nits;
     if (kMode == 4) nits = dovi_to_nits(x, dovi);
@@ -264,7 +280,14 @@ fragment float4 videoFragment(VSOut in [[stage_in]],
     if (kMode != 3) nits = tonemap(nits, u);
     float3 lin = (u.gamut * float4(nits, 0.0)).rgb;      // -> output primaries (709 for SDR displays, P3 for EDR)
     lin = gamut_compress(lin, u.p0.w);
-    return float4(lin / u.p1.w, 1.0);                    // extended linear: 1.0 = outScale nits
+    float3 out = lin / u.p1.w;                           // extended linear: 1.0 = outScale nits
+    if (u.eq1.z > 0.5) {
+        float peak = max(max(out.r, max(out.g, out.b)), 1.0);
+        float3 norm = pow(saturate(out / peak), 1.0 / 2.2);
+        norm = saturate(apply_eq(norm, u.eq0, u.eq1));
+        out = pow(norm, 2.2) * peak;
+    }
+    return float4(out, 1.0);
 }
 
 // Subtitle / OSD overlay: premultiplied RGBA bitmap scaled by `gain` (for HDR reference white).

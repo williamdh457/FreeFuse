@@ -38,7 +38,8 @@ final class VideoEnhancer {
     /// Renders the frame at source size, then MetalFX-upscales to the target size. Returns the upscaled texture.
     func upscale(_ frame: VideoFrame, renderer: VideoRenderer, cfg: OutputConfig, caps: DisplayCapabilities,
                  target: CGSize, cb: MTLCommandBuffer, keep: inout [Any]) -> MTLTexture? {
-        let sw = Int(frame.displaySize.width.rounded()), sh = Int(frame.displaySize.height.rounded())
+        let eff = renderer.effectiveDisplaySize(for: frame)
+        let sw = Int(eff.width.rounded()), sh = Int(eff.height.rounded())
         let tw = Int(target.width.rounded()), th = Int(target.height.rounded())
         guard sw > 0, sh > 0, tw > 0, th > 0 else { return nil }
         srcTex = texture(srcTex, w: sw, h: sh, format: cfg.pixelFormat, usage: [.renderTarget, .shaderRead])

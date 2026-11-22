@@ -32,8 +32,16 @@ final class PCMProcessor {
         if settings.nightMode {
             filters.append("acompressor=threshold=-20dB:ratio=4:attack=15:release=250:makeup=2")
         }
+        if !settings.equalizer.isFlat {
+            let posix = Locale(identifier: "en_US_POSIX")
+            for (freq, db) in zip(AudioEqualizer.frequencies, settings.equalizer.normalizedBands) where abs(db) >= 0.05 {
+                let fStr = String(format: "%.2f", locale: posix, freq)
+                let gStr = String(format: "%.2f", locale: posix, db)
+                filters.append("equalizer=f=\(fStr):t=q:w=1.41:g=\(gStr)")
+            }
+        }
         if settings.normalize { filters.append("loudnorm=I=-16:TP=-1.5:LRA=11:linear=false") }
-        if settings.limiter || settings.nightMode { filters.append("alimiter=limit=0.98:level=false:latency=true") }
+        if settings.limiter || settings.nightMode || !settings.equalizer.isFlat { filters.append("alimiter=limit=0.98:level=false:latency=true") }
         filters.append("aformat=sample_fmts=flt:sample_rates=\(rate):channel_layouts=\(layoutName)")
         let chain = filters.joined(separator: ",")
         let next = "\(rate)/\(channels)/\(chain)"
@@ -77,6 +85,64 @@ final class PCMProcessor {
     }
 }
 
+public struct AudioEqualizer: Equatable, Sendable, Codable {
+    public static let frequencies: [Double] = [31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    public static let bandLabels: [String] = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+
+    public enum Preset: String, CaseIterable, Sendable, Codable {
+        case flat, cinema, voice, bassBoost, trebleBoost, lateNight, rock, pop, classical
+
+        public var title: String {
+            switch self {
+            case .flat: "平坦"
+            case .cinema: "影院"
+            case .voice: "人声"
+            case .bassBoost: "低音增强"
+            case .trebleBoost: "高音增强"
+            case .lateNight: "深夜"
+            case .rock: "摇滚"
+            case .pop: "流行"
+            case .classical: "古典"
+            }
+        }
+
+        public var bands: [Double] {
+            switch self {
+            case .flat:        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            case .cinema:      [4, 3, 2, 0, -1, 0, 1, 3, 4, 3]
+            case .voice:       [-3, -2, -1, 1, 3, 4, 4, 2, 0, -1]
+            case .bassBoost:   [6, 5, 4, 2, 0, 0, 0, 0, 0, 0]
+            case .trebleBoost: [0, 0, 0, 0, 0, 1, 2, 4, 5, 6]
+            case .lateNight:   [-4, -2, 0, 2, 3, 3, 2, 1, -1, -2]
+            case .rock:        [5, 4, 2, 0, -1, 0, 2, 4, 5, 5]
+            case .pop:         [-1, 1, 3, 4, 2, 0, -1, 1, 2, 3]
+            case .classical:   [3, 2, 1, 0, 0, 0, 1, 2, 3, 4]
+            }
+        }
+    }
+
+    public var bands: [Double]
+
+    public init(bands: [Double] = Array(repeating: 0, count: 10)) {
+        self.bands = Self.normalize(bands)
+    }
+
+    public init(preset: Preset) {
+        self.bands = preset.bands
+    }
+
+    public var normalizedBands: [Double] { Self.normalize(bands) }
+
+    public var isFlat: Bool { normalizedBands.allSatisfy { abs($0) < 0.05 } }
+
+    public static func normalize(_ input: [Double]) -> [Double] {
+        (0..<10).map { i in
+            let v = i < input.count ? input[i] : 0
+            return v.isFinite ? min(12, max(-12, v)) : 0
+        }
+    }
+}
+
 public struct AudioProcessingSettings: Sendable, Equatable {
     public var gain: Float = 1
     public var centerMixLevel: Double = 0.7071
@@ -84,7 +150,8 @@ public struct AudioProcessingSettings: Sendable, Equatable {
     public var centerBoostDB: Double = 0
     public var normalize = false
     public var nightMode = false
+    public var equalizer = AudioEqualizer()
     public var limiter = true
     public init() {}
-    var requiresPCM: Bool { gain > 1 || normalize || nightMode || centerBoostDB != 0 || centerMixLevel != 0.7071 || lfeMixLevel != 0 }
+    var requiresPCM: Bool { gain > 1 || normalize || nightMode || !equalizer.isFlat || centerBoostDB != 0 || centerMixLevel != 0.7071 || lfeMixLevel != 0 }
 }

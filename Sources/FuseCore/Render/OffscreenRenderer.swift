@@ -13,7 +13,7 @@ public final class OffscreenRenderer {
     public func render(_ frame: VideoFrame, display: DisplayCapabilities = .init(headroom: 1), size: CGSize? = nil,
                        overlay: ((MTLRenderCommandEncoder, OutputConfig) -> Void)? = nil) throws -> CGImage {
         let cfg = renderer.outputConfig(for: frame.color, display: display)
-        let ds = size ?? frame.displaySize
+        let ds = size ?? renderer.effectiveDisplaySize(for: frame)
         let w = Int(ds.width.rounded()), h = Int(ds.height.rounded())
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: cfg.pixelFormat, width: w, height: h, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]; d.storageMode = .shared

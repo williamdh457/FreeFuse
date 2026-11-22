@@ -201,14 +201,15 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         let ctx = MetalContext.shared
         guard let cb = ctx.queue.makeCommandBuffer() else { return }
         let ds = metalLayer.drawableSize
-        let rect = fitRect(content: frame.displaySize, in: ds)
+        let displaySize = renderer.effectiveDisplaySize(for: frame)
+        let rect = fitRect(content: displaySize, in: ds)
         videoRect = rect
         func ndc(_ r: CGRect) -> SIMD4<Float> {
             SIMD4(Float(r.minX / ds.width * 2 - 1), Float(r.minY / ds.height * 2 - 1), Float(r.maxX / ds.width * 2 - 1), Float(r.maxY / ds.height * 2 - 1))
         }
         var keep: [Any] = []
         // pre-passes (outside the drawable pass)
-        let up = enhancer.shouldUpscale(upscale, source: frame.displaySize, target: rect.size)
+        let up = enhancer.shouldUpscale(upscale, source: displaySize, target: rect.size)
         let upTex = up ? enhancer.upscale(frame, renderer: renderer, cfg: cfg, caps: caps, target: rect.size, cb: cb, keep: &keep) : nil
         isUpscaling = upTex != nil
         let letterboxed = rect.width < ds.width - 2 || rect.height < ds.height - 2

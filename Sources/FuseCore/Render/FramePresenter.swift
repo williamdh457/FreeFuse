@@ -46,4 +46,23 @@ public final class FramePresenter: @unchecked Sendable {
         }
         return (storedCurrent, changed)
     }
+
+    /// Advances by a single frame from the decoded queue (used for frame-by-frame stepping while paused).
+    public func stepForward() -> VideoFrame? {
+        lock.lock(); defer { lock.unlock() }
+        guard let q = queue else { return nil }
+        while true {
+            guard let item = q.pop() else { return nil }
+            switch item {
+            case .eof:
+                storedReachedEOF = true
+                return nil
+            case .frame(let head):
+                if head.serial != q.serial { continue }
+                storedCurrent = head
+                storedPresented += 1
+                return head
+            }
+        }
+    }
 }

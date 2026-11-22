@@ -147,4 +147,30 @@ final class ProcessingTests: XCTestCase {
         let count = result.reduce(0) { $0 + $1.0.count / (4 * 6) }
         XCTAssertEqual(count, 4800)
     }
+
+    func testAudioEqualizerBoostsTargetBand() throws {
+        let rate = 48000
+        let count = 9600
+        // 60 Hz mono sine wave at amplitude 0.1
+        let input: [Float] = (0..<count).map { i in
+            0.1 * sin(2 * Float.pi * 60 * Float(i) / Float(rate))
+        }
+        let processor = PCMProcessor()
+        var flat = AudioProcessingSettings()
+        flat.equalizer = AudioEqualizer(preset: .flat)
+        XCTAssertFalse(flat.requiresPCM)
+
+        var bass = AudioProcessingSettings()
+        bass.equalizer = AudioEqualizer(preset: .bassBoost)
+        XCTAssertTrue(bass.requiresPCM)
+
+        let out = try processor.process(input.withUnsafeBytes { Data($0) }, rate: rate, channels: 1, pts: 0, settings: bass) + processor.finish()
+        let samples = out.flatMap { $0.0.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) } }
+        XCTAssertEqual(samples.count, count)
+        let tail = samples.suffix(4800)
+        let rmsOut = sqrt(tail.map { Double($0 * $0) }.reduce(0, +) / Double(tail.count))
+        let rmsIn = 0.1 / sqrt(2.0)
+        XCTAssertGreaterThan(rmsOut, rmsIn * 1.35)
+        XCTAssertLessThanOrEqual(samples.map(abs).max() ?? 0, 1.0)
+    }
 }
