@@ -61,6 +61,9 @@ private final class PluginHostProcess: @unchecked Sendable {
     private var lastPreferenceThrottleNoticeNs: UInt64 = 0
     private var lastMenuThrottleNoticeNs: UInt64 = 0
     private var lastSentMenuItems: [PluginIPCMenuItem]?
+    private var pendingMenuFlush = false
+    private var pendingMenuSnapshot: [PluginIPCMenuItem]?
+    private var pendingMenuFlushWork: DispatchWorkItem?
 
     // 仅在 jsQueue 上访问：短时间重复 menuUpdated 合并定时器
     private var pendingMenuUpdateWork: DispatchWorkItem?
@@ -134,15 +137,15 @@ private final class PluginHostProcess: @unchecked Sendable {
     // MARK: - Resource Limits
 
     private func applyResourceLimits() {
-        // 禁止写文件与 core dump（RLIMIT_FSIZE 为强制沙盒底线，失败直接报错并以非 0 退出）
+        // 禁止写文件与 core dump（强制沙盒底线，失败直接报错并以非 0 退出）
         applySingleLimit(RLIMIT_FSIZE, name: "RLIMIT_FSIZE", limit: rlimit(rlim_cur: 0, rlim_max: 0), required: true)
-        applySingleLimit(RLIMIT_CORE, name: "RLIMIT_CORE", limit: rlimit(rlim_cur: 0, rlim_max: 0), required: false)
+        applySingleLimit(RLIMIT_CORE, name: "RLIMIT_CORE", limit: rlimit(rlim_cur: 0, rlim_max: 0), required: true)
 
         // 限制文件描述符上限（保留 stdin/stdout/stderr + 少量 NWConnection socket；失败直接报错并以非 0 退出）
         applySingleLimit(RLIMIT_NOFILE, name: "RLIMIT_NOFILE", limit: rlimit(rlim_cur: 128, rlim_max: 128), required: true)
 
         // 限制单进程累计 CPU 时间上限（macOS 上 RLIMIT_RSS 等价于 RLIMIT_AS，XNU 因 JSC Gigacage 虚拟地址空间会返回 EINVAL）
-        applySingleLimit(RLIMIT_CPU, name: "RLIMIT_CPU", limit: rlimit(rlim_cur: 300, rlim_max: 300), required: false)
+        applySingleLimit(RLIMIT_CPU, name: "RLIMIT_CPU", limit: rlimit(rlim_cur: 300, rlim_max: 300), required: true)
     }
 
     private func applySingleLimit(_ resource: Int32, name: String, limit: rlimit, required: Bool) {
@@ -231,6 +234,13 @@ private final class PluginHostProcess: @unchecked Sendable {
 
         pendingMenuUpdateWork?.cancel()
         pendingMenuUpdateWork = nil
+
+        writeLock.lock()
+        pendingMenuFlush = false
+        pendingMenuSnapshot = nil
+        pendingMenuFlushWork?.cancel()
+        pendingMenuFlushWork = nil
+        writeLock.unlock()
 
         httpCallbacks.removeAll()
         httpClient?.cancelAll()
@@ -879,15 +889,27 @@ private final class PluginHostProcess: @unchecked Sendable {
             }
         case .menuUpdated(let items):
             if lastSentMenuItems == items {
+                pendingMenuFlush = false
+                pendingMenuSnapshot = nil
+                pendingMenuFlushWork?.cancel()
+                pendingMenuFlushWork = nil
                 return
             }
             guard menuBucket.consume(nowNs: now) else {
+                pendingMenuFlush = true
+                pendingMenuSnapshot = items
                 if lastMenuThrottleNoticeNs == 0 || now &- lastMenuThrottleNoticeNs >= PluginIPCLimits.ipcThrottleNoticeIntervalNs {
                     lastMenuThrottleNoticeNs = now
-                    writeLocked(.log(.init(level: "warn", message: "菜单更新过快，Helper 端已限流丢弃多余请求")))
+                    writeLocked(.log(.init(level: "warn", message: "菜单更新过快，Helper 端已限流，待令牌补充后补发最新快照")))
                 }
+                let waitSeconds = menuBucket.secondsUntilAvailable(nowNs: now)
+                scheduleMenuTrailingFlushLocked(after: waitSeconds)
                 return
             }
+            pendingMenuFlush = false
+            pendingMenuSnapshot = nil
+            pendingMenuFlushWork?.cancel()
+            pendingMenuFlushWork = nil
             lastSentMenuItems = items
         case .initialized(let payload):
             if payload.ok {
@@ -898,6 +920,46 @@ private final class PluginHostProcess: @unchecked Sendable {
         }
 
         writeLocked(event)
+    }
+
+    /// 必须在持有 `writeLock` 时调用：当菜单更新被限流后，待令牌补充完成即补发最新快照。
+    private func scheduleMenuTrailingFlushLocked(after waitSeconds: TimeInterval) {
+        guard pendingMenuFlushWork == nil else { return }
+        guard waitSeconds.isFinite else { return }
+        let delayMs = max(5, Int(ceil(waitSeconds * 1000.0)) + 5)
+        let work = DispatchWorkItem { [weak self] in
+            self?.flushPendingMenuIfNeeded()
+        }
+        pendingMenuFlushWork = work
+        jsQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+    }
+
+    private func flushPendingMenuIfNeeded() {
+        guard !isShutDown else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+
+        pendingMenuFlushWork = nil
+        guard pendingMenuFlush, let latestItems = pendingMenuSnapshot else {
+            pendingMenuFlush = false
+            pendingMenuSnapshot = nil
+            return
+        }
+        if lastSentMenuItems == latestItems {
+            pendingMenuFlush = false
+            pendingMenuSnapshot = nil
+            return
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard menuBucket.consume(nowNs: now) else {
+            let waitSeconds = menuBucket.secondsUntilAvailable(nowNs: now)
+            scheduleMenuTrailingFlushLocked(after: waitSeconds)
+            return
+        }
+        pendingMenuFlush = false
+        pendingMenuSnapshot = nil
+        lastSentMenuItems = latestItems
+        writeLocked(.menuUpdated(latestItems))
     }
 
     private func writeLocked(_ event: PluginHostEvent) {

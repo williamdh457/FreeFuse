@@ -136,6 +136,12 @@ public final class PlayerEngine: @unchecked Sendable {
     private var wantsPlay = true
     private var seekGeneration = 0
     private var lastDiscProgramGeneration: UInt64 = 0
+    private struct PendingDiscTrackSelection {
+        var generation: UInt64
+        var audio: Int?
+        var subtitle: Int??
+    }
+    private var pendingDiscTrackSelection: PendingDiscTrackSelection?
     private var bufferReloads = 0
     private var decoderPreference: DecoderPreference = .automatic
     private var fallbackReason: String?
@@ -221,12 +227,18 @@ public final class PlayerEngine: @unchecked Sendable {
             demuxer = d; info = d.info
             let menu = d.discMenu
             lastDiscProgramGeneration = menu?.programGeneration ?? 0
+            pendingDiscTrackSelection = nil
             stateLock.lock(); _discMenu = menu; stateLock.unlock()
             menu?.onProgramChange = { [weak self, weak menu] action in
                 self?.control.async { [weak self, weak menu] in
                     guard let self, let menu else { return }
                     self.handleDiscProgramChange(action, from: menu)
                 }
+            }
+            if let menu = menu as? (any DiscMenuController & ByteSource), menu.hasPendingProgramSwitch {
+                wantsPlay = req.autoplay
+                rebuildForDiscProgramSwitch(menu: menu)
+                return
             }
             let ctx = d.ctx!
             let v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
@@ -332,6 +344,7 @@ public final class PlayerEngine: @unchecked Sendable {
         audioRecoveryEpoch += 1; audioRecoveryWork?.cancel(); audioRecoveryWork = nil; audioNeedsReconfiguration = false
         seekGeneration += 1
         lastDiscProgramGeneration = 0
+        pendingDiscTrackSelection = nil
         isSeeking = false; bufferReloads = 0
         audioDemuxer?.stop(); audioDemuxer = nil; externalAudioURL = nil
         subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil
@@ -580,7 +593,15 @@ public final class PlayerEngine: @unchecked Sendable {
         let vEnd = systemVideo.map { $0.reachedEOF && clock.time >= $0.enqueuedUntil - 0.02 } ?? (videoDecoder == nil || presenter.reachedEOF)
         let aEnd = (audioDecoder == nil && passthrough == nil) || ((audioOutput?.reachedEOF ?? true) && clock.time >= (audioOutput?.enqueuedUntil ?? 0) - 0.02)
         if vEnd && aEnd && demuxer?.reachedEOF == true {
-            clock.pause(); setState(.ended); onEnded?()
+            clock.pause()
+            if let menu = discMenu {
+                menu.onPlaybackEnded()
+                if menu.hasPendingProgramSwitch {
+                    setState(.buffering)
+                    return
+                }
+            }
+            setState(.ended); onEnded?()
         }
     }
 
@@ -646,13 +667,32 @@ public final class PlayerEngine: @unchecked Sendable {
         switch action {
         case .selectAudio(let rawIndex, let generation):
             if generation < lastDiscProgramGeneration { return }
-            if let menu = discMenu, generation < menu.programGeneration { return }
+            if generation > lastDiscProgramGeneration {
+                if var pending = pendingDiscTrackSelection, pending.generation == generation {
+                    pending.audio = rawIndex
+                    pendingDiscTrackSelection = pending
+                } else if pendingDiscTrackSelection == nil || generation > pendingDiscTrackSelection!.generation {
+                    pendingDiscTrackSelection = PendingDiscTrackSelection(generation: generation, audio: rawIndex, subtitle: nil)
+                }
+                return
+            }
+            if generation < menu.programGeneration { return }
             if let resolved = resolveDiscAudioStreamIndex(rawIndex) {
                 _selectAudio(resolved)
             }
         case .selectSubtitle(let rawIndex, let generation):
             if generation < lastDiscProgramGeneration { return }
-            if let menu = discMenu, generation < menu.programGeneration { return }
+            if generation > lastDiscProgramGeneration {
+                let subValue: Int? = (rawIndex == 0xfff) ? nil : rawIndex
+                if var pending = pendingDiscTrackSelection, pending.generation == generation {
+                    pending.subtitle = .some(subValue)
+                    pendingDiscTrackSelection = pending
+                } else if pendingDiscTrackSelection == nil || generation > pendingDiscTrackSelection!.generation {
+                    pendingDiscTrackSelection = PendingDiscTrackSelection(generation: generation, audio: nil, subtitle: .some(subValue))
+                }
+                return
+            }
+            if generation < menu.programGeneration { return }
             guard let rawIndex, rawIndex != 0xfff else {
                 try? attachSubtitle(nil, refresh: true)
                 return
@@ -735,6 +775,7 @@ public final class PlayerEngine: @unchecked Sendable {
             videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
             tracks = PlayerTracks()
             menu.cancel()
+            pendingDiscTrackSelection = nil
             stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; stateLock.unlock()
             fallbackReason = "disc-menu-switch-fallback: \(error)"
             guard let req, !req.url.isEmpty else {
@@ -774,6 +815,19 @@ public final class PlayerEngine: @unchecked Sendable {
         var a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v >= 0 ? v : -1, nil, 0)
         if let langs = req?.preferredAudioLanguages,
            let lang = preferredAudio(d.info, langs) { a = Int32(lang) }
+        var appliedPendingTrackSelection: PendingDiscTrackSelection?
+        if let pending = pendingDiscTrackSelection {
+            if pending.generation == lastDiscProgramGeneration {
+                appliedPendingTrackSelection = pending
+                pendingDiscTrackSelection = nil
+            } else if pending.generation < lastDiscProgramGeneration {
+                pendingDiscTrackSelection = nil
+            }
+        }
+        if let rawAudio = appliedPendingTrackSelection?.audio,
+           let resolvedAudio = resolveDiscAudioStreamIndex(rawAudio) {
+            a = Int32(resolvedAudio)
+        }
         if v >= 0, !(d.info.streams[Int(v)].isAttachedPic) {
             tracks.video = Int(v)
             let st = d.info.streams[Int(v)]
@@ -806,6 +860,13 @@ public final class PlayerEngine: @unchecked Sendable {
             subtitles.storageSize = sz
             secondarySubtitles.storageSize = sz
             danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
+        }
+        if let pendingSub = appliedPendingTrackSelection?.subtitle {
+            if let rawSub = pendingSub, let resolvedSub = resolveDiscSubtitleStreamIndex(rawSub) {
+                try? attachSubtitle(.embedded(resolvedSub), refresh: false)
+            } else {
+                try? attachSubtitle(nil, refresh: false)
+            }
         }
         clock.setTime(0, running: false)
         wantsPlay = wasPlaying

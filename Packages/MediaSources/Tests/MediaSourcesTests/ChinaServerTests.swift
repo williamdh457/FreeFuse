@@ -697,4 +697,157 @@ struct ChinaServerTests {
         let decodedLegacy = try JSONDecoder().decode(ServerItem.self, from: Data(legacyJSON.utf8))
         #expect(decodedLegacy.versionsAuthoritative == true)
     }
+
+    @Test func zspaceUnknownHasMoreStringsAreNonAuthoritativeAndScanIsIsolatedFromConcurrentBrowse() async throws {
+        // 1) Unknown string for has_more must parse as nil (never false), so paging continues and stays non-authoritative.
+        let unknownHasMorePages = Locked<[Int]>([])
+        let unknownHasMoreSession = ChinaServerStub.session { req in
+            let path = req.url!.path
+            if path == "/zspace/api/movie/list" {
+                let bodyData: Data? = req.httpBody ?? req.httpBodyStream.map { stream in
+                    stream.open(); defer { stream.close() }
+                    var data = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        data.append(buf, count: n)
+                    }
+                    return data
+                }
+                let body = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                let page = body["page"] as? Int ?? 1
+                unknownHasMorePages.update { $0.append(page) }
+                switch page {
+                case 1:
+                    return (200, #"{"code":0,"data":{"has_more":"unknown","list":[{"id":"m1","title":"M1","type":"movie"}]}}"#)
+                case 2:
+                    return (200, #"{"code":0,"data":{"hasMore":"maybe","list":[{"id":"m2","title":"M2","type":"movie"}]}}"#)
+                default:
+                    return (200, #"{"code":0,"data":{"has_more":"","list":[]}}"#)
+                }
+            }
+            if path == "/zspace/api/movie/detail" {
+                let q = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "id" }?.value
+                switch q {
+                case "unknown-ver":
+                    return (200, #"{"code":0,"data":{"id":"unknown-ver","title":"U","type":"movie","versions_has_more":"maybe","files":[{"id":"f1"}]}}"#)
+                case "explicit-false-ver":
+                    return (200, #"{"code":0,"data":{"id":"explicit-false-ver","title":"E","type":"movie","versions_has_more":"false","files":[{"id":"f1"}]}}"#)
+                default:
+                    return (200, #"{"code":0,"data":{"id":"unknown-ver2","title":"U2","type":"movie","versionsHasMore":"unknown","files":[{"id":"f1"}]}}"#)
+                }
+            }
+            return (404, "{}")
+        }
+        let zsUnknown = try ZSpaceClient(serverURL: URL(string: "https://zspace.local:5055")!, username: "u", accessToken: "t", session: unknownHasMoreSession)
+        let lib = ServerLibraryInfo(id: "zlib1", name: "Movies", kind: .movies)
+        let up1 = try await zsUnknown.itemsPage(in: lib, offset: 0, limit: 10)
+        #expect(!up1.isComplete && !up1.authoritativeComplete && up1.items.map(\.id) == ["m1"])
+        let up2 = try await zsUnknown.itemsPage(in: lib, offset: try #require(up1.nextOffset), limit: 10)
+        #expect(!up2.isComplete && !up2.authoritativeComplete && up2.items.map(\.id) == ["m2"])
+        let up3 = try await zsUnknown.itemsPage(in: lib, offset: try #require(up2.nextOffset), limit: 10)
+        #expect(up3.isComplete && !up3.authoritativeComplete && up3.items.isEmpty)
+        #expect(unknownHasMorePages.get() == [1, 2, 3])
+
+        // Unknown versions_has_more string must parse as nil -> versionsAuthoritative == false.
+        #expect(try await zsUnknown.item(id: "unknown-ver").versionsAuthoritative == false)
+        #expect(try await zsUnknown.item(id: "unknown-ver2").versionsAuthoritative == false)
+        #expect(try await zsUnknown.item(id: "explicit-false-ver").versionsAuthoritative == true)
+        unknownHasMoreSession.invalidateAndCancel()
+
+        // 2) Concurrent direct browsing (list/items) and parallel scan must not reset or pollute an in-progress scan's seen-ID accumulator.
+        let isolatedSession = ChinaServerStub.session { req in
+            if req.url!.path == "/zspace/api/movie/list" {
+                let bodyData: Data? = req.httpBody ?? req.httpBodyStream.map { stream in
+                    stream.open(); defer { stream.close() }
+                    var data = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        data.append(buf, count: n)
+                    }
+                    return data
+                }
+                let body = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                let page = body["page"] as? Int ?? 1
+                let pageSize = body["pageSize"] as? Int ?? 10
+                if pageSize >= 500 {
+                    // Direct browse returns a different view (e.g. only 1 item or extra items).
+                    return (200, #"{"code":0,"data":{"total":4,"list":[{"id":"browse-extra-1","title":"B1","type":"movie"},{"id":"browse-extra-2","title":"B2","type":"movie"},{"id":"browse-extra-3","title":"B3","type":"movie"}]}}"#)
+                }
+                switch page {
+                case 1:
+                    return (200, #"{"code":0,"data":{"total":4,"list":[{"id":"m1","title":"M1","type":"movie"},{"id":"m2","title":"M2","type":"movie"}]}}"#)
+                case 2:
+                    return (200, #"{"code":0,"data":{"total":4,"list":[{"id":"m3","title":"M3","type":"movie"},{"id":"m4","title":"M4","type":"movie"}]}}"#)
+                default:
+                    return (200, #"{"code":0,"data":{"total":4,"list":[]}}"#)
+                }
+            }
+            return (404, "{}")
+        }
+        let zsIso = try ZSpaceClient(serverURL: URL(string: "https://zspace.local:5055")!, username: "u", accessToken: "t", session: isolatedSession)
+
+        // Start scan A (page 1 -> m1, m2; total=4 -> not complete yet).
+        let scanAPage1 = try await zsIso.itemsPage(in: lib, offset: 0, limit: 2)
+        #expect(!scanAPage1.isComplete && scanAPage1.items.map(\.id) == ["m1", "m2"])
+        let scanANext = try #require(scanAPage1.nextOffset)
+
+        // Interleave direct browse (`list` & `items`) AND a second scan B starting at offset 0 for the SAME library.
+        let browsedEntries = try await zsIso.list(path: "/zlib1")
+        #expect(browsedEntries.count == 3)
+        let scanBPage1 = try await zsIso.itemsPage(in: lib, offset: 0, limit: 2)
+        #expect(!scanBPage1.isComplete && scanBPage1.items.map(\.id) == ["m1", "m2"])
+
+        // Continue scan A (page 2 -> m3, m4): must still see m1, m2 from its own accumulator -> 4 == total -> authoritativeComplete!
+        let scanAPage2 = try await zsIso.itemsPage(in: lib, offset: scanANext, limit: 2)
+        #expect(scanAPage2.isComplete && scanAPage2.authoritativeComplete && scanAPage2.items.map(\.id) == ["m3", "m4"])
+
+        // Continue scan B independently: also reaches 4 == total -> authoritativeComplete!
+        let scanBPage2 = try await zsIso.itemsPage(in: lib, offset: try #require(scanBPage1.nextOffset), limit: 2)
+        #expect(scanBPage2.isComplete && scanBPage2.authoritativeComplete && scanBPage2.items.map(\.id) == ["m3", "m4"])
+        isolatedSession.invalidateAndCancel()
+    }
+
+    @Test func sourceRegistryUsesFlockAndDoesNotCommitTombstoneBeforeLock() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("sources.json")
+        let lockURL = dir.appendingPathComponent(".sources.lock")
+        let keys = KeychainStore(service: "test.freefuse.registry.flock.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        // 1) Two registry instances sharing sources.json mutate concurrently without losing writes.
+        let regA = SourceRegistry(fileURL: fileURL, keychain: keys)
+        let regB = SourceRegistry(fileURL: fileURL, keychain: keys)
+        let cfgA = SourceConfiguration.fnos(URL(string: "https://nas-a.local:5666")!, username: "alice")
+        let cfgB = SourceConfiguration.zspace(URL(string: "https://nas-b.local:5055")!, username: "bob")
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await regA.add(cfgA, password: "pwA") }
+            group.addTask { try await regB.add(cfgB, password: "pwB") }
+            try await group.waitForAll()
+        }
+        #expect(FileManager.default.fileExists(atPath: lockURL.path))
+        try await regA.reload()
+        #expect(await regA.configuration(id: cfgA.id) != nil)
+        #expect(await regA.configuration(id: cfgB.id) != nil)
+
+        // 2) If acquiring .sources.lock fails, remove() must NOT write tombstone or delete Keychain secrets.
+        let revBefore = try #require(try keys.configRevision(for: cfgA.id))
+        try keys.setSession(
+            KeychainStore.ServerSession(token: "keep-me", userID: "u1", origin: "https://nas-a.local:5666", username: "alice", configRevision: revBefore),
+            for: cfgA.id
+        )
+        try FileManager.default.removeItem(at: lockURL)
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
+
+        await #expect(throws: (any Error).self) {
+            try await regA.remove(id: cfgA.id)
+        }
+        #expect(try keys.configRevision(for: cfgA.id) == revBefore)
+        #expect(try keys.password(for: cfgA.id) == "pwA")
+        #expect(try keys.session(for: cfgA.id)?.token == "keep-me")
+        #expect(await regA.configuration(id: cfgA.id) != nil)
+    }
 }

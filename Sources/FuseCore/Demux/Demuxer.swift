@@ -45,6 +45,7 @@ public final class Demuxer: @unchecked Sendable {
     private var interruptFlag = false
     private var probeDeadline: TimeInterval = 0
     private var probeTimedOut = false
+    private var probeFinished = false
     public var maxBufferSeconds: Double = 12
     public var maxBufferBytes = 192 * 1024 * 1024
     private var storedEOF = false
@@ -117,7 +118,7 @@ public final class Demuxer: @unchecked Sendable {
             me.lock.lock()
             let interrupted = me.interruptFlag
             let deadline = me.probeDeadline
-            let timedOut = deadline > 0 && ProcessInfo.processInfo.systemUptime >= deadline
+            let timedOut = !me.probeFinished && deadline > 0 && ProcessInfo.processInfo.systemUptime >= deadline
             if timedOut {
                 me.probeTimedOut = true
             }
@@ -183,26 +184,24 @@ public final class Demuxer: @unchecked Sendable {
             lock.lock()
             probeDeadline = ProcessInfo.processInfo.systemUptime + timeout
             probeTimedOut = false
+            probeFinished = false
             lock.unlock()
             let work = DispatchWorkItem { [weak self, weak di] in
                 guard let self else { return }
                 self.lock.lock()
-                let stillProbing = self.probeDeadline > 0
-                if stillProbing {
-                    self.probeTimedOut = true
-                }
-                self.lock.unlock()
-                if stillProbing {
-                    di?.interruptForProbeTimeout()
-                }
+                defer { self.lock.unlock() }
+                guard !self.probeFinished, self.probeDeadline > 0 else { return }
+                self.probeTimedOut = true
+                di?.interruptForProbeTimeout()
             }
             probeWatchdog = work
             DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: work)
         }
         defer {
-            probeWatchdog?.cancel()
             lock.lock()
+            probeFinished = true
             probeDeadline = 0
+            probeWatchdog?.cancel()
             lock.unlock()
         }
 
@@ -219,11 +218,13 @@ public final class Demuxer: @unchecked Sendable {
         }
 
         let findResult = avformat_find_stream_info(fmt, nil)
-        probeWatchdog?.cancel()
+        var timedOut = false
+        var shouldThrowTimeout = false
         lock.lock()
+        probeFinished = true
         probeDeadline = 0
-        let timedOut = probeTimedOut
-        lock.unlock()
+        probeWatchdog?.cancel()
+        timedOut = probeTimedOut
         if timedOut, let f = fmt {
             let hasVideo = (0..<Int(f.pointee.nb_streams)).contains { i in
                 f.pointee.streams[i]?.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO
@@ -236,9 +237,13 @@ public final class Demuxer: @unchecked Sendable {
                 }
                 discMenu?.resumeAfterProbeTimeout()
             } else {
-                throw FFError(code: ff_averror(ETIMEDOUT), context: "interactive disc probe timed out")
+                shouldThrowTimeout = true
             }
-        } else if findResult < 0 {
+        }
+        lock.unlock()
+        if shouldThrowTimeout {
+            throw FFError(code: ff_averror(ETIMEDOUT), context: "interactive disc probe timed out")
+        } else if !timedOut, findResult < 0 {
             try check(findResult, "find_stream_info")
         }
         ctx = fmt

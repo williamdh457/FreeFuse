@@ -911,10 +911,66 @@ final class PluginManager: ObservableObject {
             return
         }
 
-        // 3. 按会话限流，阻断高频异步事件回路
+        // 3. 按 sessionID / windowID 路由，先校验 playbackEpoch，再按同代次动作去重，
+        //    最后仅对放行的播放控制计入 3 秒滑动窗口熔断器（避免过期 epoch 或重复指令误触熔断）
         let sessionKey = payload.sessionID?.uuidString ?? (payload.windowID.map { "win:\($0)" } ?? "unbound")
         let now = DispatchTime.now().uptimeNanoseconds
+        let resolvedTarget = resolveTargetSession(sessionID: payload.sessionID, windowID: payload.windowID)
+        let dedupKey = "\(pluginID)|\(sessionKey)|\(payload.playbackEpoch?.uuidString ?? "none")|\(payload.action.throttleKind)"
+        let dispatchDecision = runtime.evaluateControlDispatch(
+            action: payload.action,
+            commandEpoch: payload.playbackEpoch,
+            activeSessionEpoch: resolvedTarget?.playbackEpoch,
+            dedupKey: dedupKey,
+            dedupWindowNs: Self.controlDedupWindowNs,
+            lastActionUptimeByKey: &lastControlUptimeByKey,
+            nowNs: now
+        )
+        switch dispatchDecision {
+        case .allow:
+            break
+        case .rejectEpoch(.rejectMissingEpoch):
+            appendLog(
+                pluginID: pluginID,
+                level: "warn",
+                message: "拒绝缺少播放代次（playbackEpoch）的控制命令：\(payload.action.throttleKind)"
+            )
+            return
+        case .rejectEpoch(.rejectSessionNotFound):
+            appendLog(
+                pluginID: pluginID,
+                level: "warn",
+                message: "拒绝已关闭或无效会话的控制命令：\(payload.action.throttleKind)"
+            )
+            return
+        case .rejectEpoch(.rejectStaleEpoch(let expected, let actual)):
+            appendLog(
+                pluginID: pluginID,
+                level: "warn",
+                message: "拒绝旧影片代次控制命令（\(payload.action.throttleKind)）：commandEpoch=\(actual.uuidString) != activeEpoch=\(expected.uuidString)"
+            )
+            return
+        case .rejectEpoch(.allow):
+            break
+        case .deduplicated:
+            return
+        case .circuitTripped:
+            appendLog(
+                pluginID: pluginID,
+                instanceID: instanceID,
+                level: "error",
+                message: "检测到跨事件播放控制回路（3 秒内超过 \(PluginIPCLimits.crossEventLoopMaxControls) 次 \(payload.action.throttleKind)/播放控制），已自动熔断并停用插件"
+            )
+            runtime.forceKill(reason: .runawayEventLoop)
+            disableTimedOutPlugin(pluginID, instanceID: instanceID, error: PluginRuntimeError.runawayEventLoop)
+            return
+        }
 
+        guard let player = resolvedTarget?.player else {
+            return
+        }
+
+        // 4. 按会话高频限流，阻断高频异步事件回路
         let burstKey = "\(pluginID)|\(sessionKey)"
         var timestamps = controlBurstWindowByPluginSession[burstKey] ?? []
         timestamps.removeAll { now &- $0 > Self.controlBurstWindowNs }
@@ -926,51 +982,6 @@ final class PluginManager: ObservableObject {
             disableTimedOutPlugin(pluginID, instanceID: instanceID, error: PluginRuntimeError.runawayEventLoop)
             return
         }
-
-        // 4. 按 sessionID / windowID 路由并严格核验 playbackEpoch 与目标当前活跃代次一致（绝不盲取全局 activePlayer）
-        let resolvedTarget = resolveTargetSession(sessionID: payload.sessionID, windowID: payload.windowID)
-        let epochDecision = PluginPlaybackSessionGate.validate(
-            commandEpoch: payload.playbackEpoch,
-            activeSessionEpoch: resolvedTarget?.playbackEpoch
-        )
-        switch epochDecision {
-        case .allow:
-            break
-        case .rejectMissingEpoch:
-            appendLog(
-                pluginID: pluginID,
-                level: "warn",
-                message: "拒绝缺少播放代次（playbackEpoch）的控制命令：\(payload.action.throttleKind)"
-            )
-            return
-        case .rejectSessionNotFound:
-            appendLog(
-                pluginID: pluginID,
-                level: "warn",
-                message: "拒绝已关闭或无效会话的控制命令：\(payload.action.throttleKind)"
-            )
-            return
-        case .rejectStaleEpoch(let expected, let actual):
-            appendLog(
-                pluginID: pluginID,
-                level: "warn",
-                message: "拒绝旧影片代次控制命令（\(payload.action.throttleKind)）：commandEpoch=\(actual.uuidString) != activeEpoch=\(expected.uuidString)"
-            )
-            return
-        }
-
-        guard let player = resolvedTarget?.player else {
-            return
-        }
-
-        // 5. 同代次内按动作类别去重
-        let dedupKey = "\(pluginID)|\(sessionKey)|\(payload.playbackEpoch?.uuidString ?? "none")|\(payload.action.throttleKind)"
-        if payload.action.throttleKind != "showOSD",
-           let last = lastControlUptimeByKey[dedupKey],
-           now &- last < Self.controlDedupWindowNs {
-            return
-        }
-        lastControlUptimeByKey[dedupKey] = now
 
         switch payload.action {
         case .playPause:

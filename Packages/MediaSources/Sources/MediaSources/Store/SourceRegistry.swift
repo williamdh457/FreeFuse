@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Persisted description of a source. **Never contains secrets** – passwords and tokens live in the
@@ -144,10 +145,33 @@ public actor SourceRegistry {
         return try dec.decode(FileFormat.self, from: data).sources
     }
 
+    private var lockFileURL: URL {
+        fileURL.deletingLastPathComponent().appendingPathComponent(".sources.lock")
+    }
+
+    private func withFileLock<T>(exclusive: Bool = true, _ body: () throws -> T) throws -> T {
+        let dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { close(fd) }
+        let operation = exclusive ? LOCK_EX : LOCK_SH
+        while flock(fd, operation) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try body()
+    }
+
     /// Re-read from disk (e.g. after another process changed it).
     public func reload() throws {
-        configurations = try Self.read(fileURL)
-        live.removeAll()
+        try withFileLock(exclusive: false) {
+            configurations = try Self.read(fileURL)
+            live.removeAll()
+        }
     }
 
     private func save(_ list: [SourceConfiguration]? = nil) throws {
@@ -168,9 +192,53 @@ public actor SourceRegistry {
 
     /// Add a source. `password` (SMB/WebDAV/Jellyfin) or `token` (Plex) goes to the Keychain.
     public func add(_ config: SourceConfiguration, password: String? = nil, token: String? = nil) throws {
-        try validate(config)
-        var stored = config
-        if let existing = configuration(id: config.id) {
+        try validate(config, against: [])
+        try withFileLock {
+            var current = try Self.read(fileURL)
+            try validate(config, against: current)
+            var stored = config
+            if let existing = current.first(where: { $0.id == config.id }) {
+                let bindingChanged = Self.originChanged(existing.url, config.url) || existing.username != config.username
+                let changed = password != nil || token != nil || bindingChanged
+                if changed {
+                    let nextRev = max(existing.configRevision ?? 0, config.configRevision ?? 0, (try? keychain.configRevision(for: config.id)) ?? 0) + 1
+                    stored.configRevision = nextRev
+                    try keychain.setConfigRevision(nextRev, for: config.id)
+                    try keychain.delete(.session, for: config.id)
+                } else {
+                    stored.configRevision = max(existing.configRevision ?? 1, config.configRevision ?? 1)
+                }
+                if bindingChanged {
+                    if password == nil { try keychain.delete(.password, for: config.id) }
+                    if token == nil { try keychain.delete(.plexToken, for: config.id) }
+                }
+            } else {
+                let storedRev = (try? keychain.configRevision(for: config.id)) ?? 0
+                let initialRev = max(1, config.configRevision ?? 1, storedRev > 0 ? storedRev + 1 : 1)
+                stored.configRevision = initialRev
+                try keychain.setConfigRevision(initialRev, for: config.id)
+            }
+            if let password { try keychain.setPassword(password, for: config.id) }
+            if let token { try keychain.setString(token, .plexToken, for: config.id) }
+            current.removeAll { $0.id == config.id }
+            current.append(stored)
+            try save(current)
+            configurations = current
+            live[config.id] = nil
+        }
+    }
+
+    /// Update the stored config; pass a password/token only to change it.
+    public func update(_ config: SourceConfiguration, password: String? = nil, token: String? = nil) throws {
+        try validate(config, against: [])
+        try withFileLock {
+            var current = try Self.read(fileURL)
+            guard let i = current.firstIndex(where: { $0.id == config.id }) else {
+                throw MediaSourceError.notFound(config.id.uuidString)
+            }
+            try validate(config, against: current)
+            var stored = config
+            let existing = current[i]
             let bindingChanged = Self.originChanged(existing.url, config.url) || existing.username != config.username
             let changed = password != nil || token != nil || bindingChanged
             if changed {
@@ -185,80 +253,52 @@ public actor SourceRegistry {
                 if password == nil { try keychain.delete(.password, for: config.id) }
                 if token == nil { try keychain.delete(.plexToken, for: config.id) }
             }
-        } else {
-            let storedRev = (try? keychain.configRevision(for: config.id)) ?? 0
-            let initialRev = max(1, config.configRevision ?? 1, storedRev > 0 ? storedRev + 1 : 1)
-            stored.configRevision = initialRev
-            try keychain.setConfigRevision(initialRev, for: config.id)
+            if let password { try keychain.setPassword(password, for: config.id) }
+            if let token { try keychain.setString(token, .plexToken, for: config.id) }
+            current[i] = stored
+            try save(current)
+            configurations = current
+            live[config.id] = nil
         }
-        if let password { try keychain.setPassword(password, for: config.id) }
-        if let token { try keychain.setString(token, .plexToken, for: config.id) }
-        configurations.removeAll { $0.id == config.id }
-        configurations.append(stored)
-        live[config.id] = nil
-        try save()
-    }
-
-    /// Update the stored config; pass a password/token only to change it.
-    public func update(_ config: SourceConfiguration, password: String? = nil, token: String? = nil) throws {
-        try validate(config)
-        guard let i = configurations.firstIndex(where: { $0.id == config.id }) else {
-            throw MediaSourceError.notFound(config.id.uuidString)
-        }
-        var stored = config
-        let existing = configurations[i]
-        let bindingChanged = Self.originChanged(existing.url, config.url) || existing.username != config.username
-        let changed = password != nil || token != nil || bindingChanged
-        if changed {
-            let nextRev = max(existing.configRevision ?? 0, config.configRevision ?? 0, (try? keychain.configRevision(for: config.id)) ?? 0) + 1
-            stored.configRevision = nextRev
-            try keychain.setConfigRevision(nextRev, for: config.id)
-            try keychain.delete(.session, for: config.id)
-        } else {
-            stored.configRevision = max(existing.configRevision ?? 1, config.configRevision ?? 1)
-        }
-        if bindingChanged {
-            if password == nil { try keychain.delete(.password, for: config.id) }
-            if token == nil { try keychain.delete(.plexToken, for: config.id) }
-        }
-        if let password { try keychain.setPassword(password, for: config.id) }
-        if let token { try keychain.setString(token, .plexToken, for: config.id) }
-        configurations[i] = stored
-        live[config.id] = nil
-        try save()
     }
 
     /// Remove the config and every secret Keychain item for it, while preserving an incremented
     /// `configRevision` tombstone so any in-flight login cannot write back a stale `.session`.
     public func remove(id: UUID) async throws {
         if let smb = live[id] as? SMBSource { try? await smb.unmount() }
-        let existingRev = configuration(id: id)?.configRevision ?? 0
-        let storedRev = try keychain.configRevision(for: id) ?? 0
-        let tombstoneRev = max(existingRev, storedRev) + 1
-        // 1) Write incremented configRevision tombstone first to close any concurrent login writeback window.
-        try keychain.setConfigRevision(tombstoneRev, for: id)
-        // 2) Delete all secret Keychain items (.session, .password, .plexToken, .oauthToken, .cloudCredential).
-        for key in KeychainStore.Key.allCases where key != .configRevision {
-            try keychain.delete(key, for: id)
+        try withFileLock {
+            let diskConfigs = (try? Self.read(fileURL)) ?? configurations
+            let existingRev = diskConfigs.first(where: { $0.id == id })?.configRevision
+                ?? configurations.first(where: { $0.id == id })?.configRevision ?? 0
+            let storedRev = try keychain.configRevision(for: id) ?? 0
+            let tombstoneRev = max(existingRev, storedRev) + 1
+            // 1) Write incremented configRevision tombstone first (under file lock) to close any concurrent login writeback window.
+            try keychain.setConfigRevision(tombstoneRev, for: id)
+            // 2) Delete all secret Keychain items (.session, .password, .plexToken, .oauthToken, .cloudCredential).
+            for key in KeychainStore.Key.allCases where key != .configRevision {
+                try keychain.delete(key, for: id)
+            }
+            // 3) Persist updated configurations before mutating in-memory state so a save failure leaves memory intact.
+            let updated = diskConfigs.filter { $0.id != id }
+            try save(updated)
+            configurations = updated
+            live[id] = nil
         }
-        // 3) Persist updated configurations before mutating in-memory state so a save failure leaves memory intact.
-        let updated = configurations.filter { $0.id != id }
-        try save(updated)
-        configurations = updated
-        live[id] = nil
     }
 
     public func move(fromOffsets: IndexSet, toOffset: Int) throws {
-        let moving = fromOffsets.map { configurations[$0] }
-        var rest = configurations.enumerated().filter { !fromOffsets.contains($0.offset) }.map(\.element)
-        let insertAt = toOffset - fromOffsets.filter { $0 < toOffset }.count
-        rest.insert(contentsOf: moving, at: max(0, min(insertAt, rest.count)))
-        configurations = rest
-        try save()
+        try withFileLock {
+            let moving = fromOffsets.map { configurations[$0] }
+            var rest = configurations.enumerated().filter { !fromOffsets.contains($0.offset) }.map(\.element)
+            let insertAt = toOffset - fromOffsets.filter { $0 < toOffset }.count
+            rest.insert(contentsOf: moving, at: max(0, min(insertAt, rest.count)))
+            try save(rest)
+            configurations = rest
+        }
     }
 
-    private func validate(_ config: SourceConfiguration) throws {
-        if let existing = configuration(id: config.id),
+    private func validate(_ config: SourceConfiguration, against list: [SourceConfiguration]) throws {
+        if let existing = list.first(where: { $0.id == config.id }),
            existing.kind != config.kind || existing.cloudProvider != config.cloudProvider {
             throw MediaSourceError.invalidConfiguration("A different source type/provider requires a new source id")
         }

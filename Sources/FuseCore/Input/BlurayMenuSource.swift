@@ -96,6 +96,12 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
         return _programGeneration
     }
 
+    public var hasPendingProgramSwitch: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return awaitingProgramSwitch || pendingProgramHandoff
+    }
+
     public var onProgramChange: ((DiscNavigationAction) -> Void)? {
         get {
             stateLock.lock()

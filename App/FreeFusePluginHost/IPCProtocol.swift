@@ -65,6 +65,25 @@ struct PluginIPCTokenBucket: Sendable {
         tokens -= cost
         return true
     }
+
+    /// 返回距离令牌补充至满足 `cost` 所需的等待时间（秒）；若当前已足够则返回 0。
+    mutating func secondsUntilAvailable(
+        cost: Double = 1.0,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> TimeInterval {
+        if nowNs > lastRefillNs {
+            let elapsedSec = Double(nowNs - lastRefillNs) / 1_000_000_000.0
+            tokens = min(capacity, tokens + elapsedSec * refillPerSecond)
+            lastRefillNs = nowNs
+        }
+        if tokens >= cost {
+            return 0
+        }
+        guard refillPerSecond > 0 else {
+            return .infinity
+        }
+        return (cost - tokens) / refillPerSecond
+    }
 }
 
 /// 播放代次校验结果（宿主消费插件控制命令前必须通过）。
@@ -146,6 +165,48 @@ struct PluginControlLoopBreaker: Sendable {
     }
 }
 
+/// 播放控制命令门控决策（先校验 session/epoch，再去重，最后仅对放行的播放控制计入 3 秒熔断器）。
+enum PluginControlDispatchDecision: Equatable, Sendable {
+    case allow
+    case rejectEpoch(PluginControlEpochDecision)
+    case deduplicated
+    case circuitTripped
+}
+
+/// 播放控制门控（供 `PluginManager`/`PluginRuntime` 与沙盒测试共享）。
+/// 保证过期 epoch 的被拒绝指令与去重丢弃的指令绝不计入 3 秒滑动窗口熔断器。
+enum PluginControlDispatchGate {
+    static func evaluate(
+        action: PluginControlAction,
+        commandEpoch: UUID?,
+        activeSessionEpoch: UUID?,
+        dedupKey: String,
+        dedupWindowNs: UInt64,
+        lastActionUptimeByKey: inout [String: UInt64],
+        loopBreaker: inout PluginControlLoopBreaker,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> PluginControlDispatchDecision {
+        let epochDecision = PluginPlaybackSessionGate.validate(
+            commandEpoch: commandEpoch,
+            activeSessionEpoch: activeSessionEpoch
+        )
+        guard epochDecision == .allow else {
+            return .rejectEpoch(epochDecision)
+        }
+        if action.throttleKind != "showOSD",
+           let last = lastActionUptimeByKey[dedupKey],
+           nowNs >= last,
+           nowNs &- last < dedupWindowNs {
+            return .deduplicated
+        }
+        lastActionUptimeByKey[dedupKey] = nowNs
+        if action.isPlaybackControl, loopBreaker.recordAndCheckTripped(nowNs: nowNs) {
+            return .circuitTripped
+        }
+        return .allow
+    }
+}
+
 /// 插件实例日志隔离校验（供 `PluginManager.appendLog(pluginID:instanceID:...)` 与沙盒测试共享）。
 enum PluginInstanceLogGate {
     static func shouldAccept(
@@ -185,7 +246,7 @@ final class PluginProcessExitFlag: @unchecked Sendable {
     }
 }
 
-/// 安全的子进程终止与延迟强杀：在锁保护下联合检查 `!exitFlag.hasExited && proc.isRunning` 与 `waitpid(..., WNOHANG) == 0`，绝不使用 `kill(pid, 0)`。
+/// 安全的子进程终止与延迟强杀：在锁保护下联合检查 `!exitFlag.hasExited && proc.isRunning`，绝不使用 `kill(pid, 0)` 或原始 `waitpid`。
 enum PluginProcessTermination {
     static func terminateAndForceKill(
         _ proc: Process,
@@ -208,8 +269,6 @@ enum PluginProcessTermination {
                 guard proc.isRunning else { return }
                 let currentPID = proc.processIdentifier
                 guard currentPID > 0, currentPID == pid else { return }
-                var status: Int32 = 0
-                guard Darwin.waitpid(currentPID, &status, WNOHANG) == 0 else { return }
                 _ = killHandler(currentPID, SIGKILL)
             }
         }

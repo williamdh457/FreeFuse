@@ -1011,6 +1011,146 @@ final class PluginSandboxTests: XCTestCase {
         XCTAssertEqual(titles, ["Burst 15"], "合并后应保留最新一次菜单快照")
     }
 
+    // MARK: - 13. Menu Throttling Trailing Flush Delivers Latest Snapshot
+
+    func testHelperMenuThrottlingTrailingFlushDeliversLatestSnapshot() throws {
+        let helperURL = try ensureProductionHelperBinary()
+
+        // 每 60ms 修改一次菜单，连续 18 次后停止（约 1.08 秒）：
+        // 超过 menuIPCMaxBurst=10 + 窗口内补充令牌（5/s），必然触发令牌桶限流，
+        // 并验证限流后 trailing flush 会在令牌补充后补发最终快照 ["Step 18"]。
+        let script = """
+        var step = 0;
+        var timer = setInterval(function() {
+          step += 1;
+          ff.menu.clearItems();
+          ff.menu.addItem("step-" + step, "Step " + step, function() {});
+          if (step >= 18) {
+            clearInterval(timer);
+          }
+        }, 60);
+        """
+
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.environment = [:]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let lock = NSLock()
+        var menuEvents: [[String]] = []
+        var logMessages: [String] = []
+        var buffer = Data()
+        let finalSem = DispatchSemaphore(value: 0)
+        var signaled = false
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            lock.lock()
+            buffer.append(chunk)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<nl)
+                buffer.removeSubrange(0...nl)
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { continue }
+                if let menuWrap = obj["menuUpdated"] as? [String: Any],
+                   let items = menuWrap["_0"] as? [[String: Any]] {
+                    let titles = items.compactMap { $0["title"] as? String }
+                    menuEvents.append(titles)
+                    if titles == ["Step 18"] && !signaled {
+                        signaled = true
+                        finalSem.signal()
+                    }
+                } else if let logWrap = obj["log"] as? [String: Any],
+                          let payload = logWrap["_0"] as? [String: Any],
+                          let msg = payload["message"] as? String {
+                    logMessages.append(msg)
+                }
+            }
+            lock.unlock()
+        }
+
+        try proc.run()
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            if proc.isRunning {
+                proc.terminate()
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+        }
+
+        let initJSON: [String: Any] = [
+            "initialize": [
+                "_0": [
+                    "pluginID": "menu-trailing-flush",
+                    "instanceID": UUID().uuidString,
+                    "entryName": "main.js",
+                    "scriptBase64": Data(script.utf8).base64EncodedString(),
+                    "approvedPermissions": ["ui"],
+                    "initialSnapshot": [
+                        "isPlaying": false,
+                        "position": 0,
+                        "duration": 0,
+                        "rate": 1,
+                        "volume": 1,
+                        "title": "",
+                        "audioTracks": [],
+                        "subtitleTracks": []
+                    ],
+                    "initialPreferences": [:]
+                ]
+            ]
+        ]
+        var line = try JSONSerialization.data(withJSONObject: initJSON)
+        line.append(0x0A)
+        try inPipe.fileHandleForWriting.write(contentsOf: line)
+
+        XCTAssertEqual(finalSem.wait(timeout: .now() + 5), .success, "菜单更新被令牌桶限流后，trailing flush 必须在令牌补充后补发最终快照 Step 18")
+
+        lock.lock()
+        let capturedMenus = menuEvents
+        let capturedLogs = logMessages
+        lock.unlock()
+
+        XCTAssertTrue(
+            capturedLogs.contains(where: { $0.contains("菜单更新过快") }),
+            "高频菜单更新应触发令牌桶限流告警，实际日志：\(capturedLogs)"
+        )
+        XCTAssertLessThan(capturedMenus.count, 18, "18 次高频菜单更新应被限流压缩，实际收到 \(capturedMenus.count) 次")
+        XCTAssertEqual(capturedMenus.last, ["Step 18"], "trailing flush 补发的最终菜单快照必须为 Step 18，实际：\(capturedMenus.last ?? [])")
+    }
+
+    // MARK: - 14. Rejected Stale Epoch & Deduplicated Commands Do Not Trip 3s Circuit Breaker
+
+    func testRejectedStaleEpochCommandsDoNotTripCircuitBreaker() throws {
+        let gateHarnessURL = try ensureIPCGuardHarnessBinary()
+        let out = try runHarness(gateHarnessURL, args: ["dispatch-gate-stale-epoch"])
+        struct StaleEpochBreakerReport: Codable {
+            let staleRejectedCount: Int
+            let missingRejectedCount: Int
+            let dedupCount: Int
+            let validFiveAllowed: [Bool]
+            let sixthValidTripped: Bool
+        }
+        let report = try JSONDecoder().decode(StaleEpochBreakerReport.self, from: out)
+        XCTAssertEqual(report.staleRejectedCount, 10, "10 条过期 epoch 控制指令应全部被拒绝而不触发熔断")
+        XCTAssertEqual(report.missingRejectedCount, 10, "10 条缺失 epoch 控制指令应全部被拒绝而不触发熔断")
+        XCTAssertEqual(report.dedupCount, 8, "同代次 100ms 去重窗口内的 8 条重复 seek 应被去重而不计入熔断")
+        XCTAssertEqual(report.validFiveAllowed, [true, true, true, true, true], "被拒过期指令与去重指令绝不得消耗 3 秒熔断配额，前 5 条有效指令均应放行")
+        XCTAssertTrue(report.sixthValidTripped, "3 秒窗口内第 6 条有效播放控制指令应准确触发熔断")
+    }
+
     // MARK: - Test Helpers
 
     private static var compiledIPCGuardHarnessURL: URL?
@@ -1177,6 +1317,130 @@ final class PluginSandboxTests: XCTestCase {
                 senderInstanceID: senderID
             )
             print(accepted ? "accept" : "reject")
+
+        case "dispatch-gate-stale-epoch":
+            let epochOld = UUID()
+            let epochCurrent = UUID()
+            var breaker = PluginControlLoopBreaker()
+            var dedupMap: [String: UInt64] = [:]
+            let dedupWindowNs: UInt64 = 100_000_000
+            var nowNs: UInt64 = 10_000_000_000
+
+            var staleRejectedCount = 0
+            for _ in 0..<10 {
+                let d = PluginControlDispatchGate.evaluate(
+                    action: .seek(seconds: 10),
+                    commandEpoch: epochOld,
+                    activeSessionEpoch: epochCurrent,
+                    dedupKey: "p|s|\\(epochOld.uuidString)|seek",
+                    dedupWindowNs: dedupWindowNs,
+                    lastActionUptimeByKey: &dedupMap,
+                    loopBreaker: &breaker,
+                    nowNs: nowNs
+                )
+                if case .rejectEpoch(.rejectStaleEpoch) = d {
+                    staleRejectedCount += 1
+                }
+                nowNs += 150_000_000
+            }
+
+            var missingRejectedCount = 0
+            for _ in 0..<10 {
+                let d = PluginControlDispatchGate.evaluate(
+                    action: .seek(seconds: 12),
+                    commandEpoch: nil,
+                    activeSessionEpoch: epochCurrent,
+                    dedupKey: "p|s|none|seek",
+                    dedupWindowNs: dedupWindowNs,
+                    lastActionUptimeByKey: &dedupMap,
+                    loopBreaker: &breaker,
+                    nowNs: nowNs
+                )
+                if case .rejectEpoch(.rejectMissingEpoch) = d {
+                    missingRejectedCount += 1
+                }
+                nowNs += 150_000_000
+            }
+
+            let activeDedupKey = "p|s|\\(epochCurrent.uuidString)|seek"
+            var validFiveAllowed: [Bool] = []
+            // 第 1 条有效指令
+            let first = PluginControlDispatchGate.evaluate(
+                action: .seek(seconds: 20),
+                commandEpoch: epochCurrent,
+                activeSessionEpoch: epochCurrent,
+                dedupKey: activeDedupKey,
+                dedupWindowNs: dedupWindowNs,
+                lastActionUptimeByKey: &dedupMap,
+                loopBreaker: &breaker,
+                nowNs: nowNs
+            )
+            validFiveAllowed.append(first == .allow)
+
+            // 100ms 去重窗口内连发 8 条重复 seek（间隔 10ms）
+            var dedupCount = 0
+            for _ in 0..<8 {
+                nowNs += 10_000_000
+                let d = PluginControlDispatchGate.evaluate(
+                    action: .seek(seconds: 21),
+                    commandEpoch: epochCurrent,
+                    activeSessionEpoch: epochCurrent,
+                    dedupKey: activeDedupKey,
+                    dedupWindowNs: dedupWindowNs,
+                    lastActionUptimeByKey: &dedupMap,
+                    loopBreaker: &breaker,
+                    nowNs: nowNs
+                )
+                if d == .deduplicated {
+                    dedupCount += 1
+                }
+            }
+
+            // 之后再以合法间隔（200ms）发送第 2..5 条有效指令
+            for i in 2...5 {
+                nowNs += 200_000_000
+                let d = PluginControlDispatchGate.evaluate(
+                    action: .seek(seconds: Double(20 + i)),
+                    commandEpoch: epochCurrent,
+                    activeSessionEpoch: epochCurrent,
+                    dedupKey: activeDedupKey,
+                    dedupWindowNs: dedupWindowNs,
+                    lastActionUptimeByKey: &dedupMap,
+                    loopBreaker: &breaker,
+                    nowNs: nowNs
+                )
+                validFiveAllowed.append(d == .allow)
+            }
+
+            // 3 秒窗口内第 6 条有效指令应触发熔断
+            nowNs += 200_000_000
+            let sixth = PluginControlDispatchGate.evaluate(
+                action: .seek(seconds: 30),
+                commandEpoch: epochCurrent,
+                activeSessionEpoch: epochCurrent,
+                dedupKey: activeDedupKey,
+                dedupWindowNs: dedupWindowNs,
+                lastActionUptimeByKey: &dedupMap,
+                loopBreaker: &breaker,
+                nowNs: nowNs
+            )
+
+            struct StaleEpochBreakerReport: Codable {
+                let staleRejectedCount: Int
+                let missingRejectedCount: Int
+                let dedupCount: Int
+                let validFiveAllowed: [Bool]
+                let sixthValidTripped: Bool
+            }
+            let report = StaleEpochBreakerReport(
+                staleRejectedCount: staleRejectedCount,
+                missingRejectedCount: missingRejectedCount,
+                dedupCount: dedupCount,
+                validFiveAllowed: validFiveAllowed,
+                sixthValidTripped: (sixth == .circuitTripped)
+            )
+            let data = try JSONEncoder().encode(report)
+            print(String(data: data, encoding: .utf8)!)
 
         default:
             exit(3)

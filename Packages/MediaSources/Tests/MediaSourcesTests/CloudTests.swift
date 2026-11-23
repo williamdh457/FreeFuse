@@ -1003,4 +1003,38 @@ struct CloudTests {
         await #expect(throws: MediaSourceError.self) { _ = try await tStuck.list(folder: nil, marker: sp1.next) }
         stuckDupSession.invalidateAndCancel()
     }
+
+    @Test func cloudDriveSourceRetainsFolderAndFileSharingSameID() async throws {
+        let api = TestDrive { folder, _ in
+            if folder == nil {
+                return CloudPage(items: [
+                    CloudItem(id: "42", name: "Archive", isFolder: true),
+                    CloudItem(id: "42", name: "Archive.mkv", isFolder: false, size: 1234),
+                    // Duplicate file with same id should still be deduplicated.
+                    CloudItem(id: "42", name: "Archive.mkv", isFolder: false, size: 1234),
+                    // Duplicate folder with same id should still be deduplicated.
+                    CloudItem(id: "42", name: "Archive", isFolder: true),
+                ], next: nil)
+            }
+            return CloudPage(items: [
+                CloudItem(id: "99", name: "inside.mkv", isFolder: false, size: 567),
+            ], next: nil)
+        }
+        let source = CloudDriveSource(id: UUID(), api: api)
+        let entries = try await source.list(path: "/")
+        #expect(entries.count == 2)
+        let folder = try #require(entries.first { $0.isDirectory })
+        let file = try #require(entries.first { !$0.isDirectory })
+        #expect(folder.name == "Archive")
+        #expect(file.name == "Archive.mkv")
+        #expect(folder.identity != file.identity)
+        #expect(folder.identity?.hasSuffix(":d:42") == true)
+        #expect(file.identity?.hasSuffix(":f:42") == true)
+
+        // Both the folder and the file remain navigable / playable.
+        let nested = try await source.list(path: folder.path)
+        #expect(nested.map(\.name) == ["inside.mkv"])
+        let playable = try await source.playable(for: file)
+        #expect(playable.url.lastPathComponent == "42")
+    }
 }

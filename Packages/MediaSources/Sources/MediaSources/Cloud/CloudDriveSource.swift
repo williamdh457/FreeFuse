@@ -50,8 +50,10 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
         var used = Set<String>(), entries: [SourceEntry] = []
         var newFolders: [String: CloudItem] = [:], newFiles: [String: CloudItem] = [:]
         var identities = Set<String>()
-        for item in items.sorted(by: { ($0.name, $0.id) < ($1.name, $1.id) }) {
-            let identity = "\(api.provider.rawValue):\(item.extra["drive"] ?? item.extra["driveID"] ?? ""):\(item.id)"
+        for item in items.sorted(by: { ($0.name, $0.isFolder ? 0 : 1, $0.id) < ($1.name, $1.isFolder ? 0 : 1, $1.id) }) {
+            let typedID = "\(item.isFolder ? "d" : "f"):\(item.id)"
+            let drive = item.extra["drive"] ?? item.extra["driveID"] ?? ""
+            let identity = "\(api.provider.rawValue):\(drive):\(typedID)"
             guard identities.insert(identity).inserted else { continue }
             let name = UPnPSource.unique(UPnPSource.sanitize(item.name), &used)
             let p = SourcePath.join(dir, name)
@@ -63,7 +65,7 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
             for old in listings[dir] ?? [] {
                 let replacement = newFolders[old.path] ?? newFiles[old.path]
                 let previous = folders[old.path] ?? files[old.path]
-                if replacement?.id != previous?.id || replacement?.extra != previous?.extra { invalidate(old.path) }
+                if replacement?.id != previous?.id || replacement?.isFolder != previous?.isFolder || replacement?.extra != previous?.extra { invalidate(old.path) }
             }
             folders.merge(newFolders) { $1 }; files.merge(newFiles) { $1 }
             listings[dir] = entries

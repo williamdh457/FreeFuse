@@ -1107,6 +1107,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     private var activeSource: ByteSource?
     private var activeCellBoundaries: [(endOffset: Int64, cellCommandNumber: Int)] = []
     private var nextCellBoundaryIndex: Int = 0
+    private var pendingPostCommands = false
     private var postCommandsTriggeredForCurrentProgram = false
     private var currentTarget: ProgramTarget = .menu(domain: .vmgm, vts: 0, menuID: 0)
     private var pendingProgramTarget: ProgramTarget?
@@ -1245,6 +1246,9 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                let sliced = try? DVDCellSlicedSource(paths: initialPaths, cells: menuPGC.cells) {
                 activeSource = sliced
                 activeCellBoundaries = sliced.cellEndBoundaries
+                if initialDomain == .vtsm && initialVTS > 0 {
+                    currentVTS = initialVTS
+                }
                 currentPGCN = menuPGC.pgcn
                 currentMenuID = initialMenuID
                 scanMenuButtonsLocked(from: sliced)
@@ -1256,6 +1260,9 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                 if let menuSrc = try? ConcatSource(paths: initialPaths) {
                     activeSource = menuSrc
                     activeCellBoundaries = []
+                    if initialDomain == .vtsm && initialVTS > 0 {
+                        currentVTS = initialVTS
+                    }
                     currentMenuID = 0
                     currentTarget = .menu(domain: initialDomain, vts: initialVTS, menuID: 0)
                     currentDomain = initialDomain
@@ -1346,8 +1353,9 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                    let totalSize = src.size,
                    totalSize > 0,
                    endOffset >= totalSize {
-                    postCommandsTriggeredForCurrentProgram = true
-                    emitted.append(contentsOf: executePostCommandsLocked())
+                    if let postCmds = currentPGCInfoLocked()?.postCommands, !postCmds.isEmpty {
+                        pendingPostCommands = true
+                    }
                 }
             } else if !postCommandsTriggeredForCurrentProgram, pendingProgramTarget == nil {
                 while nextCellBoundaryIndex < activeCellBoundaries.count {
@@ -1362,8 +1370,9 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                     }
                 }
                 if !postCommandsTriggeredForCurrentProgram, pendingProgramTarget == nil {
-                    postCommandsTriggeredForCurrentProgram = true
-                    emitted.append(contentsOf: executePostCommandsLocked())
+                    if let postCmds = currentPGCInfoLocked()?.postCommands, !postCmds.isEmpty {
+                        pendingPostCommands = true
+                    }
                 }
             }
             if !emitted.isEmpty {
@@ -1406,6 +1415,29 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         lock.unlock()
     }
 
+    /// Executes deferred PGC post-commands once the player has actually finished presenting
+    /// all queued tail frames and reached playback end.
+    public func onPlaybackEnded() {
+        var emitted: [DiscNavigationAction] = []
+        var handler: ((DiscNavigationAction) -> Void)?
+        lock.lock()
+        if !cancelled,
+           !postCommandsTriggeredForCurrentProgram,
+           pendingProgramTarget == nil,
+           pendingPostCommands {
+            pendingPostCommands = false
+            postCommandsTriggeredForCurrentProgram = true
+            emitted = executePostCommandsLocked()
+            if !emitted.isEmpty {
+                handler = programChangeHandler
+            }
+        }
+        lock.unlock()
+        if let handler {
+            for action in emitted { handler(action) }
+        }
+    }
+
     /// Executes the current PGC's post-commands (e.g. when a title PGC reaches EOF) and stages
     /// any resulting program switch without mutating `activeSource` until `prepareForProgramSwitch()`.
     @discardableResult
@@ -1413,6 +1445,8 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         var emitted: [DiscNavigationAction] = []
         var handler: ((DiscNavigationAction) -> Void)?
         lock.lock()
+        pendingPostCommands = false
+        postCommandsTriggeredForCurrentProgram = true
         emitted = executePostCommandsLocked()
         if !emitted.isEmpty {
             handler = programChangeHandler
@@ -1444,13 +1478,14 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     }
 
     private func currentPGCInfoLocked() -> DVDPGCInfo? {
-        if inMenu {
-            if currentDomain == .vtsm {
-                return vtsIFOs[currentVTS]?.menuPGCs[currentPGCN]
-            }
+        switch currentDomain {
+        case .vtsm:
+            return vtsIFOs[currentVTS]?.menuPGCs[currentPGCN]
+        case .vmgm, .firstPlay:
             return vmgmMenuPGCs[currentPGCN]
+        case .title:
+            return vtsIFOs[currentVTS]?.pgcs[currentPGCN]
         }
-        return vtsIFOs[currentVTS]?.pgcs[currentPGCN]
     }
 
     private func executePostCommandsLocked() -> [DiscNavigationAction] {
@@ -1472,6 +1507,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         streamOffset = 0
         activeCellBoundaries = []
         nextCellBoundaryIndex = 0
+        pendingPostCommands = false
         postCommandsTriggeredForCurrentProgram = false
         currentTarget = target
         switch target {

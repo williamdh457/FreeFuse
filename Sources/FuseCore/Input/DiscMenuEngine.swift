@@ -39,6 +39,7 @@ public enum DiscNavigationAction: Sendable, Equatable {
 public protocol DiscMenuController: AnyObject, Sendable {
     var isInMenu: Bool { get }
     var hasInteractiveMenus: Bool { get }
+    var hasPendingProgramSwitch: Bool { get }
     var menuStatusText: String { get }
     var overlay: DiscMenuOverlay { get }
     var programGeneration: UInt64 { get }
@@ -52,13 +53,16 @@ public protocol DiscMenuController: AnyObject, Sendable {
     func updatePresentationPTS(_ seconds: Double)
     func prepareForProgramSwitch()
     func resumeAfterProbeTimeout()
+    func onPlaybackEnded()
 }
 
 public extension DiscMenuController {
+    var hasPendingProgramSwitch: Bool { false }
     var programGeneration: UInt64 { 0 }
     func updatePresentationPTS(_ seconds: Double) {}
     func prepareForProgramSwitch() {}
     func resumeAfterProbeTimeout() {}
+    func onPlaybackEnded() {}
 }
 
 /// Rotation and flip transform applied identically to overlay rendering and pointer hit-testing.

@@ -10,12 +10,23 @@ public actor ZSpaceClient: ServerLibrary {
     public nonisolated let allowInsecureHTTP: Bool
     public nonisolated let configRevision: Int
 
+    private struct ScanSession {
+        var libraryID: String
+        var seenIDs: Set<String>
+    }
+
+    private static let scanPageBits = 20
+    private static let scanPageMask = (1 << scanPageBits) - 1
+    private static let maxActiveScanSessions = 64
+
     private let canonicalOrigin: String
     private let password: String?
     private let keychain: KeychainStore?
     private let http: HTTPClient
     private var inFlightLogin: Task<Void, Error>?
-    private var pagedSeenIDs: [String: Set<String>] = [:]
+    private var nextScanID: Int = 1
+    private var scanSessions: [Int: ScanSession] = [:]
+    private var scanSessionOrder: [Int] = []
     public private(set) var accessToken: String?
     public private(set) var userID: String?
 
@@ -142,13 +153,41 @@ public actor ZSpaceClient: ServerLibrary {
     }
 
     public func items(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> [ServerItem] {
-        try await itemsPage(in: library, offset: offset, limit: limit).items
+        let requestedLimit = max(1, limit)
+        let pageIndex = max(0, offset) & Self.scanPageMask
+        return try await items(libraryID: library.id, page: pageIndex + 1, pageSize: requestedLimit)
+    }
+
+    private func allocateScanID() -> Int {
+        let id = nextScanID
+        nextScanID += 1
+        return id
+    }
+
+    private func storeScanSession(_ session: ScanSession, for scanID: Int) {
+        if scanSessions[scanID] == nil {
+            scanSessionOrder.append(scanID)
+        }
+        scanSessions[scanID] = session
+        while scanSessionOrder.count > Self.maxActiveScanSessions {
+            let evicted = scanSessionOrder.removeFirst()
+            scanSessions.removeValue(forKey: evicted)
+        }
+    }
+
+    private func removeScanSession(_ scanID: Int) {
+        guard scanSessions.removeValue(forKey: scanID) != nil else { return }
+        if let idx = scanSessionOrder.firstIndex(of: scanID) {
+            scanSessionOrder.remove(at: idx)
+        }
     }
 
     public func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage {
         let requestedLimit = max(1, limit)
-        let page = max(0, offset) + 1
-        if page == 1 { pagedSeenIDs[library.id] = [] }
+        let incomingOffset = max(0, offset)
+        let incomingScanID = incomingOffset >> Self.scanPageBits
+        let pageIndex = incomingOffset & Self.scanPageMask
+        let page = pageIndex + 1
         let body = try JSONSerialization.data(withJSONObject: [
             "libraryId": library.id,
             "page": page,
@@ -161,31 +200,66 @@ public actor ZSpaceClient: ServerLibrary {
         for row in pageData.rows {
             decoded.append(try ZSpaceMapper.item(row, base: serverURL))
         }
-        var seen = pagedSeenIDs[library.id] ?? []
+
+        // Isolate the unique-ID accumulator per scan invocation so concurrent direct browsing
+        // or parallel scans of the same library can never reset or pollute each other.
+        var activeScanID: Int?
+        var seen: Set<String>
+        if incomingOffset == 0 {
+            seen = []
+        } else if incomingScanID > 0,
+                  let existing = scanSessions[incomingScanID],
+                  existing.libraryID == library.id {
+            activeScanID = incomingScanID
+            seen = existing.seenIDs
+        } else {
+            seen = []
+        }
         for item in decoded { seen.insert(item.id) }
-        pagedSeenIDs[library.id] = seen
         let fetched = seen.count
 
+        func nextPageOffset() -> Int {
+            let scanID = activeScanID ?? allocateScanID()
+            storeScanSession(ScanSession(libraryID: library.id, seenIDs: seen), for: scanID)
+            return (scanID << Self.scanPageBits) | (page & Self.scanPageMask)
+        }
+
+        func finishScan() {
+            if let scanID = activeScanID {
+                removeScanSession(scanID)
+            }
+        }
+
         if pageData.hasMore == true {
-            guard !decoded.isEmpty else { throw MediaSourceError.decoding("ZSpace empty page with has_more=true") }
-            return ServerItemPage(items: decoded, isComplete: false, nextOffset: page, authoritativeComplete: false)
+            guard !decoded.isEmpty else {
+                finishScan()
+                throw MediaSourceError.decoding("ZSpace empty page with has_more=true")
+            }
+            return ServerItemPage(items: decoded, isComplete: false, nextOffset: nextPageOffset(), authoritativeComplete: false)
         }
         if pageData.hasMore == false {
+            finishScan()
             let countReached = pageData.total.map { fetched >= $0 } ?? true
             return ServerItemPage(items: decoded, isComplete: true, nextOffset: nil, authoritativeComplete: countReached)
         }
         if let total = pageData.total {
             if fetched < total {
-                guard !decoded.isEmpty else { throw MediaSourceError.decoding("ZSpace empty page before total") }
-                return ServerItemPage(items: decoded, isComplete: false, nextOffset: page, authoritativeComplete: false)
+                guard !decoded.isEmpty else {
+                    finishScan()
+                    throw MediaSourceError.decoding("ZSpace empty page before total")
+                }
+                return ServerItemPage(items: decoded, isComplete: false, nextOffset: nextPageOffset(), authoritativeComplete: false)
             }
+            finishScan()
             return ServerItemPage(items: decoded, isComplete: true, nextOffset: nil, authoritativeComplete: true)
         }
-        // Neither total nor has_more was supplied: never infer authoritative completion from a short page.
+        // Neither total nor has_more was supplied (or has_more was an unknown string):
+        // never infer authoritative completion from a short page.
         if decoded.isEmpty {
+            finishScan()
             return ServerItemPage(items: [], isComplete: true, nextOffset: nil, authoritativeComplete: false)
         }
-        return ServerItemPage(items: decoded, isComplete: false, nextOffset: page, authoritativeComplete: false)
+        return ServerItemPage(items: decoded, isComplete: false, nextOffset: nextPageOffset(), authoritativeComplete: false)
     }
 
     public func items(libraryID: String, page: Int = 1, pageSize: Int = 100) async throws -> [ServerItem] {
@@ -490,9 +564,22 @@ private enum ZSpaceMapper {
     }
 
     static func bool(_ v: Any?) -> Bool? {
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+            if let exact = int(n) {
+                if exact == 0 { return false }
+                if exact == 1 { return true }
+            }
+            return nil
+        }
         if let b = v as? Bool { return b }
-        if let n = v as? NSNumber { return n.intValue != 0 }
-        if let s = v as? String { return ["1", "true", "yes"].contains(s.lowercased()) }
+        if let s = v as? String {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "1", "true", "yes": return true
+            case "0", "false", "no": return false
+            default: return nil
+            }
+        }
         return nil
     }
 
@@ -518,7 +605,7 @@ private enum ZSpaceMapper {
            let raw = dict["list"] ?? dict["items"] ?? dict["records"],
            let rows = raw as? [[String: Any]] {
             let total = int(dict["total"] ?? dict["total_count"] ?? dict["totalCount"] ?? dict["count"]) ?? rootTotal
-            let hasMore = bool(dict["has_more"] ?? dict["hasMore"]) ?? rootHasMore
+            let hasMore = bool(dict["has_more"] ?? dict["hasMore"] ?? root["has_more"] ?? root["hasMore"])
             return (rows, total, hasMore)
         }
         throw MediaSourceError.decoding("ZSpace \(context) list invalid")

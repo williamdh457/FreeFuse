@@ -253,7 +253,7 @@ struct PlayerSidebarView: View {
                     .foregroundStyle(.orange)
             }
 
-            Toggle("杜比视界 P7 FEL 12-bit 重建", isOn: Binding(
+            Toggle("杜比视界 P7 FEL 增强层合成（实验性）", isOn: Binding(
                 get: { player.prefs.dolbyVisionFEL },
                 set: {
                     var p = player.prefs; p.dolbyVisionFEL = $0; player.prefs = p

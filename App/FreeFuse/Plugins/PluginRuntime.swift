@@ -400,10 +400,28 @@ final class PluginRuntime: @unchecked Sendable {
         work?.cancel()
     }
 
-    private func recordPlaybackControlAndCheckCircuitBreak() -> Bool {
+    /// 在完成 session/epoch 校验与同代次动作去重之后，仅对放行的播放控制计入 3 秒滑动窗口熔断器。
+    func evaluateControlDispatch(
+        action: PluginControlAction,
+        commandEpoch: UUID?,
+        activeSessionEpoch: UUID?,
+        dedupKey: String,
+        dedupWindowNs: UInt64,
+        lastActionUptimeByKey: inout [String: UInt64],
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> PluginControlDispatchDecision {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return controlLoopBreaker.recordAndCheckTripped()
+        return PluginControlDispatchGate.evaluate(
+            action: action,
+            commandEpoch: commandEpoch,
+            activeSessionEpoch: activeSessionEpoch,
+            dedupKey: dedupKey,
+            dedupWindowNs: dedupWindowNs,
+            lastActionUptimeByKey: &lastActionUptimeByKey,
+            loopBreaker: &controlLoopBreaker,
+            nowNs: nowNs
+        )
     }
 
     private func allocateSeq() -> Int {
@@ -553,19 +571,6 @@ final class PluginRuntime: @unchecked Sendable {
         case .control(let payload):
             guard payload.instanceID == instID.uuidString else { return }
             guard approvedPermissions.contains(payload.action.requiredPermission) else { return }
-            if payload.action.isPlaybackControl, recordPlaybackControlAndCheckCircuitBreak() {
-                forceKill(reason: .runawayEventLoop)
-                Task { @MainActor [weak manager = self.manager] in
-                    manager?.appendLog(
-                        pluginID: pluginID,
-                        instanceID: instID,
-                        level: "error",
-                        message: "检测到跨事件播放控制回路（3 秒内超过 \(PluginIPCLimits.crossEventLoopMaxControls) 次 \(payload.action.throttleKind)/播放控制），已自动熔断并停用插件"
-                    )
-                    manager?.disableTimedOutPlugin(pluginID, instanceID: instID, error: PluginRuntimeError.runawayEventLoop)
-                }
-                return
-            }
             Task { @MainActor [weak manager = self.manager] in
                 manager?.handleControlCommand(pluginID: pluginID, instanceID: instID, payload: payload)
             }

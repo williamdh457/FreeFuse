@@ -197,10 +197,11 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         let lead = max(0, l.targetTimestamp - CACurrentMediaTime())
         let t = engine.clock.time + lead * Double(engine.clock.rate)
         let tol = l.duration > 0 ? min(0.008, l.duration * 0.45) : 0.002
+        let epochBefore = engine.renderEpoch
         let (frame, changed) = engine.presenter.frame(for: t, force: !engine.clock.isRunning, tolerance: tol)
         engine.tick()
         hostSystemLayer(engine.systemVideo)
-        guard let frame else { return }
+        guard let frame, engine.renderEpoch == epochBefore else { return }
         let caps = displayCaps
         if abs(caps.headroom - lastHeadroom) > 0.01 { lastHeadroom = caps.headroom; needsRedraw = true }
         var overlayNeedsDraw = false
@@ -223,7 +224,7 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             }
         }
         if changed || needsRedraw || overlayNeedsDraw {
-            if draw(frame, caps: caps, time: t) {
+            if draw(frame, caps: caps, time: t, expectedEpoch: epochBefore) {
                 lastOverlayIDs = currentOverlayIDs
                 var updatedVersions = lastOverlayVersions.filter { currentOverlayIDs.contains($0.key) }
                 for o in overlays {
@@ -242,12 +243,11 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     }
 
     @discardableResult
-    private func draw(_ frame: VideoFrame, caps: DisplayCapabilities, time: Double) -> Bool {
+    private func draw(_ frame: VideoFrame, caps: DisplayCapabilities, time: Double, expectedEpoch: UInt64) -> Bool {
         let started = CACurrentMediaTime()
         defer { lastRenderCPUMilliseconds = (CACurrentMediaTime() - started) * 1000 }
-        let targetEngine = engine
-        let epoch = targetEngine?.renderEpoch ?? 0
-        if let e = targetEngine { renderer.settings = e.renderSettings }
+        guard let targetEngine = engine, targetEngine.renderEpoch == expectedEpoch else { return false }
+        renderer.settings = targetEngine.renderSettings
         let cfg = renderer.outputConfig(for: frame.color, display: caps)
         if cfg != lastConfig {
             metalLayer.pixelFormat = cfg.pixelFormat
@@ -367,11 +367,14 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             }
         }
         enc.endEncoding()
-        let appliedFEL = mainFELApplied
+        let canAttributeFEL = targetEngine.renderEpoch == expectedEpoch
+        let appliedFEL = canAttributeFEL ? mainFELApplied : false
         cb.addCompletedHandler { [weak self, weak targetEngine] completed in
             _ = keep
             let milliseconds = max(0, completed.gpuEndTime - completed.gpuStartTime) * 1000
-            targetEngine?.setLastFrameFELApplied(completed.status == .completed ? appliedFEL : false, forEpoch: epoch)
+            if canAttributeFEL {
+                targetEngine?.setLastFrameFELApplied(completed.status == .completed ? appliedFEL : false, forEpoch: expectedEpoch)
+            }
             DispatchQueue.main.async { self?.lastRenderGPUMilliseconds = milliseconds }
         }
         needsRedraw = false

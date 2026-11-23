@@ -313,8 +313,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private func load(_ item: QueueItem, start: Double?) {
         openToken += 1
         let token = openToken
-        playbackEpoch = UUID()
-        PluginManager.shared.updatePlaybackEpoch(sessionID: sessionID, playbackEpoch: playbackEpoch)
+        let capturedEpoch = UUID()
+        playbackEpoch = capturedEpoch
+        PluginManager.shared.updatePlaybackEpoch(sessionID: sessionID, playbackEpoch: capturedEpoch)
         isUsingSystemVideoLayer = false
         current = item
         opening = true; isBuffering = true; errorMessage = nil; alternatives = []
@@ -346,11 +347,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                 if let externalPosition, let externalID { try? await old.updateExternalPlayback(id: externalID, position: externalPosition, duration: externalDuration, paused: externalPaused) }
                 try? await old.close()
             }
-            guard token == self.openToken else { return }
+            guard token == self.openToken && capturedEpoch == self.playbackEpoch else { return }
             await describe(item)
+            guard token == self.openToken && capturedEpoch == self.playbackEpoch else { return }
             do {
                 let s = try await self.makeSession(item, start: start)
-                guard token == self.openToken else { try? await s.close(); return }
+                guard token == self.openToken && capturedEpoch == self.playbackEpoch else { try? await s.close(); return }
                 self.session = s
                 self.configureEngine(s.engine)
                 self.videoView.engine = s.engine
@@ -365,21 +367,30 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                     await backendSession.setDiscInteractiveMenus(self.prefs.discInteractiveMenus)
                 }
                 try await s.start(headless: false, muted: false)
-                guard token == self.openToken else { try? await s.close(); return }
+                guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { try? await s.close(); return }
                 self.refreshOverlays()
                 if self.presentationSuspended { await self.applyPresentationSuspended() }
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
-                if self.prefs.defaultSpeed != 1 { await s.setRate(Float(self.prefs.defaultSpeed)); self.rate = self.prefs.defaultSpeed }
-                await self.afterStart(s)
+                if self.prefs.defaultSpeed != 1 {
+                    guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { try? await s.close(); return }
+                    await s.setRate(Float(self.prefs.defaultSpeed))
+                    guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { try? await s.close(); return }
+                    self.rate = self.prefs.defaultSpeed
+                }
+                guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { try? await s.close(); return }
+                await self.afterStart(s, expectedToken: token, expectedEpoch: capturedEpoch)
+                guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { return }
                 if self.resumePiP { self.resumePiP = false; self.pip?.toggle() }
                 else if self.resumeAirPlay { self.resumeAirPlay = false; self.airPlay.begin() }
             } catch {
-                guard token == self.openToken else { return }
+                guard token == self.openToken && capturedEpoch == self.playbackEpoch else { return }
                 self.errorMessage = "无法播放：\(AppModel.describe(error))"
                 self.isBuffering = false
                 await self.offerAlternatives(after: item, error: error)
             }
-            self.opening = false
+            if token == self.openToken && capturedEpoch == self.playbackEpoch {
+                self.opening = false
+            }
         }
     }
 
@@ -508,7 +519,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private var needsMetalPostProcessing: Bool {
-        upscale != .off || ambient != .off || postProcess.isActive
+        upscale == .on || ambient != .off || postProcess.isActive
     }
 
     private func syncPostProcessActive(to targetEngine: PlayerEngine? = nil) {
@@ -543,9 +554,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         syncPostProcessActive(to: e)
     }
 
-    private func afterStart(_ s: any PlaybackDriver) async {
-        let capturedEpoch = playbackEpoch
-        let capturedToken = openToken
+    private func afterStart(_ s: any PlaybackDriver, expectedToken: Int, expectedEpoch: UUID) async {
+        guard expectedToken == openToken && expectedEpoch == playbackEpoch && session === s else { return }
+        let capturedEpoch = expectedEpoch
+        let capturedToken = expectedToken
         let e = s.engine
         e.videoDecoder?.deinterlaceMode = deinterlace
         mediaInfo = e.info
@@ -832,7 +844,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func dismissUpNext() { dismissedUpNext = true; upNextTitle = nil; upNextCountdown = nil }
 
     private func playbackEnded(expectedEpoch: UUID? = nil) async {
-        PluginManager.shared.emit("ended", player: self, expectedEpoch: expectedEpoch)
+        let capturedToken = openToken
+        let capturedEpoch = expectedEpoch ?? playbackEpoch
+        guard capturedToken == openToken && capturedEpoch == playbackEpoch else { return }
+        PluginManager.shared.emit("ended", player: self, expectedEpoch: capturedEpoch)
         if sleepTimer == .afterCurrent {
             sleepTimer = .off; sleepRemainingText = nil
             showToast("睡眠定时：本集结束，已暂停播放")
@@ -845,6 +860,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         if loopMode == .single {
             if let s = session {
                 try? await s.seek(to: 0)
+                guard capturedToken == openToken && capturedEpoch == playbackEpoch && session === s else { return }
                 try? await s.play()
             }
             return
@@ -852,8 +868,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         if prefs.continuousPlay, !queue.isEmpty { next(); return }
         if case .library(.episode(let id), _)? = current, prefs.continuousPlay, prefs.autoSelectNext, let model {
             let following = await model.followingEpisodes(after: id)
+            guard capturedToken == openToken && capturedEpoch == playbackEpoch else { return }
             if !following.isEmpty { queue = following; next(); return }
         }
+        guard capturedToken == openToken && capturedEpoch == playbackEpoch else { return }
         if loopMode == .all, !history.isEmpty {
             let all = history + (current.map { [$0] } ?? [])
             history = []

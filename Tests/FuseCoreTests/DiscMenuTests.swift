@@ -1397,15 +1397,25 @@ final class DiscMenuTests: XCTestCase {
         XCTAssertEqual(dvd.vm.gprm(7), 55)
         XCTAssertTrue(emitted.isEmpty)
 
-        // Production read #2: reads Cell 1 (2048 bytes) to end of PGC and automatically fires Post Command (JumpSS VTSM menuID=5).
+        // Production read #2: reads Cell 1 (2048 bytes) to end of PGC; MUST NOT prematurely fire post-command during read-ahead.
         let chunk2 = try dvd.read(at: 2048, count: 4096)
         XCTAssertEqual(chunk2.count, 2048)
+        XCTAssertTrue(emitted.isEmpty)
+        XCTAssertFalse(dvd.hasPendingProgramSwitch)
+
+        // Subsequent EOF read returns clean EOF and still defers post-commands until actual playback end.
+        let chunk3 = try dvd.read(at: 4096, count: 4096)
+        XCTAssertTrue(chunk3.isEmpty)
+        XCTAssertTrue(emitted.isEmpty)
+        XCTAssertFalse(dvd.hasPendingProgramSwitch)
+
+        // Actual playback end triggers deferred Post Command (JumpSS VTSM menuID=5) once.
+        dvd.onPlaybackEnded()
         XCTAssertEqual(emitted.count, 1)
         XCTAssertTrue(dvd.hasPendingProgramSwitch)
 
-        // Subsequent EOF read must NOT double-trigger post commands.
-        let chunk3 = try dvd.read(at: 4096, count: 4096)
-        XCTAssertTrue(chunk3.isEmpty)
+        // Repeated onPlaybackEnded() must NOT double-trigger post commands.
+        dvd.onPlaybackEnded()
         XCTAssertEqual(emitted.count, 1)
 
         // Commit pending switch -> must route menuID=5 to Audio Menu PGC 2 (sector 1, 2 buttons)!
@@ -1414,6 +1424,418 @@ final class DiscMenuTests: XCTestCase {
         XCTAssertEqual(dvd.activeMenuID, 5)
         XCTAssertEqual(dvd.activeProgram.pgcn, 2)
         XCTAssertEqual(dvd.menuStatusText, "DVD 菜单 (按钮 1/2)")
+    }
+
+    /// P0-8: Verifies that after an interactive Blu-ray probe timeout resets `pb.error`/`pb.eof_reached`
+    /// and resumes the source under `Demuxer.lock`, subsequent `av_read_frame` continues decoding video frames.
+    func testBlurayProbeTimeoutResetContinuesDecodingFrames() throws {
+        let ffmpegPath = "/opt/homebrew/bin/ffmpeg"
+        guard FileManager.default.isExecutableFile(atPath: ffmpegPath) else {
+            throw XCTSkip("ffmpeg not found at \(ffmpegPath)")
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-probe-decode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tsPath = dir.appendingPathComponent("menu_then_frames.ts").path
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=25:d=0.4",
+            "-c:v", "mpeg2video", "-b:v", "800k", "-f", "mpegts", tsPath
+        ])
+        let tsBytes = [UInt8](try Data(contentsOf: URL(fileURLWithPath: tsPath)))
+        XCTAssertGreaterThan(tsBytes.count, 188 * 4)
+
+        let lock = NSLock()
+        var probeOffset = 0
+        var postProbeMode = false
+        var postProbeOffset = 0
+        let backend = BlurayMenuSource.BlurayReadBackend(
+            readExt: { buf, len, ev in
+                lock.lock()
+                defer { lock.unlock() }
+                if !postProbeMode {
+                    if probeOffset < tsBytes.count {
+                        let n = min(Int(len), tsBytes.count - probeOffset)
+                        tsBytes.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                buf.update(from: base.advanced(by: probeOffset), count: n)
+                            }
+                        }
+                        probeOffset += n
+                        ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_NONE.rawValue), param: 0)
+                        return Int32(n)
+                    }
+                    // Block in infinite still during probe so interactiveProbeTimeout fires after video stream discovery.
+                    ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_STILL_TIME.rawValue), param: 0)
+                    return 0
+                } else {
+                    if postProbeOffset < tsBytes.count {
+                        let n = min(Int(len), tsBytes.count - postProbeOffset)
+                        tsBytes.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                buf.update(from: base.advanced(by: postProbeOffset), count: n)
+                            }
+                        }
+                        postProbeOffset += n
+                        ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_NONE.rawValue), param: 0)
+                        return Int32(n)
+                    }
+                    ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_END_OF_TITLE.rawValue), param: 0)
+                    return 0
+                }
+            },
+            getTitleSize: { 0 },
+            seek: { _ in 0 },
+            skipStill: { 0 }
+        )
+
+        let bluray = BlurayMenuSource(testBackend: backend, inMenu: true)
+        var opts = OpenOptions()
+        opts.source = bluray
+        opts.formatHint = "mpegts"
+        opts.interactiveProbeTimeout = 0.25
+        opts.analyzeDuration = 10_000_000
+
+        let demuxer = try Demuxer(url: "bluray://probe-timeout-decode", options: opts)
+        defer { demuxer.stop() }
+        XCTAssertFalse(demuxer.info.videoStreams.isEmpty)
+        let pb = try XCTUnwrap(demuxer.ctx?.pointee.pb)
+        XCTAssertEqual(pb.pointee.error, 0)
+        XCTAssertEqual(pb.pointee.eof_reached, 0)
+
+        // Flip backend to deliver fresh TS frames after probe timeout reset and verify decoding succeeds.
+        lock.lock()
+        postProbeMode = true
+        lock.unlock()
+        bluray.sendKey(.activate)
+
+        let decoded = try decodeFirstVideoFrame(from: demuxer)
+        XCTAssertEqual(decoded.width, 320)
+        XCTAssertEqual(decoded.height, 240)
+        XCTAssertNil(demuxer.failure)
+    }
+
+    /// P0-8: Verifies that when a Blu-ray program switch is staged during initial `Demuxer` probe
+    /// (before `PlayerEngine._open` binds `onProgramChange`), `PlayerEngine._open` immediately detects
+    /// `menu.hasPendingProgramSwitch` and rebuilds to the new program, and also verifies that a
+    /// `.selectAudio` arriving with `generation > lastDiscProgramGeneration` is stashed and applied
+    /// once the rebuilt `Demuxer` stream table is ready.
+    func testPlayerEngineOpenConsumesInitialProbePendingProgramSwitchAndTrackSelection() throws {
+        let ffmpegPath = "/opt/homebrew/bin/ffmpeg"
+        guard FileManager.default.isExecutableFile(atPath: ffmpegPath) else {
+            throw XCTSkip("ffmpeg not found at \(ffmpegPath)")
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-init-pending-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clip1Path = dir.appendingPathComponent("clip1.ts").path
+        let clip2Path = dir.appendingPathComponent("clip2.ts").path
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=25:d=0.25",
+            "-c:v", "mpeg2video", "-b:v", "800k", "-f", "mpegts", clip1Path
+        ])
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=640x360:r=25:d=0.4",
+            "-f", "lavfi", "-i", "sine=f=440:r=48000:d=0.4",
+            "-f", "lavfi", "-i", "sine=f=880:r=48000:d=0.4",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "mpeg2video", "-b:v", "1200k",
+            "-c:a", "mp2", "-b:a", "128k",
+            "-f", "mpegts", clip2Path
+        ])
+        let clip1 = [UInt8](try Data(contentsOf: URL(fileURLWithPath: clip1Path)))
+        let clip2 = [UInt8](try Data(contentsOf: URL(fileURLWithPath: clip2Path)))
+
+        let lock = NSLock()
+        var phase = 0
+        var offset1 = 0
+        var offset2 = 0
+        let backend = BlurayMenuSource.BlurayReadBackend(
+            readExt: { buf, len, ev in
+                lock.lock()
+                defer { lock.unlock() }
+                switch phase {
+                case 0:
+                    if offset1 < clip1.count {
+                        let n = min(Int(len), clip1.count - offset1)
+                        clip1.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                buf.update(from: base.advanced(by: offset1), count: n)
+                            }
+                        }
+                        offset1 += n
+                        ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_NONE.rawValue), param: 0)
+                        return Int32(n)
+                    }
+                    phase = 1
+                    ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_TITLE.rawValue), param: 2)
+                    return 0
+                case 1:
+                    phase = 2
+                    ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_PLAYLIST.rawValue), param: 5)
+                    return 0
+                case 2:
+                    if offset2 < clip2.count {
+                        let n = min(Int(len), clip2.count - offset2)
+                        clip2.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                buf.update(from: base.advanced(by: offset2), count: n)
+                            }
+                        }
+                        offset2 += n
+                        ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_NONE.rawValue), param: 0)
+                        return Int32(n)
+                    }
+                    ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_END_OF_TITLE.rawValue), param: 0)
+                    return 0
+                default:
+                    ev.pointee = BD_EVENT(event: UInt32(BD_EVENT_END_OF_TITLE.rawValue), param: 0)
+                    return 0
+                }
+            },
+            getTitleSize: { 0 },
+            seek: { _ in 0 },
+            skipStill: { 0 }
+        )
+
+        let bluray = BlurayMenuSource(testBackend: backend, inMenu: false)
+        let engine = PlayerEngine()
+        defer { engine.close() }
+
+        var opts = OpenOptions()
+        opts.source = bluray
+        opts.discInteractiveMenus = true
+        opts.formatHint = "mpegts"
+        var req = PlayerEngine.OpenRequest(url: "bluray://initial-probe-switch")
+        req.options = opts
+        req.autoplay = true
+        req.hardwareDecoding = false
+
+        try engine.open(req)
+
+        let deadline = Date().addingTimeInterval(5.0)
+        var frame: VideoFrame?
+        while Date() < deadline {
+            if !bluray.hasPendingProgramSwitch,
+               engine.info?.videoStreams.first?.width == 640 {
+                frame = engine.presenter.current ?? engine.presenter.frame(for: 0, force: true).0
+                if frame != nil { break }
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        XCTAssertFalse(bluray.hasPendingProgramSwitch)
+        XCTAssertEqual(engine.info?.videoStreams.first?.width, 640)
+        XCTAssertEqual(engine.info?.videoStreams.first?.height, 360)
+        let decoded = try XCTUnwrap(frame, "PlayerEngine must consume initial probe pending program switch and decode Clip 2")
+        XCTAssertEqual(decoded.width, 640)
+        XCTAssertEqual(decoded.height, 360)
+
+        // Verify out-of-order `.selectAudio` arriving with generation > lastDiscProgramGeneration
+        // is stashed and applied to the rebuilt Demuxer's stream table (selecting 2nd audio stream).
+        let audioStreams = try XCTUnwrap(engine.info?.audioStreams)
+        XCTAssertGreaterThanOrEqual(audioStreams.count, 2)
+        let expectedSecondAudioStreamIndex = audioStreams[1].index
+        let nextGen = bluray.programGeneration &+ 1
+
+        // Reset clip2 offset so rebuilt demuxer can probe clip2 again.
+        lock.lock()
+        offset2 = 0
+        lock.unlock()
+
+        bluray.onProgramChange?(.selectAudio(2, generation: nextGen))
+        bluray.onProgramChange?(.jumpTitle(2, generation: nextGen))
+
+        let trackDeadline = Date().addingTimeInterval(5.0)
+        while Date() < trackDeadline {
+            if engine.tracks.audio == expectedSecondAudioStreamIndex {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(engine.tracks.audio, expectedSecondAudioStreamIndex)
+    }
+
+    /// P0-7: Verifies two invariants:
+    /// 1) A buttonless initial VTSM menu PGC (`inMenu == false`, `activeDomain == .vtsm`) resolves its
+    ///    post-command from the VTSM menu PGC table (not the Title PGC table).
+    /// 2) In `PlayerEngine`, reaching Demuxer read-ahead EOF on a Title with post-commands does NOT
+    ///    prematurely truncate tail frames; only when playback actually ends and calls
+    ///    `discMenu.onPlaybackEnded()` does the post-command jump to Title 2.
+    func testDVDOnPlaybackEndedPostCommandDoesNotTruncateTailFramesAndUsesCurrentDomain() throws {
+        let ffmpegPath = "/opt/homebrew/bin/ffmpeg"
+        guard FileManager.default.isExecutableFile(atPath: ffmpegPath) else {
+            throw XCTSkip("ffmpeg not found at \(ffmpegPath)")
+        }
+
+        // Part A: Buttonless initial VTSM menu PGC must query VTSM command table via currentDomain, not Title domain.
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-dvd-buttonless-\(UUID().uuidString)")
+            let videoTS = dir.appendingPathComponent("VIDEO_TS")
+            try FileManager.default.createDirectory(at: videoTS, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+
+            // Buttonless VTS_01_0.VOB (no PCI NAV pack -> inMenu == false, activeDomain == .vtsm).
+            try Data(repeating: 0xCC, count: 2048).write(to: videoTS.appendingPathComponent("VTS_01_0.VOB"))
+            var titleVOB = Data(repeating: 0xAA, count: 2048)
+            titleVOB.append(Data(repeating: 0xBB, count: 2048))
+            try titleVOB.write(to: videoTS.appendingPathComponent("VTS_01_1.VOB"))
+
+            try buildVMGIIFO(titles: [
+                (vtsn: 1, vtsTTN: 1, pttCount: 1),
+                (vtsn: 1, vtsTTN: 2, pttCount: 1)
+            ]).write(to: videoTS.appendingPathComponent("VIDEO_TS.IFO"))
+
+            let menuPostJumpTT2: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00] // JumpTT 2
+            let titlePostJumpTT1: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] // JumpTT 1
+            try buildVTSIIFO(
+                pttTables: [[(pgcn: 1, pgn: 1)], [(pgcn: 2, pgn: 1)]],
+                pgcs: [
+                    (entryID: 0x81, programMap: [1], cells: [(0, 0)], preCommands: []),
+                    (entryID: 0x82, programMap: [1], cells: [(1, 1)], preCommands: [])
+                ],
+                postCommands: [titlePostJumpTT1],
+                menuPGCs: [
+                    (entryID: 0x83, cells: [(0, 0)])
+                ],
+                menuPostCommands: [[menuPostJumpTT2]]
+            ).write(to: videoTS.appendingPathComponent("VTS_01_0.IFO"))
+
+            let dvd = try DVDMenuSource(path: dir.path)
+            XCTAssertEqual(dvd.activeDomain, .vtsm)
+            XCTAssertFalse(dvd.isInMenu, "Buttonless initial menu PGC has inMenu == false")
+
+            var emitted: [DiscNavigationAction] = []
+            dvd.onProgramChange = { emitted.append($0) }
+
+            let data = try dvd.read(at: 0, count: 4096)
+            XCTAssertEqual(data.count, 2048)
+            XCTAssertTrue(emitted.isEmpty)
+            let eof = try dvd.read(at: 2048, count: 4096)
+            XCTAssertTrue(eof.isEmpty)
+            XCTAssertTrue(emitted.isEmpty)
+
+            dvd.onPlaybackEnded()
+            XCTAssertEqual(emitted, [.jumpTitle(2, generation: 1)], "Must execute VTSM menu PGC post-command (JumpTT 2), not Title PGC post-command")
+            dvd.prepareForProgramSwitch()
+            XCTAssertEqual(dvd.activeDomain, .title)
+            XCTAssertEqual(dvd.activeProgram.pgcn, 2)
+        }
+
+        // Part B: End-to-end PlayerEngine verifies Title 1 post-command JumpTT 2 does not truncate tail frames during read-ahead.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-dvd-tail-\(UUID().uuidString)")
+        let videoTS = root.appendingPathComponent("VIDEO_TS")
+        try FileManager.default.createDirectory(at: videoTS, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rawMenuPath = root.appendingPathComponent("menu.mpg").path
+        let rawTitle1Path = root.appendingPathComponent("title1.mpg").path
+        let rawTitle2Path = root.appendingPathComponent("title2.mpg").path
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=720x480:r=25:d=0.3",
+            "-c:v", "mpeg2video", "-b:v", "1200k", "-f", "mpeg", rawMenuPath
+        ])
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=720x480:r=25:d=0.4",
+            "-c:v", "mpeg2video", "-b:v", "1200k", "-f", "mpeg", rawTitle1Path
+        ])
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=green:s=352x240:r=25:d=0.4",
+            "-c:v", "mpeg2video", "-b:v", "800k", "-f", "mpeg", rawTitle2Path
+        ])
+
+        let jumpTT1: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+        let jumpTT2: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]
+        let navPack = buildFullDVDNavSector(buttons: [
+            DVDButton(index: 1, x1: 120, y1: 140, x2: 360, y2: 200, up: 1, down: 1, left: 0, right: 0, command: jumpTT1)
+        ])
+        var menuVOB = Data()
+        menuVOB.append(navPack)
+        menuVOB.append(try Data(contentsOf: URL(fileURLWithPath: rawMenuPath)))
+        try menuVOB.write(to: videoTS.appendingPathComponent("VIDEO_TS.VOB"))
+
+        let title1Padded = padToSector(try Data(contentsOf: URL(fileURLWithPath: rawTitle1Path)))
+        let title2Padded = padToSector(try Data(contentsOf: URL(fileURLWithPath: rawTitle2Path)))
+        let t1Sectors = UInt32(title1Padded.count / 2048)
+        let t2Sectors = UInt32(title2Padded.count / 2048)
+        var vts1VOB = Data()
+        vts1VOB.append(title1Padded)
+        vts1VOB.append(title2Padded)
+        try vts1VOB.write(to: videoTS.appendingPathComponent("VTS_01_1.VOB"))
+
+        try buildVMGIIFO(titles: [
+            (vtsn: 1, vtsTTN: 1, pttCount: 1),
+            (vtsn: 1, vtsTTN: 2, pttCount: 1)
+        ]).write(to: videoTS.appendingPathComponent("VIDEO_TS.IFO"))
+
+        try buildVTSIIFO(
+            pttTables: [[(pgcn: 1, pgn: 1)], [(pgcn: 2, pgn: 1)]],
+            pgcs: [
+                (entryID: 0x81, programMap: [1], cells: [(0, t1Sectors - 1)], preCommands: []),
+                (entryID: 0x82, programMap: [1], cells: [(t1Sectors, t1Sectors + t2Sectors - 1)], preCommands: [])
+            ],
+            postCommands: [jumpTT2]
+        ).write(to: videoTS.appendingPathComponent("VTS_01_0.IFO"))
+
+        let engine = PlayerEngine()
+        defer { engine.close() }
+        var opts = OpenOptions()
+        opts.discInteractiveMenus = true
+        var req = PlayerEngine.OpenRequest(url: root.path)
+        req.options = opts
+        req.autoplay = false
+        req.hardwareDecoding = false
+
+        try engine.open(req)
+        let dvdMenu = try XCTUnwrap(engine.discMenu as? DVDMenuSource)
+        dvdMenu.sendKey(.activate) // JumpTT 1 while paused
+
+        // Wait until Title 1 is open and Demuxer read-ahead has hit EOF while still paused.
+        let eofDeadline = Date().addingTimeInterval(5.0)
+        while Date() < eofDeadline {
+            if !dvdMenu.isInMenu,
+               dvdMenu.activeProgram.pgcn == 1,
+               engine.demuxer?.reachedEOF == true,
+               engine.state == .paused {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(dvdMenu.activeProgram.pgcn, 1)
+        XCTAssertEqual(engine.demuxer?.reachedEOF, true)
+        XCTAssertFalse(dvdMenu.hasPendingProgramSwitch, "Read-ahead EOF must NOT trigger post-command jump before tail frames play")
+        XCTAssertEqual(engine.info?.videoStreams.first?.width, 720)
+
+        // Now play Title 1 through its tail frames and drive tick() until playback ends -> onPlaybackEnded() -> JumpTT 2!
+        engine.play()
+        let switchDeadline = Date().addingTimeInterval(5.0)
+        var title2Frame: VideoFrame?
+        while Date() < switchDeadline {
+            _ = engine.presenter.frame(for: engine.clock.time, force: false)
+            engine.tick()
+            if dvdMenu.activeProgram.pgcn == 2,
+               engine.info?.videoStreams.first?.width == 352 {
+                title2Frame = engine.presenter.current ?? engine.presenter.frame(for: 0, force: true).0
+                if title2Frame != nil { break }
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+
+        XCTAssertEqual(dvdMenu.activeProgram.pgcn, 2)
+        XCTAssertEqual(engine.info?.videoStreams.first?.width, 352)
+        XCTAssertEqual(engine.info?.videoStreams.first?.height, 240)
+        let decoded2 = try XCTUnwrap(title2Frame, "Post-command JumpTT 2 must fire via onPlaybackEnded() and decode Title 2")
+        XCTAssertEqual(decoded2.width, 352)
+        XCTAssertEqual(decoded2.height, 240)
     }
 
     // MARK: - Synthetic DVD & Decode Helpers
@@ -1569,7 +1991,8 @@ final class DiscMenuTests: XCTestCase {
         cellCommands: [[UInt8]] = [],
         clut: [UInt32] = [],
         cellCommandNumbers: [Int] = [],
-        menuPGCs: [(entryID: UInt8, cells: [(UInt32, UInt32)])] = []
+        menuPGCs: [(entryID: UInt8, cells: [(UInt32, UInt32)])] = [],
+        menuPostCommands: [[[UInt8]]] = []
     ) -> Data {
         // Sector 0: VTSI header, Sector 1: VTS_PTT_SRPT, Sector 2: VTS_PGCI, Sector 3: VTSM_PGCI_UT
         var bytes = [UInt8](repeating: 0, count: menuPGCs.isEmpty ? 8192 : 12288)
@@ -1680,6 +2103,21 @@ final class DiscMenuTests: XCTestCase {
                 bytes[mBase + 2] = 1
                 bytes[mBase + 3] = UInt8(mpgc.cells.count)
                 var mRel = 236
+                let mPost = idx < menuPostCommands.count ? menuPostCommands[idx] : []
+                if !mPost.isEmpty {
+                    writeBE16(&bytes, at: mBase + 228, mRel)
+                    let cmdBase = mBase + mRel
+                    writeBE16(&bytes, at: cmdBase, 0)
+                    writeBE16(&bytes, at: cmdBase + 2, mPost.count)
+                    writeBE16(&bytes, at: cmdBase + 4, 0)
+                    writeBE16(&bytes, at: cmdBase + 6, 8 + mPost.count * 8 - 1)
+                    var cOff = cmdBase + 8
+                    for cmd in mPost {
+                        for b in 0..<8 { bytes[cOff + b] = cmd[b] }
+                        cOff += 8
+                    }
+                    mRel += 8 + mPost.count * 8
+                }
                 writeBE16(&bytes, at: mBase + 230, mRel)
                 bytes[mBase + mRel] = 1
                 mRel += 2
