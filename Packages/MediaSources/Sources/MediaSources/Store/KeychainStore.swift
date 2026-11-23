@@ -17,13 +17,26 @@ public struct KeychainStore: Sendable {
         case oauthToken
         /// Cloud drive developer app credentials (`CloudAppCredential`), stored under `CloudProvider.credentialID`.
         case cloudCredential
+        /// Monotonic configuration revision for a source, preventing stale clients from overwriting sessions.
+        case configRevision
     }
 
     public struct ServerSession: Codable, Sendable, Equatable {
         public var token: String
         public var userID: String?
-        public init(token: String, userID: String? = nil) { self.token = token; self.userID = userID }
+        public var origin: String?
+        public var username: String?
+        public var configRevision: Int?
+        public init(token: String, userID: String? = nil, origin: String? = nil, username: String? = nil, configRevision: Int? = nil) {
+            self.token = token
+            self.userID = userID
+            self.origin = origin
+            self.username = username
+            self.configRevision = configRevision
+        }
     }
+
+    private static let sessionLock = NSLock()
 
     public static let defaultService = "com.freefuse.sources"
 
@@ -130,5 +143,37 @@ public struct KeychainStore: Sendable {
     public func session(for source: UUID) throws -> ServerSession? {
         guard let d = try data(.session, for: source) else { return nil }
         return try? JSONDecoder().decode(ServerSession.self, from: d)
+    }
+
+    public func setConfigRevision(_ revision: Int, for source: UUID) throws {
+        try Self.sessionLock.withLock {
+            try setString(String(revision), .configRevision, for: source)
+        }
+    }
+
+    public func configRevision(for source: UUID) throws -> Int? {
+        try string(.configRevision, for: source).flatMap(Int.init)
+    }
+
+    /// Atomically persists `session` only if the source's stored revision has not advanced past `expectedRevision`
+    /// and no newer/different-binding session is already stored. Returns `false` if rejected as stale.
+    @discardableResult
+    public func setSessionIfCurrent(_ session: ServerSession, expectedRevision: Int, for source: UUID) throws -> Bool {
+        try Self.sessionLock.withLock {
+            if let currentRev = try configRevision(for: source), currentRev > expectedRevision {
+                return false
+            }
+            if let existing = try self.session(for: source) {
+                if let existingRev = existing.configRevision, existingRev > expectedRevision {
+                    return false
+                }
+                if let existingRev = existing.configRevision, existingRev == expectedRevision,
+                   (existing.origin != nil && existing.origin != session.origin || existing.username != nil && existing.username != session.username) {
+                    return false
+                }
+            }
+            try setSession(session, for: source)
+            return true
+        }
     }
 }

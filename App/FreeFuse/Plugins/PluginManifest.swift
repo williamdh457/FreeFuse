@@ -14,12 +14,14 @@ struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
     static let supportedPermissions: Set<String> = [
         "playback.read",
         "playback.control",
+        "screenshot",
         "network",
         "ui",
         "preferences"
     ]
 
     /// 将旧版粗粒度权限（如 `playback`、`osd`、`menu`）映射为细粒度权限集合。
+    /// 注意：`screenshot` 为独立敏感权限，永不随 `playback` 或 `playback.control` 隐式授予。
     var normalizedPermissions: Set<String> {
         var result = Set<String>()
         for raw in permissions {
@@ -39,6 +41,18 @@ struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
     func hasPermission(_ permission: String) -> Bool {
         normalizedPermissions.contains(permission)
     }
+
+    static func permissionDisplayName(_ permission: String) -> String {
+        switch permission {
+        case "playback.read": return "播放状态读取"
+        case "playback.control": return "播放控制"
+        case "screenshot": return "画面截屏（独立权限）"
+        case "network": return "HTTPS 网络访问"
+        case "ui": return "界面与菜单"
+        case "preferences": return "偏好存储"
+        default: return permission
+        }
+    }
 }
 
 /// 用户明确授权的插件记录（按脚本 SHA-256 与权限集合绑定）。
@@ -49,7 +63,7 @@ struct ApprovedPluginRecord: Codable, Equatable, Sendable {
     let approvedPermissions: Set<String>
 }
 
-/// 跨线程传递的播放器只读快照（避免 JS 线程同步阻塞 MainActor）。
+/// 跨线程/跨进程传递的播放器只读快照。
 struct PluginPlayerSnapshot: Sendable, Equatable {
     struct AudioTrack: Sendable, Equatable {
         let id: String
@@ -72,9 +86,26 @@ struct PluginPlayerSnapshot: Sendable, Equatable {
     var title: String = ""
     var audioTracks: [AudioTrack] = []
     var subtitleTracks: [SubtitleTrack] = []
+
+    var ipcSnapshot: PluginIPCPlayerSnapshot {
+        PluginIPCPlayerSnapshot(
+            isPlaying: isPlaying,
+            position: position,
+            duration: duration,
+            rate: rate,
+            volume: volume,
+            title: title,
+            audioTracks: audioTracks.map {
+                PluginIPCPlayerSnapshot.AudioTrack(id: $0.id, title: $0.title, detail: $0.detail, index: $0.index)
+            },
+            subtitleTracks: subtitleTracks.map {
+                PluginIPCPlayerSnapshot.SubtitleTrack(id: $0.id, title: $0.title, detail: $0.detail)
+            }
+        )
+    }
 }
 
-/// 可安全跨队列传递的轻量值类型（禁止跨队列传递 `JSValue`）。
+/// 可安全跨队列/跨进程传递的轻量值类型（禁止跨队列传递 `JSValue`）。
 enum PluginSendableValue: Sendable, Equatable {
     case null
     case bool(Bool)
@@ -95,8 +126,10 @@ enum PluginSendableValue: Sendable, Equatable {
         case let v as Int32:
             self = .int(Int(v))
         case let v as Double:
+            guard v.isFinite else { return nil }
             self = .double(v)
         case let v as Float:
+            guard v.isFinite else { return nil }
             self = .double(Double(v))
         case let v as String:
             self = .string(v)
@@ -117,22 +150,15 @@ enum PluginSendableValue: Sendable, Equatable {
         }
     }
 
-    var foundationObject: Any {
+    var ipcValue: PluginIPCValue {
         switch self {
-        case .null:
-            return NSNull()
-        case .bool(let v):
-            return v
-        case .int(let v):
-            return v
-        case .double(let v):
-            return v
-        case .string(let v):
-            return v
-        case .array(let arr):
-            return arr.map(\.foundationObject)
-        case .dictionary(let dict):
-            return dict.mapValues(\.foundationObject)
+        case .null: return .null
+        case .bool(let v): return .bool(v)
+        case .int(let v): return .int(v)
+        case .double(let v): return .double(v)
+        case .string(let v): return .string(v)
+        case .array(let arr): return .array(arr.map(\.ipcValue))
+        case .dictionary(let dict): return .dictionary(dict.mapValues(\.ipcValue))
         }
     }
 
@@ -153,6 +179,18 @@ struct PluginMenuItem: Identifiable, Equatable, Sendable {
     let id: String
     let pluginID: String
     let title: String
+
+    init(id: String, pluginID: String, title: String) {
+        self.id = id
+        self.pluginID = pluginID
+        self.title = title
+    }
+
+    init(ipcItem: PluginIPCMenuItem) {
+        self.id = ipcItem.id
+        self.pluginID = ipcItem.pluginID
+        self.title = ipcItem.title
+    }
 }
 
 /// 插件运行日志条目。

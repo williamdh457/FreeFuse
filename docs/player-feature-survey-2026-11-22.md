@@ -52,31 +52,46 @@
    - 支持 15/30/45/60 分钟倒计时或“本集结束后暂停”，标题栏实时显示剩余时间胶囊。
    - 修复了窄竖屏窗口（如 `300×533`）下悬浮控制条左右边缘裁切问题（`width < 420` 自动进入紧凑模式）。
 
-### 本轮补充落地（P1–P3 补齐及第一轮 Review 闭环修复，Commit `38b01e1` / `3ad1c89` / `df87c4e` / `5f4a1d7` / `30795d4` / `14e693c` + 本次闭环修复）
-9. **二次元线条增强 / 去色带 / CAS / 自定义 Metal 着色器管线**（Commit `38b01e1` / `30795d4` / `14e693c`）
-   - 内核：`Sources/FuseCore/Render/Shaders/postprocess.metal`、`ShaderPipeline.swift`、`MetalContext.swift`，接入 `MetalVideoView` 后处理管线。
-   - 支持二次元线条增强（快速/高画质，自研同分辨率线条强化与去振铃滤镜，可独立开关并自动从系统视频层切回 Metal）、去色带（Deband）、对比度自适应锐化（CAS，零强度严格透传、按 EDR headroom 归一化）与自定义 `.metal` 后台防抖热重载（保留上一有效管线）。
-10. **MusicPlayer Hi-Fi 硬件采样率自动匹配与独占模式**（Commit `38b01e1` / `14e693c`）
-    - 内核：`Sources/FuseCore/Audio/CoreAudioHardwareControl.swift`（HAL 标称采样率切换、正确校验 `kAudioDevicePropertyHogMode` toggle 语义与 owner、默认设备切换监听与安全恢复）。
-    - 交互：`MusicPlayer.swift` 状态胶囊区分精确/整数倍/独占/共享输出，窗口关闭先同步停音频再恢复 HAL 设备状态（实际 DAC 独占效果仍待真实硬件验收）。
-11. **杜比视界（DV L1/L2/L8 Target Trim + P7 FEL 12-bit 重建）与多窗口 HDR10+**（Commit `3ad1c89` / `14e693c`）
-    - 内核：`DolbyVision.swift`、`DolbyRPUParser.swift`、`DoviELDecoder.swift`、`NativeVTDecoder.swift`、`HDR10Plus.swift`（1–3 窗口，含原生 VT 像素坐标归一化与多窗峰值/混合规则）、`video.metal`、`VideoRenderer.swift`、`PlayerEngine.swift`。
-    - 支持基于 RPU L1/L2/L8 的 Target Trim 插值（含 `msWeight`/`clipTrim` 与中性透传）、按规范码值数学重建 P7 FEL `LINEAR_DZ`（严格区分 FEL 与 MEL，EL 解码从参数集推导分辨率并有界等待配对；真实 P7 FEL 片源与硬件 EDR 对比仍待实机验收）。
-12. **蓝光（HDMV IGS / BD-J）与纯 Swift DVD 交互菜单引擎**（Commit `df87c4e` / `30795d4` / `14e693c`）
-    - 内核：`DiscMenuEngine.swift`、`BlurayMenuSource.swift`（`libbluray` 顺序事件泵、回调生命周期屏障与 PG/IG 独立叠加层）、`DVDMenuSource.swift`（纯 Swift DVD PCI NAV 有界解析 + DVD-Video 规范 VM 状态机 + 3 纹理环形缓冲 Metal 叠加层，零外部下载），经 `DirectSequentialInput` 旁路预读避免假 EOF。
-    - 交互：`PlayerController`、`PlayerInteractionView`、`AdvancedOptionsPanel` 支持鼠标悬停/点击（含旋转翻转逆变换）、键盘方向/确认/返回、光盘菜单遥控面板及节目切换管线重置（完整真实蓝光 BD-J/DVD 盘片导航仍待实机盘片验收）。
-13. **IINA 级 JS 插件系统**（Commit `14e693c`）
-    - 内核：`App/FreeFuse/Plugins/{PluginManifest,PluginRuntime,PluginManager}.swift`（独立串行 `jsQueue` 持有的 `JavaScriptCore` 沙盒、500 ms 超时保护与递归限制、细粒度权限审批与 SHA-256 哈希绑定、`ff.http` 仅 HTTPS 与逐跳 DNS/私网 SSRF 拦截、同卷原子替换安装）。
-    - 界面：设置页“插件”面板支持明确人工授权并启用/重载/安装/打开目录/查看控制台日志，首次启动在 `~/Library/Application Support/FreeFuse/Plugins/` 生成 2 个默认停用（`defaultEnabled: false`）的示例脚本（`auto-speed-by-genre`、`chapter-skip-helper`）。
-14. **国内网盘与 NAS 专协议直连**（Commit `5f4a1d7` / `14e693c`）
-    - 内核：`Packages/MediaSources` 新增夸克网盘（Cookie 仅限授权官方域、跨源剥离）、天翼云盘（分片/短页分页与 `checkBatchTask` 轮询，`.cookieSession` 凭据存 Keychain）以及飞牛影视（`FnOSClient`）、极空间（`ZSpaceClient`）专连适配器（合并并发登录、`itemsPage` 完整性校验防误删、默认 HTTPS）。
-    - 界面：`CloudShareForm`、`AddShareSheet`、`FilesViews`、`Components.swift` 补齐对应表单（HTTP 明文连接需显式勾选局域网开关）与图标配色（真实固件接口兼容性仍待授权真机验收）。
+### 本轮补充落地（P1–P3 补齐及第二轮深度安全与内核闭环修复，含阶段 1 跨模块集成）
+9. **二次元线条增强 / 去色带 / 自研 CAS / 自定义 Metal 着色器管线**（Commit `38b01e1` / `30795d4` / `14e693c` + 深度闭环）
+   - 内核：`Sources/FuseCore/Render/Shaders/postprocess.metal`、`ShaderPipeline.swift`、`MetalVideoView.swift`。
+   - `PostUniforms` 显式传递 `(lumaScale, isLinear, gamutMode)`，按 `OutputConfig` 精准区分 `.rgba16Float` 线性 BT.709 / 线性 Display P3、`.bgra8Unorm_srgb` 与 `.bgra8Unorm` 编码域（Deband 抖动仅在编码域生效）；预绘制失败直绘原帧、`nextDrawable() == nil` 不误提交叠加版本、清除自定义着色器立即停掉 `DispatchSource` watcher 并递增 `compileGeneration` 丢弃在途编译。
+   - 界面：CAS 锐化诚实标注为“自研对比度自适应锐化 (CAS)”；处于画中画 / AirPlay 系统视频输出时明确提示并禁用 Metal 后处理控件。
+10. **MusicPlayer Hi-Fi 硬件采样率自动匹配与独占模式**（Commit `38b01e1` / `14e693c` + 深度闭环）
+    - 内核：`Sources/FuseCore/Audio/CoreAudioHardwareControl.swift` 升级为多设备字典租约 `savedRatesByDevice` 与 `ownedHogDevices`，切换默认设备不覆盖未恢复记录，严格区分本实例租约与外部同 PID 已持有状态，读回失败（`nil`）保留租约记录不误丢弃。
+    - 交互：`MusicPlayer.swift` 先经 `av_find_best_stream` 确认实际选中音轨采样率再启动输出，实时响应设置页 Hi-Fi 开关重配，状态胶囊分别展示“硬件标称采样率”与“系统音频输出路由”；已在 macOS 静音状态下完成本机 CoreAudio 只读探测断言。
+    - 待实机验收：**外接 USB DAC** 的实际独占模式与硬件采样率切换仍待外接硬件实测。
+11. **杜比视界（DV L1/L2/L8 Target Trim + P7 FEL 12-bit 重建）与多窗口 HDR10+**（Commit `3ad1c89` / `14e693c` + 深度闭环）
+    - 内核：`DolbyVision.swift`、`DolbyRPUParser.swift`、`DoviELDecoder.swift`、`NativeVTDecoder.swift`、`HDR10Plus.swift`、`video.metal`、`VideoRenderer.swift`、`PlayerEngine.swift`。
+    - HDR10+ 局部窗隔离：主窗 0 无 `tone_mapping_flag` 时保持 `hasGlobalCurve = false`（回退 BT.2390），局部窗 1/2 独立走 `ext.hdr10pWin1/2` 且不污染全局 `srcPeak`，支持旋转椭圆遮罩与 `.pixel`/`.normalized` 坐标校验。
+    - DV Trim/FEL 路由与诚实状态：`DoviTrimPass` 保留 L10 `targetMinNits`/`targetPrimaries`（同峰值优先匹配色域 > L8 > 黑位），L1 黑位/均亮经 `ext.trim2` 传入 shader；`PlayerEngine` 将 `RenderSettings.requiresMetalForDolbyVision(_:)` 纳入 `_open` 与 `reconsiderVideoRoute`；`DoviELDecoder.reset()` 保留参数集防 seek 丢失；`MetalVideoView` 同步 `renderer.lastFrameFELApplied` 至引擎，`stats` 仅在真实完成 EL 上传与有效 NLQ 合成后报 `"Metal-DV-P7-FEL-reconstructed"`，否则诚实报 `"Metal-DV-P7-BL+RPU"` / `"Metal-DV-disabled"`；已在真实 DV 样片（`Test Jellyfin 1080p DV P5.mp4`、`P8.1.mp4`）上通过 RPU + 离屏像素校验与合成 P7 FEL/MEL 独立断言。
+    - 待实机验收：**真实商业 P7 FEL Remux** 片源与外接 EDR 显示对比仍待实机验收。
+12. **蓝光（HDMV IGS / BD-J）与纯 Swift DVD 交互菜单引擎**（Commit `df87c4e` / `30795d4` / `14e693c` + 深度闭环）
+    - 内核：`DiscMenuEngine.swift`、`DVDMenuSource.swift`、`BlurayMenuSource.swift`、`Demuxer.swift`、`PlayerEngine.swift`、`PlaybackSession.swift`。
+    - DVD 真 IFO 解析与节目换代重建：`DVDIFOParser` 解析 `VIDEO_TS.IFO`（`TT_SRPT`）与 `VTS_xx_0.IFO`（`VTS_PTT_SRPT`/`VTS_PGCI`），按 PGC cell 扇区切片播放并精确对齐 `libdvdnav` 全部指令与比较位字段；`PlayerEngine.handleDiscProgramChange` 在 `.programChanged`/`.jumpTitle` 时停止旧 `Demuxer`/解码器、保留 `menu` 并调用 `prepareForProgramSwitch()`，以新 `Demuxer`（新 AVIO/流表/队列）与新解码器执行真实节目换代重建；已在 `ffmpeg` 合成的真实多标题 DVD（含 980 字节 PCI NAV 包、`VIDEO_TS.IFO`/`VTS_01_0.IFO`、`VTS_01_1.VOB`）上端到端验证菜单绘制 → `JumpTT 1/2` → 换代重建并解出 720×480 与 352×240 视频帧。
+    - 蓝光与叠加同步：`BlurayMenuSource` 接入 `CancellationToken`、移除假 EOF 计数、全 `libbluray` 调用串行至 `bdQueue`、维护按 PTS 排序的 BG/PG/IG 叠加层；`DiscMenuOverlay` 3 槽纹理环绑定 `MTLCommandBuffer.addCompletedHandler` 同步释放；`PlayerController` 将 `userRotation`/`flipHorizontal`/`flipVertical` 同步至 `discMenu?.overlay.transform`，与 `PlayerInteractionView.normalizedVideoPoint` 使用统一几何映射。
+    - 待实机验收：**真实 BD-J 实体盘**（含 JVM/Xlet 复杂交互）仍待实机盘片验收。
+13. **IINA 级 JS 插件系统（方案 A：独立可强杀 Helper 进程 + DNS-Pinned HTTPS）**（Commit `14e693c` + 方案 A 闭环）
+    - 内核：`App/FreeFusePluginHost/{main.swift,PinnedHTTPSClient.swift,IPCProtocol.swift}`、`App/FreeFuse/Plugins/{PluginManifest,PluginRuntime,PluginManager}.swift`、`App/project.yml`。
+    - 独立进程沙盒：每个启用插件运行在独立 `FreeFusePluginHost` 子进程（设 `setrlimit` 内存/文件/FD 上限，嵌入并签名于 `FreeFuse.app/Contents/MacOS/FreeFusePluginHost`）；宿主一次性读取并校验入口脚本字节（`O_NOFOLLOW` + `<=512 KiB` + SHA-256）通过 stdin 直传，彻底消除 TOCTOU；超时（`>500 ms`）或高频异步事件回路直接 `SIGTERM` + 50 ms 后 `SIGKILL` 强杀。
+    - 网络与会话隔离：`PinnedHTTPSClient` 预留并发槽（`<=4`）后 `getaddrinfo` 全量校验并拒绝私网/回环/链路本地/ULA/CGNAT/组播及 IPv4-mapped IPv6（`::ffff:0:0/96`），经 `NWConnection` 直连数值 IP 并绑定 TLS SNI + `SecPolicyCreateSSL(true, originalHost)` + `Host:` 头，逐跳拦截重定向（`<=3` 跳、禁 HTTP 降级）与 `>1 MiB` 流式截断；拆出独立 `"screenshot"` 权限；`PlayerController` 按稳定窗口/会话身份向 `PluginManager` 注册与透传事件/菜单触发，杜绝多窗口串台；`installPlugin` 先完成落盘原子提交再切换内存与授权状态。
+14. **国内网盘与 NAS 专协议直连（安全加固 + 增量防误删）**（Commit `5f4a1d7` / `14e693c` + 深度闭环）
+    - 内核：`Sources/FuseCore/Input/HTTPSource.swift`、`Packages/MediaSources`（`ChinaProviders.swift`、`FnOSClient.swift`、`ZSpaceClient.swift`、`KeychainStore.swift`、`SourceRegistry.swift`）、`Sources/FreeFuseBackend/ServerIndex.swift`。
+    - 播放 `RangeTransport` 禁止 HTTPS→HTTP 降级并按完整 `(scheme, host, port)` 跨源剥离 `Authorization`/`Cookie`；夸克下载域收紧至精确官方下载子域白名单；NAS 会话绑定 `origin`/`username`/`configRevision` 并通过 `setSessionIfCurrent` 防过期客户端覆盖，明文 HTTP 严格限定显式授权的局域网/回环地址。
+    - 绝对防误删：`ServerItemPage.authoritativeComplete` 拒绝在缺少 `total`/`has_more` 时凭短页推定全量完成，固定 `page += 1` 翻页且遇坏行抛 `decoding`；`ServerIndex` 仅在全量权威完整且无重复页时才执行 `isMissing` 与删除（已通过真实 GRDB 数据库端到端回归测试）。
+    - 待实机验收：**真实飞牛（fnOS）/ 极空间固件** 实机协议与版本差异仍待授权真机验收。
+
+### 仍待外接硬件 / 实体环境实测的 4 项
+1. **外接 USB DAC**：真实硬件独占模式（Hog Mode）与无重采样标称采样率切换。
+2. **真实飞牛 / 极空间固件**：真实 NAS 设备固件接口、分页字段与鉴权续期兼容性。
+3. **真实 BD-J 实体盘**：商业蓝光原盘（含 BD-J JVM / 复杂 HDMV 菜单与多角度）实盘导航。
+4. **真实商业 P7 FEL Remux**：真实杜比视界 Profile 7 FEL 双层片源解码与外接 EDR 显示器实测对比。
 
 ### 最新验证结果
-- `swift test --filter FuseCoreTests`：**128 项执行，1 项预置缺失跳过（`SubtitleSyncTests.testAlignerOnRealDialogue`），0 失败**（涵盖 `ShaderAndHiFiTests` 7/7、`DolbyVisionFullTests` 8/8、`ProcessingTests` 12/12、`DiscMenuTests` 7/7、`ColorMathTests` 5/5、`StaticHDRMetadataTests` 3/3 等全部核心测试）。
-- `swift test --filter BackendTests`：**22 项执行，2 项预置测试服务跳过，0 失败**。
-- `(cd Packages/MediaSources && swift test)`：**7 项 XCTest + 96 项 Swift Testing 全部通过，0 失败**（包含 `CloudTests` 与 `ChinaServerTests`）。
-- `./scripts/build_app.sh`：Debug 签名版 `FreeFuse.app` 编译成功（0 错误），静默无声启动冒烟通过（macOS 输出保持静音，示例插件目录成功生成）。
+- `swift test --filter FuseCoreTests`：**146 项执行，1 项预置缺失跳过（`SubtitleSyncTests.testAlignerOnRealDialogue`），0 失败**（含 `PluginSandboxTests` 4/4、`ShaderAndHiFiTests` 12/12、`DolbyVisionFullTests` 13/13、`DiscMenuTests` 11/11、`ProcessingTests`、`ColorMathTests`、`StaticHDRMetadataTests` 等全量通过）。
+- `swift test --filter BackendTests`：**24 项执行，2 项预置测试服务跳过，0 失败**（含 `HTTPSource` 降级/跨源剥离与真实 GRDB NAS 防误删端到端回归）。
+- `(cd Packages/MediaSources && swift test)`：**7 项 XCTest + 101 项 Swift Testing 全部通过，0 失败**（含 `CloudTests` 与 `ChinaServerTests`）。
+- `./scripts/build_app.sh`：Debug 签名版 `FreeFuse.app`（含嵌入签名的 `FreeFusePluginHost`）编译通过（0 错误）。
 
 ---
 

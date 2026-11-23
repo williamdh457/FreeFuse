@@ -1,4 +1,5 @@
 import CoreAudio
+import CoreGraphics
 import Metal
 import XCTest
 @testable import FuseCore
@@ -176,13 +177,14 @@ final class ShaderAndHiFiTests: XCTestCase {
         }
         writeBGRA8(sdrSrc, pixels: sdrPixels)
 
+        let sdrSpace = PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0)
+
         let cbCAS0 = try XCTUnwrap(ctx.queue.makeCommandBuffer())
         let outCAS0 = pipeline.process(
             sourceTexture: sdrSrc,
             targetFormat: .bgra8Unorm_srgb,
             settings: PostProcessSettings(sharpenCAS: true, casStrength: 0.0),
-            lumaScale: 1.0,
-            colorSpaceMode: 0.0,
+            workingSpace: sdrSpace,
             commandBuffer: cbCAS0
         )
         cbCAS0.commit()
@@ -195,8 +197,7 @@ final class ShaderAndHiFiTests: XCTestCase {
             sourceTexture: sdrSrc,
             targetFormat: .bgra8Unorm_srgb,
             settings: PostProcessSettings(deband: true, debandStrength: 0.8),
-            lumaScale: 1.0,
-            colorSpaceMode: 0.0,
+            workingSpace: sdrSpace,
             commandBuffer: cbDeband
         )
         cbDeband.commit()
@@ -209,8 +210,7 @@ final class ShaderAndHiFiTests: XCTestCase {
             sourceTexture: sdrSrc,
             targetFormat: .bgra8Unorm_srgb,
             settings: PostProcessSettings(animeMode: .fast),
-            lumaScale: 1.0,
-            colorSpaceMode: 0.0,
+            workingSpace: sdrSpace,
             commandBuffer: cbAnime
         )
         cbAnime.commit()
@@ -219,6 +219,7 @@ final class ShaderAndHiFiTests: XCTestCase {
         XCTAssertNotEqual(outAnimePixels, sdrPixels, "Anime line enhancement should modify edge pixels")
 
         // 2. EDR .rgba16Float: CAS strength == 0 is identity; CAS strength > 0 sharpens HDR >1.0; Deband skips 8-bit dither
+        let edrSpace = PostWorkingSpace(lumaScale: 3.0, isLinear: true, gamutMode: 1.0)
         let edrSrc = try makeTestTexture(device: ctx.device, format: .rgba16Float, width: w, height: h)
         var edrPixels = [Float](repeating: 0, count: w * h * 4)
         for y in 0..<h {
@@ -238,8 +239,7 @@ final class ShaderAndHiFiTests: XCTestCase {
             sourceTexture: edrSrc,
             targetFormat: .rgba16Float,
             settings: PostProcessSettings(sharpenCAS: true, casStrength: 0.0),
-            lumaScale: 3.0,
-            colorSpaceMode: 1.0,
+            workingSpace: edrSpace,
             commandBuffer: cbEDRCAS0
         )
         cbEDRCAS0.commit()
@@ -253,8 +253,7 @@ final class ShaderAndHiFiTests: XCTestCase {
             sourceTexture: edrSrc,
             targetFormat: .rgba16Float,
             settings: PostProcessSettings(sharpenCAS: true, casStrength: 0.8),
-            lumaScale: 3.0,
-            colorSpaceMode: 1.0,
+            workingSpace: edrSpace,
             commandBuffer: cbEDRCAS
         )
         cbEDRCAS.commit()
@@ -263,7 +262,7 @@ final class ShaderAndHiFiTests: XCTestCase {
         let maxSharpDiff = zip(edrPixels, outEDRCASPixels).map { abs($0 - $1) }.max() ?? 0
         XCTAssertGreaterThan(maxSharpDiff, 0.01, "CAS with lumaScale=3.0 must sharpen EDR >1.0 edges without collapsing amp")
 
-        // Flat HDR texture with Deband enabled should not inject 8-bit dither noise when colorSpaceMode == 1.0
+        // Flat HDR texture with Deband enabled should not inject 8-bit dither noise when isLinear == true
         let flatHDR = try makeTestTexture(device: ctx.device, format: .rgba16Float, width: 16, height: 16)
         let flatPixels = (0..<(16 * 16)).flatMap { _ -> [Float] in [2.0, 2.0, 2.0, 1.0] }
         writeRGBA16F(flatHDR, pixels: flatPixels)
@@ -272,15 +271,88 @@ final class ShaderAndHiFiTests: XCTestCase {
             sourceTexture: flatHDR,
             targetFormat: .rgba16Float,
             settings: PostProcessSettings(deband: true, debandStrength: 0.8),
-            lumaScale: 3.0,
-            colorSpaceMode: 1.0,
+            workingSpace: edrSpace,
             commandBuffer: cbFlatDeband
         )
         cbFlatDeband.commit()
         cbFlatDeband.waitUntilCompleted()
         let outFlatPixels = readRGBA16F(try copyToShared(outFlatDeband, device: ctx.device, queue: ctx.queue))
         let maxFlatDiff = zip(flatPixels, outFlatPixels).map { abs($0 - $1) }.max() ?? 0
-        XCTAssertLessThan(maxFlatDiff, 1e-3, "8-bit triNoise must be disabled in EDR colorSpaceMode=1.0")
+        XCTAssertLessThan(maxFlatDiff, 1e-3, "8-bit triNoise must be disabled in linear working space")
+    }
+
+    func testShaderPipelineRGBA16FloatSRGBvsP3PixelBehavior() throws {
+        // 1. Verify OutputConfig -> PostWorkingSpace mapping across all 4 surface configs
+        let cfg16fSRGB = OutputConfig(pixelFormat: .rgba16Float, colorSpaceName: CGColorSpace.extendedLinearSRGB as String, wantsEDR: false)
+        let cfg16fP3 = OutputConfig(pixelFormat: .rgba16Float, colorSpaceName: CGColorSpace.extendedLinearDisplayP3 as String, wantsEDR: true)
+        let cfg8sRGB = OutputConfig(pixelFormat: .bgra8Unorm_srgb, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
+        let cfg8Unorm = OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
+
+        let ws16fSRGB = PostWorkingSpace.from(outputConfig: cfg16fSRGB, displayHeadroom: 3.0)
+        XCTAssertEqual(ws16fSRGB, PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0))
+
+        let ws16fP3 = PostWorkingSpace.from(outputConfig: cfg16fP3, displayHeadroom: 3.0)
+        XCTAssertEqual(ws16fP3, PostWorkingSpace(lumaScale: 3.0, isLinear: true, gamutMode: 1.0))
+
+        let ws8sRGB = PostWorkingSpace.from(outputConfig: cfg8sRGB, displayHeadroom: 2.0)
+        XCTAssertEqual(ws8sRGB, PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0))
+
+        let ws8Unorm = PostWorkingSpace.from(outputConfig: cfg8Unorm, displayHeadroom: 2.0)
+        XCTAssertEqual(ws8Unorm, PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 0.0))
+
+        // 2. Pixel assertion: .rgba16Float with BT.709 (extendedLinearSRGB) vs Display P3 (extendedLinearDisplayP3)
+        // Construct a red/green edge that is nearly isoluminant in BT.709 (R=1.0 -> Y709=0.2126 vs G=0.2973 -> Y709=0.2126),
+        // while in P3 R=1.0 -> YP3=0.228975 vs G=0.2973 -> YP3=0.20565 (distinct luminance gradient).
+        let ctx = MetalContext.shared
+        let pipeline = ShaderPipeline(context: ctx)
+        let w = 32, h = 32
+        let src = try makeTestTexture(device: ctx.device, format: .rgba16Float, width: w, height: h)
+        var pixels = [Float](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                if x < w / 2 {
+                    pixels[idx + 0] = 1.0
+                    pixels[idx + 1] = 0.0
+                    pixels[idx + 2] = 0.0
+                } else {
+                    pixels[idx + 0] = 0.0
+                    pixels[idx + 1] = 0.2973
+                    pixels[idx + 2] = 0.0
+                }
+                pixels[idx + 3] = 1.0
+            }
+        }
+        writeRGBA16F(src, pixels: pixels)
+
+        let settings = PostProcessSettings(animeMode: .fast)
+
+        let cbSRGB = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let outSRGB = pipeline.process(
+            sourceTexture: src,
+            targetFormat: .rgba16Float,
+            settings: settings,
+            workingSpace: PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0),
+            commandBuffer: cbSRGB
+        )
+        cbSRGB.commit()
+        cbSRGB.waitUntilCompleted()
+        let outSRGBPixels = readRGBA16F(try copyToShared(outSRGB, device: ctx.device, queue: ctx.queue))
+
+        let cbP3 = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let outP3 = pipeline.process(
+            sourceTexture: src,
+            targetFormat: .rgba16Float,
+            settings: settings,
+            workingSpace: PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 1.0),
+            commandBuffer: cbP3
+        )
+        cbP3.commit()
+        cbP3.waitUntilCompleted()
+        let outP3Pixels = readRGBA16F(try copyToShared(outP3, device: ctx.device, queue: ctx.queue))
+
+        let maxGamutDiff = zip(outSRGBPixels, outP3Pixels).map { abs($0 - $1) }.max() ?? 0
+        XCTAssertGreaterThan(maxGamutDiff, 1e-3, ".rgba16Float extendedLinearSRGB vs extendedLinearDisplayP3 must produce distinct luma-driven pixels")
     }
 
     func testCustomMetalShaderValidAndInvalidFallback() throws {
@@ -368,6 +440,64 @@ final class ShaderAndHiFiTests: XCTestCase {
         XCTAssertLessThan(abs(Int(out2Pixels[0]) - 100), 3)
     }
 
+    func testCustomShaderClearStopsWatcherImmediately() throws {
+        let ctx = MetalContext.shared
+        let pipeline = ShaderPipeline(context: ctx)
+        let src = try makeTestTexture(device: ctx.device, format: .bgra8Unorm, width: 16, height: 16)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+        let shaderURL = tmpDir.appendingPathComponent("ff_test_clear_\(UUID().uuidString).metal")
+        defer { try? FileManager.default.removeItem(at: shaderURL) }
+
+        let validSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VSOut { float4 pos [[position]]; float2 uv; };
+        fragment float4 customPostFragment(VSOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {
+            return tex.sample(s, in.uv);
+        }
+        """
+        try validSource.write(to: shaderURL, atomically: true, encoding: .utf8)
+
+        let compiledExp = expectation(description: "initial compile before clear")
+        var postClearCallbackCount = 0
+        var cleared = false
+        pipeline.onCustomShaderStateChange = { err in
+            if !cleared, err == nil {
+                compiledExp.fulfill()
+            } else if cleared {
+                postClearCallbackCount += 1
+            }
+        }
+
+        let cb = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        _ = pipeline.process(
+            sourceTexture: src,
+            targetFormat: .bgra8Unorm,
+            settings: PostProcessSettings(customShaderPath: shaderURL.path),
+            commandBuffer: cb
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+        wait(for: [compiledExp], timeout: 5.0)
+
+        XCTAssertTrue(pipeline.hasActiveCustomShaderWatcher, "Watcher should be active after custom shader setup")
+        let genBefore = pipeline.currentCompileGeneration
+
+        cleared = true
+        pipeline.clearCustomShader()
+
+        XCTAssertGreaterThan(pipeline.currentCompileGeneration, genBefore, "clearCustomShader must increment compileGeneration")
+        XCTAssertFalse(pipeline.hasActiveCustomShaderWatcher, "clearCustomShader must stop DispatchSource watchers immediately")
+        XCTAssertNil(pipeline.lastCustomShaderError)
+
+        // Mutate the file after clearing and verify no watcher event triggers recompilation
+        try "invalid metal code after clear !!!".write(to: shaderURL, atomically: true, encoding: .utf8)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertEqual(postClearCallbackCount, 0, "Cleared watcher must not recompile on subsequent file edits")
+        XCTAssertFalse(pipeline.hasActiveCustomShaderWatcher)
+    }
+
     func testCoreAudioBestMatchingSampleRate() {
         let standardRanges: [ClosedRange<Double>] = [
             44100...44100,
@@ -402,12 +532,24 @@ final class ShaderAndHiFiTests: XCTestCase {
     }
 
     func testCoreAudioDefaultOutputDeviceReadOnlyQuery() {
+        // Strictly read-only HAL probe on local machine (never unmute, never play sound, never write HAL properties)
         let control = CoreAudioHardwareControl()
         if let info = control.defaultOutputDeviceInfo() {
             XCTAssertFalse(info.name.isEmpty)
             XCTAssertGreaterThan(info.currentRate, 0)
             XCTAssertFalse(info.supportedRanges.isEmpty)
+            let rateSupported = info.supportedRanges.contains { range in
+                range.contains(info.currentRate)
+                    || abs(range.lowerBound - info.currentRate) <= 1.0
+                    || abs(range.upperBound - info.currentRate) <= 1.0
+            }
+            XCTAssertTrue(rateSupported, "Current nominal rate \(info.currentRate) should be within reported supported ranges")
+            if let hogOwner = control.hogOwnerPID(on: info.id) {
+                XCTAssertTrue(hogOwner == -1 || hogOwner > 0, "Hog owner PID must be -1 (unowned) or a valid positive PID")
+            }
         }
+        XCTAssertTrue(control.managedRateDeviceIDs.isEmpty)
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty)
     }
 
     func testCoreAudioMockHogModeAndDeviceLifecycle() {
@@ -418,65 +560,65 @@ final class ShaderAndHiFiTests: XCTestCase {
         let s1 = control.matchSampleRate(44100, exclusive: true)
         XCTAssertTrue(s1.matched)
         XCTAssertTrue(s1.exclusive)
-        XCTAssertEqual(hal.hogOwner, getpid())
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
         XCTAssertEqual(hal.setHogCallCount, 1)
 
         let s2 = control.matchSampleRate(96000, exclusive: true)
         XCTAssertTrue(s2.matched)
         XCTAssertTrue(s2.exclusive)
-        XCTAssertEqual(hal.hogOwner, getpid())
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
         XCTAssertEqual(hal.setHogCallCount, 1, "Must not re-write getpid() when already owning hog mode")
 
         // 2. External sample rate change must NOT be clobbered on restore
-        hal.sampleRate = 88200 // changed externally away from applied 96000
+        hal.setRate(88200, for: 100) // changed externally away from applied 96000
         control.restore()
-        XCTAssertEqual(hal.sampleRate, 88200, "External rate change must not be overwritten on restore")
-        XCTAssertEqual(hal.hogOwner, -1)
+        XCTAssertEqual(hal.rate(for: 100), 88200, "External rate change must not be overwritten on restore")
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
 
         // 3. Third-party process owner rejection
-        hal.sampleRate = 48000
-        hal.hogOwner = 99999
+        hal.setRate(48000, for: 100)
+        hal.setHogOwner(99999, for: 100)
         hal.setHogCallCount = 0
         let s3 = control.matchSampleRate(96000, exclusive: true)
         XCTAssertTrue(s3.matched)
         XCTAssertFalse(s3.exclusive)
         XCTAssertEqual(hal.setHogCallCount, 0)
-        XCTAssertEqual(hal.hogOwner, 99999)
+        XCTAssertEqual(hal.hogOwner(for: 100), 99999)
         control.restore()
 
         // 4. Restore failure retention (both rate and hog)
-        hal.sampleRate = 48000
-        hal.hogOwner = -1
+        hal.setRate(48000, for: 100)
+        hal.setHogOwner(-1, for: 100)
         let s4 = control.matchSampleRate(96000, exclusive: true)
         XCTAssertTrue(s4.matched)
         XCTAssertTrue(s4.exclusive)
-        XCTAssertEqual(hal.sampleRate, 96000)
-        XCTAssertEqual(hal.hogOwner, getpid())
+        XCTAssertEqual(hal.rate(for: 100), 96000)
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
 
-        hal.failSetRate = true
-        hal.failReleaseHog = true
+        hal.failSetRateDevices.insert(100)
+        hal.failReleaseHogDevices.insert(100)
         control.restore()
-        XCTAssertEqual(hal.sampleRate, 96000)
-        XCTAssertEqual(hal.hogOwner, getpid())
+        XCTAssertEqual(hal.rate(for: 100), 96000)
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
 
         // Subsequent restore succeeds once HAL stops failing (proving saved state was retained)
-        hal.failSetRate = false
-        hal.failReleaseHog = false
+        hal.failSetRateDevices.remove(100)
+        hal.failReleaseHogDevices.remove(100)
         control.restore()
-        XCTAssertEqual(hal.sampleRate, 48000)
-        XCTAssertEqual(hal.hogOwner, -1)
+        XCTAssertEqual(hal.rate(for: 100), 48000)
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
 
         // 5. Read failure after set must NOT fabricate targetHz
-        hal.sampleRate = 48000
-        hal.failReadRate = true
+        hal.setRate(48000, for: 100)
+        hal.failReadRateDevices.insert(100)
         let s5 = control.matchSampleRate(96000, exclusive: false)
         XCTAssertFalse(s5.matched)
         XCTAssertNotEqual(s5.hardwareRateHz, 96000)
-        hal.failReadRate = false
+        hal.failReadRateDevices.remove(100)
         control.restore()
 
         // 6. Default output device change listener cleans up and notifies
-        hal.sampleRate = 48000
+        hal.setRate(48000, for: 100)
         _ = control.matchSampleRate(96000, exclusive: true)
         let deviceChangeExp = expectation(description: "default output device change notification")
         control.onDefaultOutputDeviceChange = {
@@ -485,42 +627,168 @@ final class ShaderAndHiFiTests: XCTestCase {
         hal.defaultDeviceID = 200
         hal.triggerDefaultDeviceChange()
         wait(for: [deviceChangeExp], timeout: 2.0)
-        XCTAssertEqual(hal.hogOwner, -1)
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
+        XCTAssertEqual(hal.rate(for: 100), 48000)
+    }
+
+    func testCoreAudioMultiDeviceSwitchAndRestore() {
+        let hal = MockCoreAudioHAL()
+        hal.setRate(48000, for: 100)
+        hal.setHogOwner(-1, for: 100)
+        hal.setRate(44100, for: 200)
+        hal.setHogOwner(-1, for: 200)
+
+        let control = CoreAudioHardwareControl(hal: hal)
+
+        // Already-matching rate must NOT be added to managedRateDeviceIDs
+        let alreadyMatched = control.matchSampleRate(48000, exclusive: false)
+        XCTAssertTrue(alreadyMatched.matched)
+        XCTAssertTrue(control.managedRateDeviceIDs.isEmpty, "Unmodified device rate must not be tracked for restore")
+
+        // Modify device 100: 48000 -> 96000 + hog
+        let s1 = control.matchSampleRate(96000, exclusive: true)
+        XCTAssertTrue(s1.matched)
+        XCTAssertTrue(s1.exclusive)
+        XCTAssertEqual(hal.rate(for: 100), 96000)
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
+        XCTAssertEqual(control.managedRateDeviceIDs, [100])
+        XCTAssertEqual(control.managedHogDeviceIDs, [100])
+
+        // Device 100 transiently fails restore when switching default to Device 200
+        hal.failSetRateDevices.insert(100)
+        hal.failReleaseHogDevices.insert(100)
+        hal.defaultDeviceID = 200
+        hal.triggerDefaultDeviceChange()
+
+        // Switch & match Device 200: 44100 -> 88200 + hog; must NOT overwrite Device 100's un-restored records!
+        let s2 = control.matchSampleRate(88200, exclusive: true)
+        XCTAssertTrue(s2.matched)
+        XCTAssertTrue(s2.exclusive)
+        XCTAssertEqual(hal.rate(for: 200), 88200)
+        XCTAssertEqual(hal.hogOwner(for: 200), getpid())
+        XCTAssertEqual(control.managedRateDeviceIDs, [100, 200])
+        XCTAssertEqual(control.managedHogDeviceIDs, [100, 200])
+
+        // Nil sample rate readback on Device 200 during restore must retain its saved rate record
+        hal.failReadRateDevices.insert(200)
+        control.restore()
+        XCTAssertTrue(control.managedRateDeviceIDs.contains(200), "Nil rate readback during restore must retain saved record")
+        XCTAssertTrue(control.managedRateDeviceIDs.contains(100), "Failed Device 100 rate restore must be retained")
+        XCTAssertTrue(control.managedHogDeviceIDs.contains(100), "Failed Device 100 hog release must be retained")
+        XCTAssertFalse(control.managedHogDeviceIDs.contains(200), "Device 200 hog should have released")
+
+        // Once HAL recovers on both devices, restore() cleanly restores both Device 100 and Device 200
+        hal.failSetRateDevices.remove(100)
+        hal.failReleaseHogDevices.remove(100)
+        hal.failReadRateDevices.remove(200)
+        control.restore()
+
+        XCTAssertEqual(hal.rate(for: 100), 48000)
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
+        XCTAssertEqual(hal.rate(for: 200), 44100)
+        XCTAssertEqual(hal.hogOwner(for: 200), -1)
+        XCTAssertTrue(control.managedRateDeviceIDs.isEmpty)
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty)
+    }
+
+    func testCoreAudioHogReleaseNilReadbackRetainsLease() {
+        let hal = MockCoreAudioHAL()
+        let control = CoreAudioHardwareControl(hal: hal)
+
+        let s = control.matchSampleRate(96000, exclusive: true)
+        XCTAssertTrue(s.exclusive)
+        XCTAssertEqual(control.managedHogDeviceIDs, [100])
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
+
+        // Simulate setHogOwnerPID(-1) returning true while post-release hogOwnerPID readback returns nil
+        // (and hardware actually did not release).
+        hal.nilReadbackAfterReleaseHogDevices.insert(100)
+        hal.ignoreReleaseWriteDevices.insert(100)
+        control.restore()
+        XCTAssertEqual(control.managedHogDeviceIDs, [100], "Nil hogOwnerPID readback after release must retain lease in ownedHogDevices")
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
+
+        // Once HAL readback & release recover, subsequent restore releases the retained lease
+        hal.nilReadbackAfterReleaseHogDevices.remove(100)
+        hal.ignoreReleaseWriteDevices.remove(100)
+        control.restore()
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty)
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
+    }
+
+    func testCoreAudioExternalSamePIDHogNotHijacked() {
+        let hal = MockCoreAudioHAL()
+        // Pre-owned by same PID before this CoreAudioHardwareControl instance ever acquires a lease
+        hal.setHogOwner(getpid(), for: 100)
+        hal.setHogCallCount = 0
+
+        let control = CoreAudioHardwareControl(hal: hal)
+        let s1 = control.matchSampleRate(96000, exclusive: true)
+        XCTAssertTrue(s1.matched)
+        XCTAssertFalse(s1.exclusive, "Pre-existing same-PID hog must not be hijacked as this instance's lease")
+        XCTAssertEqual(hal.setHogCallCount, 0)
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty)
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
+
+        // Disabling exclusive or calling restore() must NEVER release the external same-PID hog
+        _ = control.matchSampleRate(96000, exclusive: false)
+        control.restore()
+        XCTAssertEqual(hal.setHogCallCount, 0)
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
     }
 }
 
 private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
     var defaultDeviceID: AudioDeviceID = 100
-    var sampleRate: Double = 48000
+    var sampleRates: [AudioDeviceID: Double] = [100: 48000, 200: 44100]
     var supportedRanges: [ClosedRange<Double>] = [44100...44100, 48000...48000, 88200...88200, 96000...96000]
-    var hogOwner: pid_t = -1
+    var hogOwners: [AudioDeviceID: pid_t] = [100: -1, 200: -1]
     var hogSettable = true
     var setHogCallCount = 0
-    var failSetRate = false
-    var failReadRate = false
-    var failReleaseHog = false
+    var failSetRateDevices: Set<AudioDeviceID> = []
+    var failReadRateDevices: Set<AudioDeviceID> = []
+    var failReleaseHogDevices: Set<AudioDeviceID> = []
+    var ignoreReleaseWriteDevices: Set<AudioDeviceID> = []
+    var nilReadbackAfterReleaseHogDevices: Set<AudioDeviceID> = []
+    private var pendingNilHogReadback: Set<AudioDeviceID> = []
     private var listenerHandler: (@Sendable () -> Void)?
     private let token = NSObject()
+
+    func rate(for deviceID: AudioDeviceID) -> Double { sampleRates[deviceID] ?? 48000 }
+    func setRate(_ rate: Double, for deviceID: AudioDeviceID) { sampleRates[deviceID] = rate }
+    func hogOwner(for deviceID: AudioDeviceID) -> pid_t { hogOwners[deviceID] ?? -1 }
+    func setHogOwner(_ pid: pid_t, for deviceID: AudioDeviceID) { hogOwners[deviceID] = pid }
 
     func defaultOutputDeviceID() -> AudioDeviceID? { defaultDeviceID }
     func deviceName(for deviceID: AudioDeviceID) -> String? { "Mock DAC \(deviceID)" }
     func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
-        failReadRate ? nil : sampleRate
+        failReadRateDevices.contains(deviceID) ? nil : rate(for: deviceID)
     }
     func setNominalSampleRate(_ rate: Double, on deviceID: AudioDeviceID) -> Bool {
-        if failSetRate { return false }
-        sampleRate = rate
+        if failSetRateDevices.contains(deviceID) { return false }
+        sampleRates[deviceID] = rate
         return true
     }
     func supportedSampleRates(for deviceID: AudioDeviceID) -> [ClosedRange<Double>] { supportedRanges }
-    func hogOwnerPID(on deviceID: AudioDeviceID) -> pid_t? { hogOwner }
+    func hogOwnerPID(on deviceID: AudioDeviceID) -> pid_t? {
+        if pendingNilHogReadback.remove(deviceID) != nil {
+            return nil
+        }
+        return hogOwner(for: deviceID)
+    }
     func isHogModeSettable(on deviceID: AudioDeviceID) -> Bool { hogSettable }
     func setHogOwnerPID(_ pid: pid_t, on deviceID: AudioDeviceID) -> Bool {
         setHogCallCount += 1
-        if pid == -1 && failReleaseHog {
+        if pid == -1 && failReleaseHogDevices.contains(deviceID) {
             return false
         }
-        hogOwner = pid
+        if pid == -1 && nilReadbackAfterReleaseHogDevices.contains(deviceID) {
+            pendingNilHogReadback.insert(deviceID)
+        }
+        if pid == -1 && ignoreReleaseWriteDevices.contains(deviceID) {
+            return true
+        }
+        hogOwners[deviceID] = pid
         return true
     }
     func addDefaultOutputDeviceListener(_ handler: @escaping @Sendable () -> Void) -> AnyObject? {

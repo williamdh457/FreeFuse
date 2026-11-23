@@ -485,7 +485,7 @@ struct CloudTests {
                     return (200, #"{"res_code":0}"#)
                 }
                 if path.hasSuffix("createBatchTask.action") { actions.update { $0.append("189:delete") }; return (200, #"{"res_code":0,"taskId":"task-1"}"#) }
-                if path.hasSuffix("checkBatchTask.action") { return (200, #"{"res_code":0,"taskStatus":4}"#) }
+                if path.hasSuffix("checkBatchTask.action") { return (200, #"{"res_code":0,"taskStatus":4,"failedCount":0}"#) }
             }
             return (404, "{}")
         }
@@ -672,5 +672,181 @@ struct CloudTests {
             try await tAPI.delete(CloudItem(id: "1", name: "a.mkv", isFolder: false))
         }
         #expect(pollCount.get() == 2)
+        #expect(Tianyi189API.deletePollDelaysMs.reduce(0, +) == 3000)
+    }
+
+    @Test func quarkExactWhitelistAndDownloadManagerRedirectHeaders() async throws {
+        // Exact official download host allowlist rejects wildcard/parent domains.
+        #expect(QuarkAPI.isAuthorizedDownloadHost("dl-pc.quark.cn"))
+        #expect(QuarkAPI.isAuthorizedDownloadHost("dl.quark.cn"))
+        #expect(QuarkAPI.isAuthorizedDownloadHost("drive-pc.quark.cn"))
+        #expect(QuarkAPI.isAuthorizedDownloadHost("pan.quark.cn"))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost("quark.cn"))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost("evil.quark.cn"))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost("cdn.uc.cn"))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost("dl.ucweb.com"))
+
+        // Untrusted subdomain under quark.cn must NOT receive Cookie from QuarkAPI.link.
+        let untrustedSession = CloudStub.session { _ in
+            (200, #"{"status":200,"code":0,"data":[{"download_url":"https://untrusted.quark.cn/movie.mkv"}]}"#)
+        }
+        defer { untrustedSession.invalidateAndCancel() }
+        let qAuth = auth(.quark, session: untrustedSession, token: OAuthToken(accessToken: "sid=secret"))
+        let qAPI = QuarkAPI(auth: qAuth, session: untrustedSession)
+        let untrustedLink = try await qAPI.link(for: CloudItem(id: "f1", name: "movie.mkv", isFolder: false))
+        #expect(untrustedLink.headers["Cookie"] == nil)
+
+        // DownloadManager: outbound request to authorized dl-pc.quark.cn sends Cookie,
+        // cross-origin HTTPS redirect strips Cookie & Authorization, and HTTPS->HTTP downgrade is rejected.
+        final class DownloadHeaderStub: URLProtocol, @unchecked Sendable {
+            static let seenHeaders = Locked<[String: [String: String]]>([:])
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let key = "\(url.scheme ?? "")://\(url.host ?? "")\(url.path)"
+                Self.seenHeaders.update { $0[key] = request.allHTTPHeaderFields ?? [:] }
+                if url.host == "dl-pc.quark.cn", url.path == "/movie.mkv" {
+                    let next = URL(string: "https://cdn-other.example/movie.mkv")!
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": next.absoluteString])!
+                    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: next), redirectResponse: resp)
+                    return
+                }
+                if url.host == "cdn-other.example", url.path == "/movie.mkv" {
+                    let body = Data("video-bytes".utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "\(body.count)"])!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: body)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                if url.host == "dl-pc.quark.cn", url.path == "/downgrade.mkv" {
+                    let next = URL(string: "http://cdn-other.example/downgrade.mkv")!
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": next.absoluteString])!
+                    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: next), redirectResponse: resp)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        DownloadHeaderStub.seenHeaders.set([:])
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ff-dl-headers-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dlCfg = URLSessionConfiguration.ephemeral
+        dlCfg.protocolClasses = [DownloadHeaderStub.self]
+        let manager = DownloadManager(directory: dir, configuration: dlCfg)
+
+        var playable1 = PlayableItem(
+            url: URL(string: "https://dl-pc.quark.cn/movie.mkv")!,
+            headers: ["Cookie": "sid=secret", "Authorization": "Bearer secret", "Referer": "https://pan.quark.cn/"],
+            title: "movie.mkv"
+        )
+        playable1.allowsCrossOriginRedirects = true
+        let id1 = await manager.enqueue(playable1, fileName: "movie.mkv")
+        let deadline1 = Date().addingTimeInterval(5)
+        while Date() < deadline1 {
+            let item = await manager.item(id: id1)
+            if item?.state.isFinished == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let doneItem = try #require(await manager.item(id: id1))
+        guard case .completed = doneItem.state else {
+            Issue.record("Expected download to complete, got \(String(describing: doneItem.state))")
+            return
+        }
+        let recorded = DownloadHeaderStub.seenHeaders.get()
+        #expect(recorded["https://dl-pc.quark.cn/movie.mkv"]?["Cookie"] == "sid=secret")
+        #expect(recorded["https://cdn-other.example/movie.mkv"]?["Cookie"] == nil)
+        #expect(recorded["https://cdn-other.example/movie.mkv"]?["Authorization"] == nil)
+
+        // HTTPS -> HTTP downgrade redirect must be blocked.
+        var playable2 = PlayableItem(
+            url: URL(string: "https://dl-pc.quark.cn/downgrade.mkv")!,
+            headers: ["Cookie": "sid=secret"],
+            title: "downgrade.mkv"
+        )
+        playable2.allowsCrossOriginRedirects = true
+        let id2 = await manager.enqueue(playable2, fileName: "downgrade.mkv")
+        let deadline2 = Date().addingTimeInterval(5)
+        while Date() < deadline2 {
+            let item = await manager.item(id: id2)
+            if item?.state.isFinished == true { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let recordedAfter = DownloadHeaderStub.seenHeaders.get()
+        #expect(recordedAfter["http://cdn-other.example/downgrade.mkv"] == nil)
+        await manager.cancel(id: id2)
+    }
+
+    @Test func tianyiStrictListDeleteAndCookieExpiryMapping() async throws {
+        // 1) Missing folderList/fileList rejected.
+        let missingSublistSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":0}}"#)
+        }
+        let t1 = Tianyi189API(auth: auth(.tianyi189, session: missingSublistSession), session: missingSublistSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await t1.list(folder: nil, marker: nil) }
+        missingSublistSession.invalidateAndCancel()
+
+        // 2) Malformed row rejected instead of silently dropped.
+        let badRowSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":1,"folderList":[],"fileList":[{"id":"1"}]}}"#)
+        }
+        let t2 = Tianyi189API(auth: auth(.tianyi189, session: badRowSession), session: badRowSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await t2.list(folder: nil, marker: nil) }
+        badRowSession.invalidateAndCancel()
+
+        // 3) Empty page before total throws decoding error instead of stopping early.
+        let emptyBeforeTotalSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":10,"folderList":[],"fileList":[]}}"#)
+        }
+        let t3 = Tianyi189API(auth: auth(.tianyi189, session: emptyBeforeTotalSession), session: emptyBeforeTotalSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await t3.list(folder: nil, marker: nil) }
+        emptyBeforeTotalSession.invalidateAndCancel()
+
+        // 4) checkBatchTask missing taskStatus or missing failedCount on completion rejected.
+        let missingStatusSession = CloudStub.session { req in
+            if req.url!.path.hasSuffix("createBatchTask.action") { return (200, #"{"res_code":0,"taskId":"t1"}"#) }
+            return (200, #"{"res_code":0}"#)
+        }
+        let t4 = Tianyi189API(auth: auth(.tianyi189, session: missingStatusSession), session: missingStatusSession)
+        await #expect(throws: MediaSourceError.self) { try await t4.delete(CloudItem(id: "1", name: "a.mkv", isFolder: false)) }
+        missingStatusSession.invalidateAndCancel()
+
+        let missingFailedCountSession = CloudStub.session { req in
+            if req.url!.path.hasSuffix("createBatchTask.action") { return (200, #"{"res_code":0,"taskId":"t1"}"#) }
+            return (200, #"{"res_code":0,"taskStatus":4}"#)
+        }
+        let t5 = Tianyi189API(auth: auth(.tianyi189, session: missingFailedCountSession), session: missingFailedCountSession)
+        await #expect(throws: MediaSourceError.self) { try await t5.delete(CloudItem(id: "1", name: "a.mkv", isFolder: false)) }
+        missingFailedCountSession.invalidateAndCancel()
+
+        // 5) Cookie expiration errors map directly to MediaSourceError.authenticationFailed.
+        let expiredSession = CloudStub.session { _ in
+            (200, #"{"errorCode":"InvalidSessionKey","errorMsg":"session expired"}"#)
+        }
+        let t6 = Tianyi189API(auth: auth(.tianyi189, session: expiredSession), session: expiredSession)
+        do {
+            _ = try await t6.list(folder: nil, marker: nil)
+            Issue.record("Expected authenticationFailed")
+        } catch MediaSourceError.authenticationFailed {
+            // expected
+        }
+        expiredSession.invalidateAndCancel()
+
+        let quarkExpiredSession = CloudStub.session { _ in
+            (200, #"{"status":200,"code":31001,"message":"require login"}"#)
+        }
+        let q6 = QuarkAPI(auth: auth(.quark, session: quarkExpiredSession), session: quarkExpiredSession)
+        do {
+            _ = try await q6.list(folder: nil, marker: nil)
+            Issue.record("Expected authenticationFailed")
+        } catch MediaSourceError.authenticationFailed {
+            // expected
+        }
+        quarkExpiredSession.invalidateAndCancel()
     }
 }

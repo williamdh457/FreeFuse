@@ -2,7 +2,8 @@ import CFFmpeg
 import Foundation
 
 /// Interactive Blu-ray (HDMV IGS + BD-J) source via libbluray.
-/// Manages overlay planes (paletted YCrCb PG/IG and ARGB32 BD-J), BD_EVENT processing, and key/mouse routing.
+/// Manages independent BG/PG/IG overlay planes with a PTS-sorted flush queue, serialized libbluray C calls,
+/// cancellable still-frame waits, and presentation-clock key/mouse routing.
 public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked Sendable {
     public struct DiscInfoSnapshot: Sendable, Equatable {
         public let blurayDetected: Bool
@@ -22,16 +23,30 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
         var paletteRGBA: [UInt8] = [UInt8](repeating: 0, count: 256 * 4)
     }
 
+    struct QueuedOverlay: Equatable {
+        let pts90kHz: Int64
+        let isBackground: Bool
+        let width: Int
+        let height: Int
+        let rgba: Data? // nil means clear
+    }
+
     private var bd: OpaquePointer?
-    private let lock = NSLock()
+    /// Dedicated serial queue for all libbluray C API calls so UI input never blocks on reads.
+    private let bdQueue = DispatchQueue(label: "fusecore.bluray.bd", qos: .userInitiated)
+    private let stateLock = NSLock()
     private let planeLock = NSLock()
     private let stillCond = NSCondition()
     private var stillSkipped = false
+    private var inputWake = false
     private var callbackBox: BlurayCallbackBox?
+    private let cancellationToken: CancellationToken?
 
+    /// Independent overlay planes keyed by libbluray plane ID (0=PG, 1=IG, 2=BG).
     private var planes: [Int: OverlayPlane] = [:]
+    /// PTS-sorted pending overlay commits waiting for presentation clock.
+    private var overlayQueue: [QueuedOverlay] = []
     private var presentationPTS90kHz: Int64 = -1
-    private var pendingFlushPTS: Int64?
     private var cancelled = false
     private var currentOffset: Int64 = 0
     private var currentPTS: Int64 = -1
@@ -42,31 +57,35 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     private var stillTime = 0
     private var currentAudioStream = 0
     private var currentSubtitleStream = 0
+    private var cachedTitleSize: Int64?
     private var menuSupported = false
     private var fallbackTitleMode = false
     private var programChangeHandler: ((DiscNavigationAction) -> Void)?
 
     public let discInfo: DiscInfoSnapshot
+    /// Foreground overlay (composited PG + IG planes).
     public let overlay = DiscMenuOverlay()
+    /// Independent background graphics plane (BD_OVERLAY_BG = 2).
+    public let backgroundOverlay = DiscMenuOverlay()
 
     public var isInteractiveStream: Bool { true }
 
     public var onProgramChange: ((DiscNavigationAction) -> Void)? {
         get {
-            lock.lock()
-            defer { lock.unlock() }
+            stateLock.lock()
+            defer { stateLock.unlock() }
             return programChangeHandler
         }
         set {
-            lock.lock()
+            stateLock.lock()
             programChangeHandler = newValue
-            lock.unlock()
+            stateLock.unlock()
         }
     }
 
     public var isInMenu: Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return inMenu
     }
 
@@ -75,8 +94,8 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     }
 
     public var menuStatusText: String {
-        lock.lock()
-        defer { lock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         if discInfo.bdjDetected && !discInfo.bdjHandled {
             return "BD-J 菜单 (需 Java 支持，当前不可用)"
         }
@@ -93,14 +112,14 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     }
 
     public var size: Int64? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let bd, !inMenu else { return nil }
-        let sz = bd_get_title_size(bd)
-        return sz > 0 ? Int64(sz) : nil
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !inMenu else { return nil }
+        return cachedTitleSize
     }
 
-    public init(path: String, menuLanguage: String = "chi") throws {
+    public init(path: String, menuLanguage: String = "chi", cancellationToken: CancellationToken? = nil) throws {
+        self.cancellationToken = cancellationToken
         Self.configureJavaHomeIfNeeded()
 
         guard let handle = bd_open(path, nil) else {
@@ -160,11 +179,17 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
                 if bd_select_title(handle, chosen) != 0 {
                     fallbackTitleMode = true
                     currentTitle = Int(chosen)
+                    let sz = bd_get_title_size(handle)
+                    cachedTitleSize = sz > 0 ? Int64(sz) : nil
                 }
             } else if playResult == 0 {
                 close()
                 throw FFError(code: -1, context: "bd_play and no playable titles on disc")
             }
+        }
+
+        cancellationToken?.onCancel { [weak self] in
+            self?.cancel()
         }
     }
 
@@ -173,33 +198,60 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     }
 
     public func close() {
+        stateLock.lock()
+        cancelled = true
+        stateLock.unlock()
+
         stillCond.lock()
         stillSkipped = true
+        inputWake = true
         stillCond.broadcast()
         stillCond.unlock()
 
-        lock.lock()
-        cancelled = true
-        let handle = bd
-        let box = callbackBox
-        bd = nil
-        callbackBox = nil
-        lock.unlock()
+        var handleToClose: OpaquePointer?
+        var boxToRelease: BlurayCallbackBox?
+        bdQueue.sync {
+            handleToClose = bd
+            boxToRelease = callbackBox
+            bd = nil
+            callbackBox = nil
+        }
 
-        if let box {
+        if let box = boxToRelease {
             box.markClosedAndWait()
         }
-        if let handle {
+        if let handle = handleToClose {
             bd_register_overlay_proc(handle, nil, nil)
             bd_register_argb_overlay_proc(handle, nil, nil, nil)
             bd_close(handle)
         }
-        if let box {
+        if let box = boxToRelease {
             Unmanaged.passUnretained(box).release()
         }
     }
 
     // MARK: - ByteSource
+
+    private var isCancelledNow: Bool {
+        if cancellationToken?.isCancelled == true { return true }
+        stateLock.lock()
+        let c = cancelled
+        stateLock.unlock()
+        return c
+    }
+
+    public func prepareForProgramSwitch() {
+        stateLock.lock()
+        if cancellationToken?.isCancelled != true {
+            cancelled = false
+        }
+        currentOffset = 0
+        stateLock.unlock()
+        stillCond.lock()
+        stillSkipped = false
+        inputWake = false
+        stillCond.unlock()
+    }
 
     public func read(at offset: Int64, count: Int) throws -> Data {
         guard offset >= 0, count >= 0, count <= Int(Int32.max) else {
@@ -208,145 +260,186 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
         if count == 0 { return Data() }
 
         var buffer = Data(count: count)
-        var event = BD_EVENT(event: UInt32(BD_EVENT_NONE.rawValue), param: 0)
-        var attempts = 0
 
-        while attempts < 256 {
-            attempts += 1
-            var pendingActions: [DiscNavigationAction] = []
-            var stillSeconds: Int?
-            var shouldSleepIdle = false
-            var shouldReturnEOF = false
-            var readCount: Int32 = 0
-            var handlerSnapshot: ((DiscNavigationAction) -> Void)?
-
-            lock.lock()
-            guard !cancelled else {
-                lock.unlock()
+        while true {
+            if isCancelledNow {
                 throw FFError(code: ff_averror(ECANCELED), context: "disc cancelled")
             }
-            guard let bd else {
-                lock.unlock()
-                throw FFError(code: -1, context: "bluray closed")
+
+            enum StepResult {
+                case data(Int, [DiscNavigationAction], ((DiscNavigationAction) -> Void)?)
+                case eof([DiscNavigationAction], ((DiscNavigationAction) -> Void)?)
+                case still(Int, [DiscNavigationAction], ((DiscNavigationAction) -> Void)?)
+                case idle([DiscNavigationAction], ((DiscNavigationAction) -> Void)?)
+                case cont([DiscNavigationAction], ((DiscNavigationAction) -> Void)?)
+                case error(FFError)
             }
 
-            if !inMenu, offset != currentOffset {
-                let sz = Int64(bd_get_title_size(bd))
-                if sz > 0, offset >= sz {
-                    lock.unlock()
-                    return Data()
+            let step: StepResult = bdQueue.sync {
+                if isCancelledNow {
+                    return .error(FFError(code: ff_averror(ECANCELED), context: "disc cancelled"))
                 }
-                if bd_seek(bd, UInt64(offset)) >= 0 {
-                    currentOffset = offset
+                guard let bd else {
+                    return .error(FFError(code: -1, context: "bluray closed"))
                 }
+
+                stateLock.lock()
+                let currentlyInMenu = inMenu
+                let expectedOffset = currentOffset
+                stateLock.unlock()
+
+                if !currentlyInMenu, offset != expectedOffset {
+                    let sz = Int64(bd_get_title_size(bd))
+                    stateLock.lock()
+                    cachedTitleSize = sz > 0 ? sz : nil
+                    stateLock.unlock()
+                    if sz > 0, offset >= sz {
+                        return .eof([], nil)
+                    }
+                    if bd_seek(bd, UInt64(offset)) >= 0 {
+                        stateLock.lock()
+                        currentOffset = offset
+                        stateLock.unlock()
+                    }
+                }
+
+                var event = BD_EVENT(event: UInt32(BD_EVENT_NONE.rawValue), param: 0)
+                let readCount = buffer.withUnsafeMutableBytes { raw -> Int32 in
+                    guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                    return bd_read_ext(bd, ptr, Int32(count), &event)
+                }
+                if readCount < 0 {
+                    return .error(FFError(code: -1, context: "bd_read_ext failed"))
+                }
+
+                var pendingActions: [DiscNavigationAction] = []
+                stateLock.lock()
+                let finishedTitle = handleEventLocked(event, bd: bd, actions: &pendingActions)
+                let handlerSnapshot = programChangeHandler
+                let menuNow = inMenu
+                if readCount > 0 {
+                    currentOffset += Int64(readCount)
+                }
+                stateLock.unlock()
+
+                if readCount > 0 {
+                    return .data(Int(readCount), pendingActions, handlerSnapshot)
+                }
+                if finishedTitle {
+                    return .eof(pendingActions, handlerSnapshot)
+                }
+                if event.event == UInt32(BD_EVENT_STILL_TIME.rawValue) {
+                    return .still(Int(event.param), pendingActions, handlerSnapshot)
+                }
+                if event.event == UInt32(BD_EVENT_IDLE.rawValue) ||
+                    (menuNow && event.event == UInt32(BD_EVENT_NONE.rawValue)) {
+                    return .idle(pendingActions, handlerSnapshot)
+                }
+                if !menuNow && event.event == UInt32(BD_EVENT_NONE.rawValue) {
+                    return .eof(pendingActions, handlerSnapshot)
+                }
+                return .cont(pendingActions, handlerSnapshot)
             }
 
-            readCount = buffer.withUnsafeMutableBytes { raw -> Int32 in
-                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
-                return bd_read_ext(bd, ptr, Int32(count), &event)
-            }
-            if readCount < 0 {
-                lock.unlock()
-                throw FFError(code: -1, context: "bd_read_ext failed")
-            }
+            switch step {
+            case .error(let err):
+                throw err
 
-            let finishedTitle = handleEvent(event, actions: &pendingActions)
-            handlerSnapshot = programChangeHandler
-
-            if readCount > 0 {
-                buffer.count = Int(readCount)
-                currentOffset += Int64(readCount)
-                lock.unlock()
-                if let handlerSnapshot {
-                    for action in pendingActions { handlerSnapshot(action) }
+            case .data(let n, let actions, let handler):
+                buffer.count = n
+                if let handler {
+                    for action in actions { handler(action) }
                 }
                 return buffer
-            }
 
-            if finishedTitle {
-                shouldReturnEOF = true
-            } else if event.event == UInt32(BD_EVENT_STILL_TIME.rawValue) {
-                stillSeconds = Int(event.param)
-            } else if event.event == UInt32(BD_EVENT_IDLE.rawValue) ||
-                        (inMenu && event.event == UInt32(BD_EVENT_NONE.rawValue)) {
-                shouldSleepIdle = true
-            } else if !inMenu && event.event == UInt32(BD_EVENT_NONE.rawValue) {
-                shouldReturnEOF = true
-            }
-            lock.unlock()
-
-            if let handlerSnapshot {
-                for action in pendingActions { handlerSnapshot(action) }
-            }
-
-            if shouldReturnEOF {
+            case .eof(let actions, let handler):
+                if let handler {
+                    for action in actions { handler(action) }
+                }
                 return Data()
-            }
 
-            if let seconds = stillSeconds {
-                stillCond.lock()
-                stillSkipped = false
-                if seconds == 0 {
-                    while !stillSkipped {
-                        lock.lock()
-                        let isCancelled = cancelled
-                        lock.unlock()
-                        if isCancelled { break }
-                        stillCond.wait(until: Date().addingTimeInterval(0.25))
-                    }
-                } else {
-                    let deadline = Date().addingTimeInterval(TimeInterval(seconds))
-                    while !stillSkipped && Date() < deadline {
-                        lock.lock()
-                        let isCancelled = cancelled
-                        lock.unlock()
-                        if isCancelled { break }
-                        stillCond.wait(until: deadline)
-                    }
+            case .still(let seconds, let actions, let handler):
+                if let handler {
+                    for action in actions { handler(action) }
                 }
-                stillSkipped = false
-                stillCond.unlock()
-
-                lock.lock()
-                let isCancelled = cancelled
-                if !isCancelled, let bd = self.bd {
-                    _ = bd_read_skip_still(bd)
-                }
-                lock.unlock()
-                if isCancelled {
+                waitForStill(seconds: seconds)
+                if isCancelledNow {
                     throw FFError(code: ff_averror(ECANCELED), context: "disc cancelled")
                 }
-                attempts = 0
-            } else if shouldSleepIdle {
+                bdQueue.sync {
+                    if let bd, !isCancelledNow {
+                        _ = bd_read_skip_still(bd)
+                    }
+                }
+
+            case .idle(let actions, let handler):
+                if let handler {
+                    for action in actions { handler(action) }
+                }
                 stillCond.lock()
-                stillCond.wait(until: Date().addingTimeInterval(0.02))
+                if !inputWake && !stillSkipped && !isCancelledNow {
+                    stillCond.wait(until: Date().addingTimeInterval(0.025))
+                }
+                inputWake = false
                 stillCond.unlock()
+
+            case .cont(let actions, let handler):
+                if let handler {
+                    for action in actions { handler(action) }
+                }
             }
         }
-        return Data()
+    }
+
+    private func waitForStill(seconds: Int) {
+        stillCond.lock()
+        stillSkipped = false
+        inputWake = false
+        if seconds == 0 {
+            // Infinite still frame: wait until user input or cancellation; never return fake EOF.
+            while !stillSkipped && !inputWake && !isCancelledNow {
+                stillCond.wait(until: Date().addingTimeInterval(0.1))
+            }
+        } else {
+            let deadline = Date().addingTimeInterval(TimeInterval(seconds))
+            while !stillSkipped && !isCancelledNow && Date() < deadline {
+                let slice = min(deadline, Date().addingTimeInterval(0.1))
+                stillCond.wait(until: slice)
+            }
+        }
+        stillSkipped = false
+        inputWake = false
+        stillCond.unlock()
     }
 
     public func cancel() {
-        lock.lock()
+        stateLock.lock()
         cancelled = true
-        lock.unlock()
+        stateLock.unlock()
         stillCond.lock()
         stillSkipped = true
+        inputWake = true
         stillCond.broadcast()
         stillCond.unlock()
     }
 
     // MARK: - DiscMenuController
 
+    private func effectiveInputPTS() -> Int64 {
+        stateLock.lock()
+        let pres = presentationPTS90kHz
+        let fallback = currentPTS
+        stateLock.unlock()
+        return pres >= 0 ? pres : fallback
+    }
+
     public func sendKey(_ key: DiscMenuKey) {
         stillCond.lock()
         stillSkipped = true
+        inputWake = true
         stillCond.broadcast()
         stillCond.unlock()
 
-        lock.lock()
-        defer { lock.unlock() }
-        guard let bd, !cancelled else { return }
         let vk: bd_vk_key_e
         switch key {
         case .up: vk = BD_VK_UP
@@ -361,31 +454,42 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             guard (0...9).contains(d) else { return }
             vk = bd_vk_key_e(rawValue: UInt32(d))
         }
-        _ = bd_user_input(bd, currentPTS, UInt32(vk.rawValue))
+        let pts = effectiveInputPTS()
+        bdQueue.async { [weak self] in
+            guard let self, !self.isCancelledNow, let bd = self.bd else { return }
+            _ = bd_user_input(bd, pts, UInt32(vk.rawValue))
+        }
     }
 
     public func mouseMoved(normalizedX: Double, normalizedY: Double) {
         guard !discInfo.bdjDetected else { return }
         let (x, y) = clampedCanvasPoint(normalizedX: normalizedX, normalizedY: normalizedY)
-        lock.lock()
-        defer { lock.unlock() }
-        guard let bd, !cancelled else { return }
-        _ = bd_mouse_select(bd, currentPTS, x, y)
+        let pts = effectiveInputPTS()
+        stillCond.lock()
+        inputWake = true
+        stillCond.broadcast()
+        stillCond.unlock()
+        bdQueue.async { [weak self] in
+            guard let self, !self.isCancelledNow, let bd = self.bd else { return }
+            _ = bd_mouse_select(bd, pts, x, y)
+        }
     }
 
     public func mouseClicked(normalizedX: Double, normalizedY: Double) {
         stillCond.lock()
         stillSkipped = true
+        inputWake = true
         stillCond.broadcast()
         stillCond.unlock()
 
         guard !discInfo.bdjDetected else { return }
         let (x, y) = clampedCanvasPoint(normalizedX: normalizedX, normalizedY: normalizedY)
-        lock.lock()
-        defer { lock.unlock() }
-        guard let bd, !cancelled else { return }
-        if bd_mouse_select(bd, currentPTS, x, y) > 0 {
-            _ = bd_user_input(bd, currentPTS, UInt32(BD_VK_MOUSE_ACTIVATE.rawValue))
+        let pts = effectiveInputPTS()
+        bdQueue.async { [weak self] in
+            guard let self, !self.isCancelledNow, let bd = self.bd else { return }
+            if bd_mouse_select(bd, pts, x, y) > 0 {
+                _ = bd_user_input(bd, pts, UInt32(BD_VK_MOUSE_ACTIVATE.rawValue))
+            }
         }
     }
 
@@ -400,40 +504,46 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     public func updatePresentationPTS(_ seconds: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
         let pts90k = Int64((seconds * 90_000.0).rounded())
-        planeLock.lock()
+        stateLock.lock()
         presentationPTS90kHz = pts90k
-        if let pending = pendingFlushPTS, pts90k >= pending {
-            pendingFlushPTS = nil
-            compositePlanesLocked()
-        }
+        stateLock.unlock()
+
+        planeLock.lock()
+        drainOverlayQueueLocked(upToPTS90kHz: pts90k)
         planeLock.unlock()
     }
 
     // MARK: - Helpers
 
     private func clampedCanvasPoint(normalizedX: Double, normalizedY: Double) -> (UInt16, UInt16) {
+        let mapped = overlay.mapScreenPointToCanvas(normalizedX: normalizedX, normalizedY: normalizedY)
         let size = overlay.canvasSize
         let w = max(1, size.width > 0 ? size.width : 1920)
         let h = max(1, size.height > 0 ? size.height : 1080)
-        let nx = min(max(normalizedX, 0.0), 1.0)
-        let ny = min(max(normalizedY, 0.0), 1.0)
-        let px = UInt16(min(max(Int((nx * Double(w)).rounded()), 0), w - 1))
-        let py = UInt16(min(max(Int((ny * Double(h)).rounded()), 0), h - 1))
+        let px = UInt16(min(max(Int((mapped.x * Double(w)).rounded()), 0), w - 1))
+        let py = UInt16(min(max(Int((mapped.y * Double(h)).rounded()), 0), h - 1))
         return (px, py)
     }
 
-    /// Processes a single `BD_EVENT`. Returns `true` if `BD_EVENT_END_OF_TITLE` or `BD_EVENT_ERROR` indicates stream end.
-    private func handleEvent(_ ev: BD_EVENT, actions: inout [DiscNavigationAction]) -> Bool {
+    /// Processes a single `BD_EVENT` under `stateLock`. Returns `true` if stream end is reached.
+    private func handleEventLocked(_ ev: BD_EVENT, bd: OpaquePointer, actions: inout [DiscNavigationAction]) -> Bool {
         switch ev.event {
         case UInt32(BD_EVENT_MENU.rawValue):
             inMenu = ev.param != 0
+            if inMenu {
+                cachedTitleSize = nil
+            }
         case UInt32(BD_EVENT_POPUP.rawValue):
             popupAvailable = ev.param != 0
         case UInt32(BD_EVENT_TITLE.rawValue):
             currentTitle = Int(ev.param)
+            let sz = bd_get_title_size(bd)
+            cachedTitleSize = (!inMenu && sz > 0) ? Int64(sz) : nil
             actions.append(.jumpTitle(Int(ev.param)))
         case UInt32(BD_EVENT_PLAYLIST.rawValue):
             currentPlaylist = Int(ev.param)
+            let sz = bd_get_title_size(bd)
+            cachedTitleSize = (!inMenu && sz > 0) ? Int64(sz) : nil
             actions.append(.programChanged)
         case UInt32(BD_EVENT_PLAYITEM.rawValue):
             actions.append(.programChanged)
@@ -560,7 +670,7 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
 
         case UInt8(BD_OVERLAY_CLOSE.rawValue):
             planes.removeValue(forKey: planeIdx)
-            compositePlanesLocked()
+            flushOrDeferLocked(planeIdx: planeIdx, pts: ev.pts)
 
         case UInt8(BD_OVERLAY_CLEAR.rawValue):
             if var plane = planes[planeIdx] {
@@ -602,7 +712,7 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             planes[planeIdx] = plane
 
         case UInt8(BD_OVERLAY_FLUSH.rawValue):
-            flushOrDeferLocked(pts: ev.pts)
+            flushOrDeferLocked(planeIdx: planeIdx, pts: ev.pts)
 
         default:
             break
@@ -629,7 +739,7 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
 
         case UInt8(BD_ARGB_OVERLAY_CLOSE.rawValue):
             planes.removeValue(forKey: planeIdx)
-            compositePlanesLocked()
+            flushOrDeferLocked(planeIdx: planeIdx, pts: ev.pts)
 
         case UInt8(BD_ARGB_OVERLAY_DRAW.rawValue):
             guard var plane = planes[planeIdx], let argb = ev.argb,
@@ -673,7 +783,7 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             planes[planeIdx] = plane
 
         case UInt8(BD_ARGB_OVERLAY_FLUSH.rawValue):
-            flushOrDeferLocked(pts: ev.pts)
+            flushOrDeferLocked(planeIdx: planeIdx, pts: ev.pts)
 
         default:
             break
@@ -736,17 +846,87 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
         }
     }
 
-    private func flushOrDeferLocked(pts: Int64) {
-        if pts > 0, presentationPTS90kHz >= 0, pts > presentationPTS90kHz + 4500 {
-            pendingFlushPTS = pts
+    private func flushOrDeferLocked(planeIdx: Int, pts: Int64) {
+        // Plane 2 is BG (background); planes 0 (PG) and 1 (IG) compose onto the foreground overlay.
+        let isBG = (planeIdx == 2)
+        let snapshot: (width: Int, height: Int, rgba: Data)? = isBG
+            ? snapshotBackgroundPlaneLocked()
+            : snapshotForegroundPlanesLocked()
+
+        stateLock.lock()
+        let currentPresPTS = presentationPTS90kHz
+        stateLock.unlock()
+
+        if pts > 0, currentPresPTS >= 0, pts > currentPresPTS + 4500 {
+            let item = QueuedOverlay(
+                pts90kHz: pts,
+                isBackground: isBG,
+                width: snapshot?.width ?? 0,
+                height: snapshot?.height ?? 0,
+                rgba: snapshot?.rgba
+            )
+            enqueueSortedOverlayLocked(item)
             return
         }
-        pendingFlushPTS = nil
-        compositePlanesLocked()
+
+        // Discard any queued items at or before this PTS for the same target layer.
+        if pts > 0 {
+            overlayQueue.removeAll { $0.isBackground == isBG && $0.pts90kHz <= pts }
+        } else {
+            overlayQueue.removeAll { $0.isBackground == isBG }
+        }
+        applySnapshot(isBackground: isBG, width: snapshot?.width ?? 0, height: snapshot?.height ?? 0, rgba: snapshot?.rgba)
     }
 
-    private func compositePlanesLocked() {
-        // Composite only PG (0) and IG (1) on top of video; BG (2) sits behind video per Blu-ray spec.
+    private func enqueueSortedOverlayLocked(_ item: QueuedOverlay) {
+        let insertIdx = overlayQueue.firstIndex { $0.pts90kHz > item.pts90kHz } ?? overlayQueue.endIndex
+        overlayQueue.insert(item, at: insertIdx)
+        if overlayQueue.count > 64 {
+            overlayQueue.removeFirst(overlayQueue.count - 64)
+        }
+    }
+
+    private func drainOverlayQueueLocked(upToPTS90kHz pts90k: Int64) {
+        var latestFG: QueuedOverlay?
+        var latestBG: QueuedOverlay?
+        var remaining: [QueuedOverlay] = []
+        remaining.reserveCapacity(overlayQueue.count)
+        for item in overlayQueue {
+            if item.pts90kHz <= pts90k + 4500 {
+                if item.isBackground {
+                    latestBG = item
+                } else {
+                    latestFG = item
+                }
+            } else {
+                remaining.append(item)
+            }
+        }
+        overlayQueue = remaining
+        if let fg = latestFG {
+            applySnapshot(isBackground: false, width: fg.width, height: fg.height, rgba: fg.rgba)
+        }
+        if let bg = latestBG {
+            applySnapshot(isBackground: true, width: bg.width, height: bg.height, rgba: bg.rgba)
+        }
+    }
+
+    private func applySnapshot(isBackground: Bool, width: Int, height: Int, rgba: Data?) {
+        let target = isBackground ? backgroundOverlay : overlay
+        if let rgba, width > 0, height > 0 {
+            target.updateCanvas(width: width, height: height, rgba: rgba)
+        } else {
+            target.clear()
+        }
+    }
+
+    private func snapshotBackgroundPlaneLocked() -> (width: Int, height: Int, rgba: Data)? {
+        guard let bg = planes[2], bg.visible, bg.width > 0, bg.height > 0 else { return nil }
+        return (bg.width, bg.height, Data(bg.rgba))
+    }
+
+    private func snapshotForegroundPlanesLocked() -> (width: Int, height: Int, rgba: Data)? {
+        // Composite PG (0) underneath IG (1) on top of video; BG (2) stays independent.
         let order = [
             Int(BD_OVERLAY_PG.rawValue),
             Int(BD_OVERLAY_IG.rawValue)
@@ -755,20 +935,13 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             guard let p = planes[idx], p.visible, p.width > 0, p.height > 0 else { return nil }
             return p
         }
-        guard !visiblePlanes.isEmpty else {
-            overlay.clear()
-            return
-        }
+        guard !visiblePlanes.isEmpty else { return nil }
         let maxW = visiblePlanes.map(\.width).max() ?? 0
         let maxH = visiblePlanes.map(\.height).max() ?? 0
-        guard maxW > 0, maxH > 0 else {
-            overlay.clear()
-            return
-        }
+        guard maxW > 0, maxH > 0 else { return nil }
 
         if visiblePlanes.count == 1, let single = visiblePlanes.first, single.width == maxW, single.height == maxH {
-            overlay.updateCanvas(width: maxW, height: maxH, rgba: Data(single.rgba))
-            return
+            return (maxW, maxH, Data(single.rgba))
         }
 
         var out = [UInt8](repeating: 0, count: maxW * maxH * 4)
@@ -794,7 +967,7 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
                 }
             }
         }
-        overlay.updateCanvas(width: maxW, height: maxH, rgba: Data(out))
+        return (maxW, maxH, Data(out))
     }
 }
 

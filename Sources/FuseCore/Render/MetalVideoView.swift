@@ -66,6 +66,11 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     public var postProcess = PostProcessSettings() {
         didSet {
             needsRedraw = true
+            let oldPath = oldValue.customShaderPath?.isEmpty == false ? oldValue.customShaderPath : nil
+            let newPath = postProcess.customShaderPath?.isEmpty == false ? postProcess.customShaderPath : nil
+            if !postProcess.isActive || (oldPath != nil && newPath == nil) {
+                shaderPipeline.clearCustomShader()
+            }
             if oldValue.isActive != postProcess.isActive {
                 onPostProcessActiveChange?(postProcess.isActive)
             }
@@ -201,16 +206,15 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         var overlayNeedsDraw = false
         let currentOverlayIDs = overlays.map { ObjectIdentifier($0) }
         if currentOverlayIDs != lastOverlayIDs {
-            lastOverlayIDs = currentOverlayIDs
-            lastOverlayVersions = lastOverlayVersions.filter { currentOverlayIDs.contains($0.key) }
             overlayNeedsDraw = true
         }
+        var pendingOverlayVersions = lastOverlayVersions.filter { currentOverlayIDs.contains($0.key) }
         for o in overlays {
             if let disc = o as? DiscMenuOverlay {
                 let id = ObjectIdentifier(disc)
                 let version = disc.currentVersion
                 if lastOverlayVersions[id] != version {
-                    lastOverlayVersions[id] = version
+                    pendingOverlayVersions[id] = version
                     overlayNeedsDraw = true
                 }
             } else if engine.clock.isRunning {
@@ -218,12 +222,16 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             }
         }
         if changed || needsRedraw || overlayNeedsDraw {
-            draw(frame, caps: caps, time: t)
-            if changed { onFrame?(frame) }
+            if draw(frame, caps: caps, time: t) {
+                lastOverlayIDs = currentOverlayIDs
+                lastOverlayVersions = pendingOverlayVersions
+                if changed { onFrame?(frame) }
+            }
         }
     }
 
-    private func draw(_ frame: VideoFrame, caps: DisplayCapabilities, time: Double) {
+    @discardableResult
+    private func draw(_ frame: VideoFrame, caps: DisplayCapabilities, time: Double) -> Bool {
         let started = CACurrentMediaTime()
         defer { lastRenderCPUMilliseconds = (CACurrentMediaTime() - started) * 1000 }
         if let e = engine { renderer.settings = e.renderSettings }
@@ -235,11 +243,10 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             lastConfig = cfg
         }
         let drawableStarted = CACurrentMediaTime()
-        guard let drawable = metalLayer.nextDrawable() else { return }
+        guard let drawable = metalLayer.nextDrawable() else { return false }
         lastDrawableWaitMilliseconds = (CACurrentMediaTime() - drawableStarted) * 1000
-        needsRedraw = false
         let ctx = MetalContext.shared
-        guard let cb = ctx.queue.makeCommandBuffer() else { return }
+        guard let cb = ctx.queue.makeCommandBuffer() else { return false }
         let ds = metalLayer.drawableSize
         let displaySize = renderer.effectiveDisplaySize(for: frame)
         let rect = fitRect(content: displaySize, in: ds)
@@ -277,8 +284,11 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                     prp.colorAttachments[0].storeAction = .store
                     if let penc = cb.makeRenderCommandEncoder(descriptor: prp) {
                         do {
-                            keep += try renderer.encode(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
-                            prePassSucceeded = true
+                            let preKeep = try renderer.encode(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
+                            if !preKeep.isEmpty {
+                                keep += preKeep
+                                prePassSucceeded = true
+                            }
                         } catch {
                             NSLog("post-src render error \(error)")
                         }
@@ -288,14 +298,12 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                 postInput = prePassSucceeded ? postSrcTex : nil
             }
             if prePassSucceeded, let postInput {
-                let lumaScale = Float(cfg.wantsEDR ? max(1.0, caps.headroom) : 1.0)
-                let colorSpaceMode: Float = (cfg.pixelFormat == .rgba16Float || cfg.wantsEDR) ? 1.0 : 0.0
+                let workingSpace = PostWorkingSpace.from(outputConfig: cfg, displayHeadroom: caps.headroom)
                 postTex = shaderPipeline.process(
                     sourceTexture: postInput,
                     targetFormat: cfg.pixelFormat,
                     settings: postProcess,
-                    lumaScale: lumaScale,
-                    colorSpaceMode: colorSpaceMode,
+                    workingSpace: workingSpace,
                     commandBuffer: cb
                 )
             }
@@ -306,7 +314,7 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         rp.colorAttachments[0].loadAction = .clear
         rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
         rp.colorAttachments[0].storeAction = .store
-        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return false }
         if let amb = ambTex { enhancer.drawTexture(amb, encoder: enc, format: cfg.pixelFormat, rect: SIMD4(-1, -1, 1, 1), gain: ambient.intensity) }
         var drewPost = false
         if let postTex {
@@ -319,15 +327,24 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                 do { keep += try renderer.encode(frame, encoder: enc, target: cfg, display: caps, rect: ndc(rect)) } catch { NSLog("render error \(error)") }
             }
         }
-        for o in overlays { o.encodeOverlay(encoder: enc, target: cfg, viewport: ds, videoRect: rect, time: time) }
+        for o in overlays {
+            if let disc = o as? DiscMenuOverlay {
+                disc.encodeOverlay(encoder: enc, commandBuffer: cb, target: cfg, viewport: ds, videoRect: rect, time: time)
+            } else {
+                o.encodeOverlay(encoder: enc, target: cfg, viewport: ds, videoRect: rect, time: time)
+            }
+        }
         enc.endEncoding()
+        engine?.setLastFrameFELApplied(renderer.lastFrameFELApplied)
         cb.addCompletedHandler { [weak self] completed in
             _ = keep
             let milliseconds = max(0, completed.gpuEndTime - completed.gpuStartTime) * 1000
             DispatchQueue.main.async { self?.lastRenderGPUMilliseconds = milliseconds }
         }
+        needsRedraw = false
         cb.present(drawable)
         cb.commit()
+        return true
     }
 
     /// Pushes public-API display capabilities to the engine; it re-routes only when they actually change.

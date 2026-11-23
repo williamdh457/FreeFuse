@@ -54,7 +54,9 @@ struct HTTPClient: Sendable {
         case 200..<300: return
         case 401, 403: throw MediaSourceError.authenticationFailed
         case 404: throw MediaSourceError.notFound(url?.path ?? "")
-        default: throw MediaSourceError.httpStatus(http.statusCode, String(data: data.prefix(500), encoding: .utf8))
+        default:
+            let snippet = NASServerValidation.sanitizeErrorMessage(String(data: data.prefix(500), encoding: .utf8))
+            throw MediaSourceError.httpStatus(http.statusCode, snippet.isEmpty ? nil : snippet)
         }
     }
 }

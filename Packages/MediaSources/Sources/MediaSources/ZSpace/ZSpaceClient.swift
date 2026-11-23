@@ -7,30 +7,45 @@ public actor ZSpaceClient: ServerLibrary {
     public nonisolated let displayName: String
     public nonisolated let serverURL: URL
     public nonisolated let username: String
+    public nonisolated let allowInsecureHTTP: Bool
+    public nonisolated let configRevision: Int
 
+    private let canonicalOrigin: String
     private let password: String?
     private let keychain: KeychainStore?
     private let http: HTTPClient
     private var inFlightLogin: Task<Void, Error>?
-    private var observedMaxPageSize: Int?
+    private var pagedCounts: [String: Int] = [:]
     public private(set) var accessToken: String?
     public private(set) var userID: String?
 
     public init(id: UUID = UUID(), displayName: String? = nil, serverURL: URL, username: String,
                 password: String? = nil, accessToken: String? = nil, userID: String? = nil,
-                keychain: KeychainStore? = nil, session: URLSession? = nil) {
+                allowInsecureHTTP: Bool = false, configRevision: Int = 0,
+                keychain: KeychainStore? = nil, session: URLSession? = nil) throws {
+        try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
+        guard let origin = NASServerValidation.canonicalOrigin(serverURL) else {
+            throw MediaSourceError.invalidConfiguration("服务器地址无效")
+        }
         self.id = id
         self.displayName = displayName ?? serverURL.host() ?? "极空间"
         self.serverURL = serverURL
         self.username = username
+        self.allowInsecureHTTP = allowInsecureHTTP
+        self.configRevision = configRevision
+        self.canonicalOrigin = origin
         self.password = password
         self.keychain = keychain
         self.http = HTTPClient(session: session)
         var token = accessToken
         var uid = userID
         if token == nil, let keychain, let saved = try? keychain.session(for: id) {
-            token = saved.token
-            uid = uid ?? saved.userID
+            let currentRev = (try? keychain.configRevision(for: id)) ?? 0
+            let revValid = (saved.configRevision ?? 0) == configRevision && configRevision >= currentRev
+            if saved.origin == origin, saved.username == username, revValid {
+                token = saved.token
+                uid = uid ?? saved.userID
+            }
         }
         self.accessToken = token
         self.userID = uid
@@ -44,13 +59,13 @@ public actor ZSpaceClient: ServerLibrary {
     }
 
     public func authenticate() async throws {
-        try NASServerValidation.validateURL(serverURL)
+        try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
         if accessToken != nil { return }
         try await coalescedLogin(staleToken: nil)
     }
 
     public func login() async throws {
-        try NASServerValidation.validateURL(serverURL)
+        try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
         try await coalescedLogin(staleToken: accessToken)
     }
 
@@ -73,7 +88,7 @@ public actor ZSpaceClient: ServerLibrary {
     }
 
     private func performLogin() async throws {
-        try NASServerValidation.validateURL(serverURL)
+        try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
         guard let password else {
             throw MediaSourceError.invalidConfiguration("未配置极空间密码或有效会话")
         }
@@ -90,9 +105,22 @@ public actor ZSpaceClient: ServerLibrary {
             throw MediaSourceError.authenticationFailed
         }
         let uid = ZSpaceMapper.string(payload["userId"] ?? payload["uid"])
+        if let keychain {
+            let newSession = KeychainStore.ServerSession(
+                token: token,
+                userID: uid,
+                origin: canonicalOrigin,
+                username: username,
+                configRevision: configRevision
+            )
+            let accepted = try keychain.setSessionIfCurrent(newSession, expectedRevision: configRevision, for: id)
+            guard accepted else {
+                accessToken = nil
+                throw MediaSourceError.authenticationFailed
+            }
+        }
         accessToken = token
         userID = uid
-        try keychain?.setSession(KeychainStore.ServerSession(token: token, userID: uid), for: id)
     }
 
     public func testConnection() async throws {
@@ -118,41 +146,44 @@ public actor ZSpaceClient: ServerLibrary {
     }
 
     public func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage {
-        let effectiveLimit = min(max(1, limit), observedMaxPageSize ?? max(1, limit))
-        let page = (max(0, offset) / effectiveLimit) + 1
+        let requestedLimit = max(1, limit)
+        let page = max(0, offset) + 1
+        if page == 1 { pagedCounts[library.id] = 0 }
         let body = try JSONSerialization.data(withJSONObject: [
             "libraryId": library.id,
             "page": page,
-            "pageSize": effectiveLimit,
+            "pageSize": requestedLimit,
         ])
         let root = try await requestJSON("/zspace/api/movie/list", method: "POST", body: body)
         let pageData = try ZSpaceMapper.extractListPage(root["data"], root: root)
         var decoded: [ServerItem] = []
         decoded.reserveCapacity(pageData.rows.count)
         for row in pageData.rows {
-            guard let item = ZSpaceMapper.item(row, base: serverURL) else {
-                throw MediaSourceError.decoding("ZSpace item row invalid")
-            }
-            decoded.append(item)
+            decoded.append(try ZSpaceMapper.item(row, base: serverURL))
         }
+        let fetched = (pagedCounts[library.id] ?? 0) + decoded.count
+        pagedCounts[library.id] = fetched
+
         if pageData.hasMore == true {
             guard !decoded.isEmpty else { throw MediaSourceError.decoding("ZSpace empty page with has_more=true") }
-            if decoded.count < effectiveLimit {
-                observedMaxPageSize = min(observedMaxPageSize ?? decoded.count, decoded.count)
+            return ServerItemPage(items: decoded, isComplete: false, nextOffset: page, authoritativeComplete: false)
+        }
+        if pageData.hasMore == false {
+            let countReached = pageData.total.map { fetched >= $0 } ?? true
+            return ServerItemPage(items: decoded, isComplete: true, nextOffset: nil, authoritativeComplete: countReached)
+        }
+        if let total = pageData.total {
+            if fetched < total {
+                guard !decoded.isEmpty else { throw MediaSourceError.decoding("ZSpace empty page before total") }
+                return ServerItemPage(items: decoded, isComplete: false, nextOffset: page, authoritativeComplete: false)
             }
-            return ServerItemPage(items: decoded, isComplete: false, nextOffset: offset + decoded.count)
+            return ServerItemPage(items: decoded, isComplete: true, nextOffset: nil, authoritativeComplete: true)
         }
-        if let total = pageData.total, offset + decoded.count < total {
-            guard !decoded.isEmpty else { throw MediaSourceError.decoding("ZSpace empty page before total") }
-            if decoded.count < effectiveLimit {
-                observedMaxPageSize = min(observedMaxPageSize ?? decoded.count, decoded.count)
-            }
-            return ServerItemPage(items: decoded, isComplete: false, nextOffset: offset + decoded.count)
+        // Neither total nor has_more was supplied: never infer authoritative completion from a short page.
+        if decoded.isEmpty {
+            return ServerItemPage(items: [], isComplete: true, nextOffset: nil, authoritativeComplete: false)
         }
-        if pageData.hasMore == false || pageData.total != nil || decoded.count < effectiveLimit {
-            return ServerItemPage(items: decoded, isComplete: true, nextOffset: nil)
-        }
-        return ServerItemPage(items: decoded, isComplete: false, nextOffset: offset + decoded.count)
+        return ServerItemPage(items: decoded, isComplete: false, nextOffset: page, authoritativeComplete: false)
     }
 
     public func items(libraryID: String, page: Int = 1, pageSize: Int = 100) async throws -> [ServerItem] {
@@ -163,18 +194,14 @@ public actor ZSpaceClient: ServerLibrary {
         ])
         let root = try await requestJSON("/zspace/api/movie/list", method: "POST", body: body)
         let pageData = try ZSpaceMapper.extractListPage(root["data"], root: root)
-        return try pageData.rows.map { row in
-            guard let item = ZSpaceMapper.item(row, base: serverURL) else {
-                throw MediaSourceError.decoding("ZSpace item row invalid")
-            }
-            return item
-        }
+        return try pageData.rows.map { try ZSpaceMapper.item($0, base: serverURL) }
     }
 
     public func seasons(ofShow showID: String) async throws -> [ServerItem] {
         let root = try await requestJSON("/zspace/api/movie/seasons", query: ["videoId": showID])
-        return ZSpaceMapper.extractList(root["data"]).compactMap { row in
-            guard var item = ZSpaceMapper.item(row, base: serverURL, defaultKind: .season) else { return nil }
+        let rows = try ZSpaceMapper.extractListStrict(root["data"], context: "seasons")
+        return try rows.map { row in
+            var item = try ZSpaceMapper.item(row, base: serverURL, defaultKind: .season)
             if item.seriesID == nil { item.seriesID = showID }
             return item
         }
@@ -184,8 +211,9 @@ public actor ZSpaceClient: ServerLibrary {
         var q: [String: String?] = ["videoId": showID]
         if let seasonID { q["seasonId"] = seasonID }
         let root = try await requestJSON("/zspace/api/movie/episodes", query: q)
-        return ZSpaceMapper.extractList(root["data"]).compactMap { row in
-            guard var item = ZSpaceMapper.item(row, base: serverURL, defaultKind: .episode) else { return nil }
+        let rows = try ZSpaceMapper.extractListStrict(root["data"], context: "episodes")
+        return try rows.map { row in
+            var item = try ZSpaceMapper.item(row, base: serverURL, defaultKind: .episode)
             if item.seriesID == nil { item.seriesID = showID }
             if item.seasonID == nil { item.seasonID = seasonID }
             return item
@@ -199,10 +227,7 @@ public actor ZSpaceClient: ServerLibrary {
     public func item(id: String) async throws -> ServerItem {
         let root = try await requestJSON("/zspace/api/movie/detail", query: ["id": id])
         let payload = (root["data"] as? [String: Any]) ?? root
-        guard let item = ZSpaceMapper.item(payload, base: serverURL) else {
-            throw MediaSourceError.decoding("ZSpace item detail missing")
-        }
-        return item
+        return try ZSpaceMapper.item(payload, base: serverURL)
     }
 
     public func detail(itemID: String) async throws -> ServerItem {
@@ -211,12 +236,12 @@ public actor ZSpaceClient: ServerLibrary {
 
     public func continueWatching(limit: Int) async throws -> [ServerItem] {
         let root = try await requestJSON("/zspace/api/movie/history", query: ["limit": "\(limit)"])
-        return ZSpaceMapper.extractList(root["data"]).compactMap { ZSpaceMapper.item($0, base: serverURL) }
+        return ZSpaceMapper.extractList(root["data"]).compactMap { try? ZSpaceMapper.item($0, base: serverURL) }
     }
 
     public func search(_ query: String, limit: Int) async throws -> [ServerItem] {
         let root = try await requestJSON("/zspace/api/movie/search", query: ["keyword": query, "limit": "\(limit)"])
-        return ZSpaceMapper.extractList(root["data"]).compactMap { ZSpaceMapper.item($0, base: serverURL) }
+        return ZSpaceMapper.extractList(root["data"]).compactMap { try? ZSpaceMapper.item($0, base: serverURL) }
     }
 
     public func search(query: String) async throws -> [ServerItem] {
@@ -237,9 +262,18 @@ public actor ZSpaceClient: ServerLibrary {
             mediaSourceID: chosen?.id,
             resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil,
             linkRefresher: LinkRefresher(expires: link.expires) {
-                try await self.resolveStreamLink(for: itemCopy, version: chosenCopy)
+                try await self.refreshStreamLink(for: itemCopy, version: chosenCopy)
             }
         )
+    }
+
+    private func refreshStreamLink(for item: ServerItem, version: ServerMediaVersion?) async throws -> ResolvedLink {
+        if password != nil {
+            let stale = accessToken
+            accessToken = nil
+            try await coalescedLogin(staleToken: stale)
+        }
+        return try await resolveStreamLink(for: item, version: version)
     }
 
     public func negotiatePlayback(for item: ServerItem, version: ServerMediaVersion? = nil,
@@ -353,12 +387,12 @@ public actor ZSpaceClient: ServerLibrary {
 
     private func requestJSON(_ path: String, method: String = "GET",
                              query: [String: String?] = [:], body: Data? = nil) async throws -> [String: Any] {
-        try NASServerValidation.validateURL(serverURL)
+        try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
         try await authenticate()
         let usedToken = accessToken
         let req = makeRequest(path, method: method, token: usedToken, query: query, body: body)
         let (data, resp) = try await http.raw(req)
-        if resp.statusCode == 401 {
+        if resp.statusCode == 401 || resp.statusCode == 403 {
             return try await retryWithFreshLogin(path: path, method: method, query: query, body: body, staleToken: usedToken)
         }
         try HTTPClient.check(resp, data: data, url: req.url)
@@ -440,6 +474,16 @@ private enum ZSpaceMapper {
         return []
     }
 
+    static func extractListStrict(_ v: Any?, context: String) throws -> [[String: Any]] {
+        if let arr = v as? [[String: Any]] { return arr }
+        if let dict = v as? [String: Any],
+           let raw = dict["list"] ?? dict["items"] ?? dict["records"],
+           let rows = raw as? [[String: Any]] {
+            return rows
+        }
+        throw MediaSourceError.decoding("ZSpace \(context) list invalid")
+    }
+
     static func extractListPage(_ v: Any?, root: [String: Any]) throws -> (rows: [[String: Any]], total: Int?, hasMore: Bool?) {
         if let arr = v as? [[String: Any]] {
             return (arr, int(root["total"]), bool(root["has_more"] ?? root["hasMore"]))
@@ -483,24 +527,35 @@ private enum ZSpaceMapper {
         return try? ServerStreamURL.resolve(raw, base: base)
     }
 
-    static func item(_ row: [String: Any], base: URL, defaultKind: ServerItem.Kind = .movie) -> ServerItem? {
-        guard let id = string(row["id"] ?? row["videoId"]),
-              let title = string(row["title"] ?? row["name"]) else { return nil }
+    static func item(_ row: [String: Any], base: URL, defaultKind: ServerItem.Kind = .movie) throws -> ServerItem {
+        guard let id = string(row["id"] ?? row["videoId"]), !id.isEmpty,
+              let title = string(row["title"] ?? row["name"]), !title.isEmpty else {
+            throw MediaSourceError.decoding("ZSpace item row invalid")
+        }
         let kind = itemKind(string(row["type"] ?? row["videoType"]), fallback: defaultKind)
-        let versions = dicts(row["files"] ?? row["versions"] ?? row["mediaFiles"]).compactMap { m -> ServerMediaVersion? in
-            guard let mid = string(m["id"] ?? m["fileId"]) else { return nil }
-            return ServerMediaVersion(
-                id: mid,
-                name: string(m["name"] ?? m["title"]),
-                container: string(m["container"] ?? m["ext"]),
-                size: int64(m["size"]),
-                bitrate: int(m["bitrate"]),
-                width: int(m["width"]),
-                height: int(m["height"]),
-                videoCodec: string(m["videoCodec"] ?? m["vcodec"]),
-                audioCodec: string(m["audioCodec"] ?? m["acodec"]),
-                path: string(m["path"])
-            )
+        var versions: [ServerMediaVersion] = []
+        if let rawVersions = row["files"] ?? row["versions"] ?? row["mediaFiles"], !(rawVersions is NSNull) {
+            guard let versionRows = rawVersions as? [[String: Any]] else {
+                throw MediaSourceError.decoding("ZSpace versions invalid")
+            }
+            versions.reserveCapacity(versionRows.count)
+            for m in versionRows {
+                guard let mid = string(m["id"] ?? m["fileId"]), !mid.isEmpty else {
+                    throw MediaSourceError.decoding("ZSpace version row invalid")
+                }
+                versions.append(ServerMediaVersion(
+                    id: mid,
+                    name: string(m["name"] ?? m["title"]),
+                    container: string(m["container"] ?? m["ext"]),
+                    size: int64(m["size"]),
+                    bitrate: int(m["bitrate"]),
+                    width: int(m["width"]),
+                    height: int(m["height"]),
+                    videoCodec: string(m["videoCodec"] ?? m["vcodec"]),
+                    audioCodec: string(m["audioCodec"] ?? m["acodec"]),
+                    path: string(m["path"])
+                ))
+            }
         }
         return ServerItem(
             id: id,

@@ -138,8 +138,9 @@ public struct OAuthToken: Codable, Sendable, Hashable {
     static func from(_ json: [String: Any], previous: OAuthToken? = nil) throws -> OAuthToken {
         let data = (json["data"] as? [String: Any]) ?? json
         guard let access = (data["access_token"] ?? data["accessToken"]) as? String, !access.isEmpty else {
-            let msg = (json["error_description"] ?? json["error"] ?? json["message"]).map { "\($0)" } ?? "no access_token"
-            throw MediaSourceError.authenticationFailedWith(msg)
+            let rawMsg = (json["error_description"] ?? json["error"] ?? json["message"]).map { "\($0)" }
+            let msg = NASServerValidation.sanitizeErrorMessage(rawMsg)
+            throw MediaSourceError.authenticationFailedWith(msg.isEmpty ? "no access_token" : msg)
         }
         var t = OAuthToken(accessToken: access, refreshToken: ((data["refresh_token"] ?? data["refreshToken"]) as? String) ?? previous?.refreshToken,
                            extra: previous?.extra ?? [:])
@@ -262,13 +263,17 @@ public struct CloudHTTP: Sendable {
     let auth: OAuthSession?
     let placement: AuthPlacement
     var extraHeaders: [String: String] = [:]
+    /// Some providers report auth expiration inside a 200 body.
+    var authError: (@Sendable ([String: Any]) -> Bool)?
     /// Some providers report errors inside a 200 body (`errno`, `code`, `state:false`).
     var bodyError: (@Sendable ([String: Any]) -> String?)?
     static let maxAttempts = 4
 
     public init(session: URLSession = CloudNetworking.session, auth: OAuthSession?, placement: AuthPlacement = .bearer,
-                extraHeaders: [String: String] = [:], bodyError: (@Sendable ([String: Any]) -> String?)? = nil) {
-        self.session = session; self.auth = auth; self.placement = placement; self.extraHeaders = extraHeaders; self.bodyError = bodyError
+                extraHeaders: [String: String] = [:], authError: (@Sendable ([String: Any]) -> Bool)? = nil,
+                bodyError: (@Sendable ([String: Any]) -> String?)? = nil) {
+        self.session = session; self.auth = auth; self.placement = placement; self.extraHeaders = extraHeaders
+        self.authError = authError; self.bodyError = bodyError
     }
 
     public enum Body: Sendable { case none, json([String: any Sendable]), form([String: String]), raw(Data, String) }
@@ -279,7 +284,11 @@ public struct CloudHTTP: Sendable {
         if data.isEmpty { return [:] }
         guard let obj = try? JSONSerialization.jsonObject(with: data) else { throw MediaSourceError.decoding("not JSON") }
         let dict = (obj as? [String: Any]) ?? ["items": obj]
-        if let bodyError, let message = bodyError(dict) { throw MediaSourceError.unsupported(message) }
+        if let authError, authError(dict) { throw MediaSourceError.authenticationFailed }
+        if let bodyError, let message = bodyError(dict) {
+            let sanitized = NASServerValidation.sanitizeErrorMessage(message)
+            throw MediaSourceError.unsupported(sanitized.isEmpty ? "云盘接口错误" : sanitized)
+        }
         return dict
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import FuseCore
 import GRDB
 import MediaLibrary
 import MediaSources
@@ -325,5 +326,280 @@ final class BackendTests: XCTestCase {
         try await backend.flushPlaybackReports()
         let reports = await fake.reports; XCTAssertEqual(reports, [.start, .progress, .stop])
         let remaining = try await backend.database.reader.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM pending_playback") }; XCTAssertEqual(remaining, 0)
+    }
+
+    func testHTTPSourceBlocksHTTPSDowngradeAndStripsCrossOriginHeaders() throws {
+        final class RedirectRangeStub: URLProtocol, @unchecked Sendable {
+            static let lock = NSLock()
+            static var seenHeaders: [String: [String: String]] = [:]
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let key = "\(url.scheme ?? "")://\(url.host ?? ""):\(url.port ?? (url.scheme == "https" ? 443 : 80))\(url.path)"
+                Self.lock.withLock { Self.seenHeaders[key] = request.allHTTPHeaderFields ?? [:] }
+
+                func redirect(to target: URL) {
+                    var nextReq = URLRequest(url: target)
+                    nextReq.allHTTPHeaderFields = request.allHTTPHeaderFields
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+                    client?.urlProtocol(self, wasRedirectedTo: nextReq, redirectResponse: resp)
+                }
+
+                if url.host == "dl-pc.quark.cn", url.path == "/cross-host.mkv" {
+                    redirect(to: URL(string: "https://cdn-other.example/cross-host.mkv")!)
+                    return
+                }
+                if url.host == "dl-pc.quark.cn", url.port == nil, url.path == "/cross-port.mkv" {
+                    redirect(to: URL(string: "https://dl-pc.quark.cn:8443/cross-port.mkv")!)
+                    return
+                }
+                if url.host == "dl-pc.quark.cn", url.path == "/downgrade.mkv" {
+                    redirect(to: URL(string: "http://cdn-other.example/downgrade.mkv")!)
+                    return
+                }
+                if (url.host == "cdn-other.example" && url.scheme == "https")
+                    || (url.host == "dl-pc.quark.cn" && url.port == 8443 && url.scheme == "https") {
+                    let payload = Data("0123456789".utf8)
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 206,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Range": "bytes 0-0/\(payload.count)",
+                            "Content-Length": "1",
+                        ]
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data([payload[0]]))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        RedirectRangeStub.lock.withLock { RedirectRangeStub.seenHeaders = [:] }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RedirectRangeStub.self]
+        let authHeaders = [
+            "Cookie": "sid=quark-secret",
+            "Authorization": "Bearer bearer-secret",
+            "Referer": "https://pan.quark.cn/",
+        ]
+
+        // 1) Cross-host HTTPS redirect strips Cookie & Authorization while keeping Referer.
+        let srcHost = try HTTPSource(
+            url: URL(string: "https://dl-pc.quark.cn/cross-host.mkv")!,
+            headers: authHeaders,
+            configuration: config,
+            recoveryPolicy: HTTPRecoveryPolicy(maximumRetries: 0),
+            allowCrossOriginRedirects: true
+        )
+        XCTAssertEqual(srcHost.size, 10)
+        let seen1 = RedirectRangeStub.lock.withLock { RedirectRangeStub.seenHeaders }
+        XCTAssertEqual(seen1["https://dl-pc.quark.cn:443/cross-host.mkv"]?["Cookie"], "sid=quark-secret")
+        XCTAssertEqual(seen1["https://dl-pc.quark.cn:443/cross-host.mkv"]?["Authorization"], "Bearer bearer-secret")
+        XCTAssertNil(seen1["https://cdn-other.example:443/cross-host.mkv"]?["Cookie"])
+        XCTAssertNil(seen1["https://cdn-other.example:443/cross-host.mkv"]?["Authorization"])
+        XCTAssertEqual(seen1["https://cdn-other.example:443/cross-host.mkv"]?["Referer"], "https://pan.quark.cn/")
+
+        // 2) Cross-port HTTPS redirect on same host also strips Cookie & Authorization.
+        let srcPort = try HTTPSource(
+            url: URL(string: "https://dl-pc.quark.cn/cross-port.mkv")!,
+            headers: authHeaders,
+            configuration: config,
+            recoveryPolicy: HTTPRecoveryPolicy(maximumRetries: 0),
+            allowCrossOriginRedirects: true
+        )
+        XCTAssertEqual(srcPort.size, 10)
+        let seen2 = RedirectRangeStub.lock.withLock { RedirectRangeStub.seenHeaders }
+        XCTAssertNil(seen2["https://dl-pc.quark.cn:8443/cross-port.mkv"]?["Cookie"])
+        XCTAssertNil(seen2["https://dl-pc.quark.cn:8443/cross-port.mkv"]?["Authorization"])
+
+        // 3) HTTPS -> HTTP downgrade redirect is rejected and fails without issuing plaintext request.
+        XCTAssertThrowsError(
+            try HTTPSource(
+                url: URL(string: "https://dl-pc.quark.cn/downgrade.mkv")!,
+                headers: authHeaders,
+                configuration: config,
+                recoveryPolicy: HTTPRecoveryPolicy(maximumRetries: 0),
+                allowCrossOriginRedirects: true
+            )
+        )
+        let seen3 = RedirectRangeStub.lock.withLock { RedirectRangeStub.seenHeaders }
+        XCTAssertNil(seen3["http://cdn-other.example:80/downgrade.mkv"])
+    }
+
+    func testNASAntiDeletionEndToEndWithRealGRDB() async throws {
+        enum SyncMode: Sendable {
+            case initialComplete
+            case shortPageNoTotalNoHasMore
+            case partialDuplicatePage
+            case malformedEpisodeRow
+        }
+        final class NASStub: URLProtocol, @unchecked Sendable {
+            static let lock = NSLock()
+            static var mode: SyncMode = .initialComplete
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let mode = Self.lock.withLock { Self.mode }
+                let bodyData: Data? = request.httpBody ?? request.httpBodyStream.map { stream in
+                    stream.open(); defer { stream.close() }
+                    var data = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        data.append(buf, count: n)
+                    }
+                    return data
+                }
+                let bodyObj = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                let page = bodyObj["page"] as? Int ?? 1
+                let json: String
+                switch url.path {
+                case "/v/api/v1/mediadb/list":
+                    json = #"{"code":0,"data":[{"guid":"lib-main","name":"NAS影库","type":"mixed"}]}"#
+                case "/v/api/v1/item/list":
+                    switch mode {
+                    case .initialComplete:
+                        json = #"{"code":0,"data":{"total":3,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"media_list":[{"guid":"v2","width":3840,"height":2160}]},{"guid":"s1","title":"Three Body","type":"tv","year":2023}]}}"#
+                    case .shortPageNoTotalNoHasMore:
+                        if page == 1 {
+                            // Short page with NO total and NO has_more: only returns m1, omitting m2 and s1.
+                            json = #"{"code":0,"data":{"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]}]}}"#
+                        } else {
+                            json = #"{"code":0,"data":{"list":[]}}"#
+                        }
+                    case .partialDuplicatePage:
+                        if page == 1 {
+                            json = #"{"code":0,"data":{"has_more":true,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]}]}}"#
+                        } else {
+                            // Partial duplicate page (m1 repeated alongside m2), omits s1.
+                            json = #"{"code":0,"data":{"has_more":false,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"media_list":[{"guid":"v2","width":3840,"height":2160}]}]}}"#
+                        }
+                    case .malformedEpisodeRow:
+                        json = #"{"code":0,"data":{"total":3,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"media_list":[{"guid":"v2","width":3840,"height":2160}]},{"guid":"s1","title":"Three Body","type":"tv","year":2023}]}}"#
+                    }
+                case "/v/api/v1/season/list":
+                    json = #"{"code":0,"data":[{"guid":"sea1","title":"Season 1","type":"season","season_number":1}]}"#
+                case "/v/api/v1/episode/list":
+                    if mode == .malformedEpisodeRow {
+                        json = #"{"code":0,"data":[{"guid":"ep1","title":"Episode 1","type":"episode","season_number":1,"episode_number":1,"media_list":[{"guid":"ev1"}]},{"corrupted":true}]}"#
+                    } else {
+                        json = #"{"code":0,"data":[{"guid":"ep1","title":"Episode 1","type":"episode","season_number":1,"episode_number":1,"media_list":[{"guid":"ev1"}]},{"guid":"ep2","title":"Episode 2","type":"episode","season_number":1,"episode_number":2,"media_list":[{"guid":"ev2"}]}]}"#
+                    }
+                default:
+                    let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "dev.freefuse.backend.nas.antidelete." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [NASStub.self]
+        let urlSession = URLSession(configuration: sessionCfg)
+        defer { urlSession.invalidateAndCancel() }
+
+        let sourceID = UUID()
+        let fnosClient = try FnOSClient(
+            id: sourceID,
+            displayName: "飞牛 NAS",
+            serverURL: URL(string: "https://nas.local:5666")!,
+            username: "alice",
+            accessToken: "valid-token",
+            keychain: keys,
+            session: urlSession
+        )
+        let registry = SourceRegistry(
+            fileURL: dir.appendingPathComponent("sources.json"),
+            keychain: keys,
+            factory: { _, _ in fnosClient }
+        )
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+
+        var config = SourceConfiguration(id: sourceID, kind: .fnos, displayName: "飞牛 NAS", url: URL(string: "https://nas.local:5666")!, username: "alice")
+        config.indexing = SourceIndexingOptions(libraryMode: true, preCacheArtwork: false)
+        try await backend.addSource(config)
+
+        // Initial authoritative sync populates 2 movies + 1 series (2 episodes) = 4 media_file rows.
+        NASStub.lock.withLock { NASStub.mode = .initialComplete }
+        let initial = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(initial.added, 4)
+        XCTAssertEqual(initial.missing, 0)
+
+        func snapshotDB() async throws -> (movies: Int, series: Int, episodes: Int, missingFiles: Int, totalFiles: Int) {
+            try await backend.database.reader.read { db in
+                let movies = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM movie") ?? 0
+                let series = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM series") ?? 0
+                let episodes = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM episode") ?? 0
+                let missingFiles = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM media_file WHERE isMissing = 1") ?? 0
+                let totalFiles = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM media_file") ?? 0
+                return (movies, series, episodes, missingFiles, totalFiles)
+            }
+        }
+
+        let baseline = try await snapshotDB()
+        XCTAssertEqual(baseline.movies, 2)
+        XCTAssertEqual(baseline.series, 1)
+        XCTAssertEqual(baseline.episodes, 2)
+        XCTAssertEqual(baseline.missingFiles, 0)
+        XCTAssertEqual(baseline.totalFiles, 4)
+
+        // Scenario A: Short page with NO total and NO has_more -> merges seen item, 0 deletions, 0 missing.
+        NASStub.lock.withLock { NASStub.mode = .shortPageNoTotalNoHasMore }
+        let shortSync = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(shortSync.missing, 0)
+        let afterShort = try await snapshotDB()
+        XCTAssertEqual(afterShort.movies, 2)
+        XCTAssertEqual(afterShort.series, 1)
+        XCTAssertEqual(afterShort.episodes, 2)
+        XCTAssertEqual(afterShort.missingFiles, 0)
+        XCTAssertEqual(afterShort.totalFiles, 4)
+
+        // Scenario B: Partial duplicate page -> merges seen items, 0 deletions, 0 missing.
+        NASStub.lock.withLock { NASStub.mode = .partialDuplicatePage }
+        let dupSync = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(dupSync.missing, 0)
+        let afterDup = try await snapshotDB()
+        XCTAssertEqual(afterDup.movies, 2)
+        XCTAssertEqual(afterDup.series, 1)
+        XCTAssertEqual(afterDup.episodes, 2)
+        XCTAssertEqual(afterDup.missingFiles, 0)
+        XCTAssertEqual(afterDup.totalFiles, 4)
+
+        // Scenario C: Malformed episode row -> throws decoding error, 0 deletions, 0 missing.
+        NASStub.lock.withLock { NASStub.mode = .malformedEpisodeRow }
+        do {
+            _ = try await backend.scan(connectionID: sourceID)
+            XCTFail("Expected malformed episode row to fail synchronizeServer")
+        } catch {
+            // expected
+        }
+        let afterBadEpisode = try await snapshotDB()
+        XCTAssertEqual(afterBadEpisode.movies, 2)
+        XCTAssertEqual(afterBadEpisode.series, 1)
+        XCTAssertEqual(afterBadEpisode.episodes, 2)
+        XCTAssertEqual(afterBadEpisode.missingFiles, 0)
+        XCTAssertEqual(afterBadEpisode.totalFiles, 4)
     }
 }

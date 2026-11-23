@@ -39,10 +39,54 @@ public protocol DiscMenuController: AnyObject, Sendable {
     func openTopMenu()
     func openPopupMenu()
     func updatePresentationPTS(_ seconds: Double)
+    func prepareForProgramSwitch()
 }
 
 public extension DiscMenuController {
     func updatePresentationPTS(_ seconds: Double) {}
+    func prepareForProgramSwitch() {}
+}
+
+/// Rotation and flip transform applied identically to overlay rendering and pointer hit-testing.
+public struct DiscOverlayTransform: Sendable, Equatable {
+    public var rotation: Int
+    public var flipH: Bool
+    public var flipV: Bool
+
+    public static let identity = DiscOverlayTransform(rotation: 0, flipH: false, flipV: false)
+
+    public init(rotation: Int = 0, flipH: Bool = false, flipV: Bool = false) {
+        self.rotation = rotation
+        self.flipH = flipH
+        self.flipV = flipV
+    }
+
+    public var normalizedRotation: Int {
+        let r = ((rotation % 360) + 360) % 360
+        switch r {
+        case 90, 180, 270: return r
+        default: return 0
+        }
+    }
+
+    public var isIdentity: Bool {
+        normalizedRotation == 0 && !flipH && !flipV
+    }
+
+    /// Maps normalized screen coordinates inside `videoRect` (`(0,0)` top-left, `(1,1)` bottom-right)
+    /// to normalized overlay canvas coordinates, matching `videoVertex` UV mapping in `video.metal`.
+    public func mapNormalizedPoint(x: Double, y: Double) -> (x: Double, y: Double) {
+        var sx = min(max(x, 0.0), 1.0)
+        var sy = min(max(y, 0.0), 1.0)
+        if flipH { sx = 1.0 - sx }
+        if flipV { sy = 1.0 - sy }
+        switch normalizedRotation {
+        case 90: return (sy, 1.0 - sx)
+        case 180: return (1.0 - sx, 1.0 - sy)
+        case 270: return (1.0 - sy, sx)
+        default: return (sx, sy)
+        }
+    }
 }
 
 public extension ByteSource {
@@ -55,11 +99,20 @@ public extension ByteSource {
 
 /// Thread-safe RGBA8888 canvas overlay that composites interactive disc menus onto the video frame via Metal.
 public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
+    private struct OverlayVideoVertexParams {
+        var rect: SIMD4<Float>
+        var rotation: Int32
+        var flipH: Int32
+        var flipV: Int32
+        var pad2: Int32 = 0
+    }
+
     private let lock = NSLock()
     private var width: Int = 0
     private var height: Int = 0
     private var rgba: Data = Data()
     private var version: UInt64 = 0
+    private var _transform: DiscOverlayTransform = .identity
 
     private struct TextureSlot {
         var texture: MTLTexture?
@@ -67,12 +120,42 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
         var height: Int = 0
     }
 
-    // Render-thread 3-texture ring buffer so CPU never mutates a .shared texture still in flight on GPU.
+    // Render-thread 3-texture ring buffer synchronized via commandBuffer completion + semaphore
+    // so CPU never mutates a .shared texture still in flight on GPU.
     private var textureRing: [TextureSlot] = Array(repeating: TextureSlot(), count: 3)
     private(set) var ringIndex: Int = 0
     private var uploadedVersion: UInt64 = 0
+    private let slotSemaphore = DispatchSemaphore(value: 3)
+    private let slotLock = NSLock()
+    private var inFlightCounts: [Int] = [0, 0, 0]
 
     public init() {}
+
+    /// Display transform (rotation/flip) applied when rendering and when mapping pointer coordinates.
+    public var transform: DiscOverlayTransform {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _transform
+        }
+        set {
+            lock.lock()
+            _transform = newValue
+            lock.unlock()
+        }
+    }
+
+    /// Maps normalized screen coordinates inside `videoRect` into overlay canvas coordinates.
+    public func mapScreenPointToCanvas(normalizedX: Double, normalizedY: Double) -> (x: Double, y: Double) {
+        transform.mapNormalizedPoint(x: normalizedX, y: normalizedY)
+    }
+
+    /// Number of texture ring slots currently referenced by in-flight GPU command buffers.
+    public var gpuInFlightCount: Int {
+        slotLock.lock()
+        defer { slotLock.unlock() }
+        return inFlightCounts.reduce(0, +)
+    }
 
     /// Current canvas dimensions and version snapshot.
     public var currentVersion: UInt64 {
@@ -134,6 +217,27 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
         videoRect: CGRect,
         time: Double
     ) {
+        encodeOverlay(
+            encoder: encoder,
+            commandBuffer: nil,
+            target: target,
+            viewport: viewport,
+            videoRect: videoRect,
+            time: time,
+            transform: nil
+        )
+    }
+
+    /// Encodes the menu overlay with optional GPU completion tracking and rotation/flip transform.
+    public func encodeOverlay(
+        encoder: MTLRenderCommandEncoder,
+        commandBuffer: MTLCommandBuffer?,
+        target: OutputConfig,
+        viewport: CGSize,
+        videoRect: CGRect,
+        time: Double,
+        transform overrideTransform: DiscOverlayTransform? = nil
+    ) {
         _ = time
         guard viewport.width > 0, viewport.height > 0, videoRect.width > 0, videoRect.height > 0 else { return }
 
@@ -142,18 +246,28 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
         let h = height
         let ver = version
         let pixels = rgba
+        let activeTransform = overrideTransform ?? _transform
         lock.unlock()
 
         guard w > 0, h > 0, pixels.count == w * h * 4 else {
-            textureRing = Array(repeating: TextureSlot(), count: 3)
-            ringIndex = 0
-            uploadedVersion = 0
+            slotLock.lock()
+            let anyInFlight = inFlightCounts.contains { $0 > 0 }
+            slotLock.unlock()
+            if !anyInFlight {
+                textureRing = Array(repeating: TextureSlot(), count: 3)
+                ringIndex = 0
+                uploadedVersion = 0
+            }
             return
         }
 
         let ctx = MetalContext.shared
+        var acquiredSemaphore = false
         if uploadedVersion != ver {
-            ringIndex = (ringIndex + 1) % textureRing.count
+            if commandBuffer != nil {
+                acquiredSemaphore = (slotSemaphore.wait(timeout: .now() + .milliseconds(250)) == .success)
+            }
+            ringIndex = nextAvailableSlotIndex()
             if textureRing[ringIndex].texture == nil ||
                 textureRing[ringIndex].width != w ||
                 textureRing[ringIndex].height != h {
@@ -183,9 +297,32 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
             }
         }
 
-        guard let tex = textureRing[ringIndex].texture else { return }
+        let slotIdx = ringIndex
+        guard let tex = textureRing[slotIdx].texture else {
+            if acquiredSemaphore { slotSemaphore.signal() }
+            return
+        }
 
-        guard let pipe = try? ctx.overlayPipeline(format: target.pixelFormat) else { return }
+        if let commandBuffer {
+            slotLock.lock()
+            inFlightCounts[slotIdx] += 1
+            slotLock.unlock()
+            let signalSem = acquiredSemaphore
+            commandBuffer.addCompletedHandler { [weak self] _ in
+                guard let self else { return }
+                self.slotLock.lock()
+                if self.inFlightCounts[slotIdx] > 0 {
+                    self.inFlightCounts[slotIdx] -= 1
+                }
+                self.slotLock.unlock()
+                if signalSem {
+                    self.slotSemaphore.signal()
+                }
+            }
+        } else if acquiredSemaphore {
+            slotSemaphore.signal()
+        }
+
         let vpW = Double(viewport.width)
         let vpH = Double(viewport.height)
         var ndcRect = SIMD4<Float>(
@@ -195,10 +332,39 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
             Float(Double(videoRect.maxY) / vpH * 2.0 - 1.0)
         )
         var gain: Float = 1.0
-        encoder.setRenderPipelineState(pipe)
-        encoder.setVertexBytes(&ndcRect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        if activeTransform.isIdentity {
+            guard let pipe = try? ctx.overlayPipeline(format: target.pixelFormat) else { return }
+            encoder.setRenderPipelineState(pipe)
+            encoder.setVertexBytes(&ndcRect, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+        } else {
+            guard let pipe = try? ctx.overlayPipeline(
+                format: target.pixelFormat,
+                vertex: "videoVertex",
+                fragment: "overlayFragment"
+            ) else { return }
+            var params = OverlayVideoVertexParams(
+                rect: ndcRect,
+                rotation: Int32(activeTransform.normalizedRotation),
+                flipH: activeTransform.flipH ? 1 : 0,
+                flipV: activeTransform.flipV ? 1 : 0
+            )
+            encoder.setRenderPipelineState(pipe)
+            encoder.setVertexBytes(&params, length: MemoryLayout<OverlayVideoVertexParams>.stride, index: 0)
+        }
         encoder.setFragmentTexture(tex, index: 0)
         encoder.setFragmentBytes(&gain, length: MemoryLayout<Float>.stride, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private func nextAvailableSlotIndex() -> Int {
+        slotLock.lock()
+        defer { slotLock.unlock() }
+        for step in 1...textureRing.count {
+            let candidate = (ringIndex + step) % textureRing.count
+            if inFlightCounts[candidate] == 0 {
+                return candidate
+            }
+        }
+        return (ringIndex + 1) % textureRing.count
     }
 }

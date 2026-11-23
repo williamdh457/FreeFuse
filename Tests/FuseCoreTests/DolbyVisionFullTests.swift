@@ -389,6 +389,353 @@ final class DolbyVisionFullTests: XCTestCase {
         XCTAssertLessThan(pClip.x, pBase.x - 0.05)
     }
 
+    func testHDR10PlusLocalWindowWithoutGlobalCurveDoesNotAffectOutsidePixelsAndSupportsEllipse() throws {
+        // Window 0 has tone_mapping_flag == 0; only window 1 (right half) has an aggressive curve.
+        var raw = AVDynamicHDRPlus()
+        raw.num_windows = 2
+        raw.params.0.tone_mapping_flag = 0
+        raw.params.1.tone_mapping_flag = 1
+        raw.params.1.maxscl = (AVRational(num: 2, den: 5), AVRational(num: 2, den: 5), AVRational(num: 2, den: 5)) // 4000 nits
+        raw.params.1.knee_point_x = AVRational(num: 1, den: 10)
+        raw.params.1.knee_point_y = AVRational(num: 9, den: 10)
+        raw.params.1.num_bezier_curve_anchors = 1
+        raw.params.1.bezier_curve_anchors.0 = AVRational(num: 95, den: 100)
+        raw.params.1.window_upper_left_corner_x = AVRational(num: 1, den: 2)
+        raw.params.1.window_upper_left_corner_y = AVRational(num: 0, den: 1)
+        raw.params.1.window_lower_right_corner_x = AVRational(num: 1, den: 1)
+        raw.params.1.window_lower_right_corner_y = AVRational(num: 1, den: 1)
+
+        let hp = try XCTUnwrap(HDR10PlusMetadata(raw))
+        XCTAssertFalse(hp.hasGlobalCurve)
+        XCTAssertNil(hp.globalWindow)
+        XCTAssertEqual(hp.window(at: 1)?.windowIndex, 1)
+
+        let pb = try make10BitPixelBuffer(width: 64, height: 32, yCode: 600, cbCode: 512, crCode: 512)
+        let color = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10,
+                              mastering: MasteringDisplay(minLuminance: 0.005, maxLuminance: 2000))
+        let baselineFrame = VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: nil)
+        let localFrame = VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: hp)
+
+        let baselinePixels = try renderOffscreen(frame: baselineFrame, width: 64, height: 32)
+        let localPixels = try renderOffscreen(frame: localFrame, width: 64, height: 32)
+
+        // Left half (x = 16, uv.x = 0.25) is strictly outside window 1 -> must match standard BT.2390 baseline identically!
+        let baseLeft = baselinePixels[16 * 64 + 16]
+        let localLeft = localPixels[16 * 64 + 16]
+        XCTAssertEqual(localLeft.x, baseLeft.x, accuracy: 1e-5)
+        XCTAssertEqual(localLeft.y, baseLeft.y, accuracy: 1e-5)
+        XCTAssertEqual(localLeft.z, baseLeft.z, accuracy: 1e-5)
+
+        // Right half (x = 48, uv.x = 0.75) is inside window 1 -> must differ significantly from baseline
+        let baseRight = baselinePixels[16 * 64 + 48]
+        let localRight = localPixels[16 * 64 + 48]
+        XCTAssertGreaterThan(abs(localRight.x - baseRight.x), 0.1)
+
+        // Elliptical mask inside window 1: center (0.75, 0.5), radii (0.15, 0.25)
+        let ellipseWin = HDR10PlusWindow(
+            windowIndex: 1, peak: 4000, kneeX: 0.1, kneeY: 0.9, anchors: [0.95],
+            bounds: SIMD4(0.5, 0.0, 1.0, 1.0),
+            ellipseCenter: SIMD2(0.75, 0.5),
+            ellipseRadii: SIMD2(0.15, 0.25),
+            ellipseRotation: 30,
+            ellipseInnerRatio: 0.7
+        )
+        let ellipseMeta = try XCTUnwrap(HDR10PlusMetadata(windows: [ellipseWin]))
+        let ellipseFrame = VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: ellipseMeta)
+        let ellipsePixels = try renderOffscreen(frame: ellipseFrame, width: 64, height: 32)
+
+        // Corner of window 1 bounding box (x = 36, y = 2, uv = (0.57, 0.08)) is outside the ellipse -> matches baseline
+        let baseCorner = baselinePixels[2 * 64 + 36]
+        let ellCorner = ellipsePixels[2 * 64 + 36]
+        XCTAssertEqual(ellCorner.x, baseCorner.x, accuracy: 1e-5)
+        // Center of ellipse (x = 48, y = 16, uv = (0.75, 0.5)) -> affected by local curve
+        let ellCenter = ellipsePixels[16 * 64 + 48]
+        XCTAssertGreaterThan(abs(ellCenter.x - baseRight.x), 0.1)
+    }
+
+    func testDoviTrimL10PrimariesMinNitsSelectionAndRoutingHelpers() throws {
+        // Same peak (600 nits) with different primaries: must match targetPrimaries
+        let trims = [
+            DoviTrimPass(targetPeakNits: 600, targetMinNits: 0.005, targetPrimaries: .bt2020, level: 8, slope: 0.2),
+            DoviTrimPass(targetPeakNits: 600, targetMinNits: 0.005, targetPrimaries: .p3, level: 8, slope: 0.55)
+        ]
+        let p3Pick = try XCTUnwrap(DoviTrimPass.interpolated(from: trims, targetPeakNits: 600, targetPrimaries: .p3, targetMinNits: 0))
+        XCTAssertEqual(p3Pick.targetPrimaries, .p3)
+        XCTAssertEqual(p3Pick.slope, 0.55, accuracy: 1e-5)
+        let bt2020Pick = try XCTUnwrap(DoviTrimPass.interpolated(from: trims, targetPeakNits: 600, targetPrimaries: .bt2020, targetMinNits: 0))
+        XCTAssertEqual(bt2020Pick.targetPrimaries, .bt2020)
+        XCTAssertEqual(bt2020Pick.slope, 0.2, accuracy: 1e-5)
+
+        // Same peak + same primaries, different targetMinNits: closer black level wins
+        let blackTrims = [
+            DoviTrimPass(targetPeakNits: 100, targetMinNits: 0.05, targetPrimaries: .bt709, level: 8, slope: 0.15),
+            DoviTrimPass(targetPeakNits: 100, targetMinNits: 0.001, targetPrimaries: .bt709, level: 8, slope: 0.40)
+        ]
+        let darkPick = try XCTUnwrap(DoviTrimPass.interpolated(from: blackTrims, targetPeakNits: 100, targetPrimaries: .bt709, targetMinNits: 0.0005))
+        XCTAssertEqual(darkPick.slope, 0.40, accuracy: 1e-5)
+        let brightPick = try XCTUnwrap(DoviTrimPass.interpolated(from: blackTrims, targetPeakNits: 100, targetPrimaries: .bt709, targetMinNits: 0.045))
+        XCTAssertEqual(brightPick.slope, 0.15, accuracy: 1e-5)
+
+        // RenderSettings routing coordination helpers
+        var settings = RenderSettings()
+        let p7 = DolbyVisionConfig(profile: 7, level: 6, rpuPresent: true, elPresent: true, blPresent: true, blSignalCompatibilityID: 1)
+        let p8 = DolbyVisionConfig(profile: 8, level: 6, rpuPresent: true, elPresent: false, blPresent: true, blSignalCompatibilityID: 1)
+        XCTAssertTrue(settings.usesDolbyVisionMetalFeatures)
+        XCTAssertTrue(settings.requiresMetalForDolbyVision(p7))
+        XCTAssertTrue(settings.requiresMetalForDolbyVision(p8))
+        XCTAssertFalse(settings.requiresMetalForDolbyVision(nil))
+        settings.dolbyVisionTrims = false
+        XCTAssertTrue(settings.requiresMetalForDolbyVision(p7))
+        XCTAssertFalse(settings.requiresMetalForDolbyVision(p8))
+        settings.dolbyVisionFEL = false
+        XCTAssertFalse(settings.usesDolbyVisionMetalFeatures)
+        XCTAssertFalse(settings.requiresMetalForDolbyVision(p7))
+    }
+
+    func testDoviELDecoderResetPreservesParameterSetsAndPairsByGeneration() throws {
+        let el = DoviELDecoder(blWidth: 1920, blHeight: 1080)
+        // Minimal valid HEVC VPS (32), SPS (33), PPS (34) NAL units for parameterSetKey parsing
+        let vps = Data([UInt8(32 << 1), 0x01, 0x0C, 0x01, 0xFF, 0xFF])
+        let sps = Data([UInt8(33 << 1), 0x01, 0x01, 0x01, 0x60, 0x00])
+        let pps = Data([UInt8(34 << 1), 0x01, 0xC1, 0x72, 0xB4, 0x62])
+        el.submit(elUnits: [vps, sps, pps], pts: 0, duration: 1 / 24.0, generation: 1)
+        XCTAssertEqual(el.cachedParameterSetCount, 3)
+
+        // reset() (seek) must preserve parameterSets while advancing generation
+        let genBefore = el.currentGeneration
+        el.reset()
+        XCTAssertEqual(el.cachedParameterSetCount, 3)
+        XCTAssertGreaterThan(el.currentGeneration, genBefore)
+
+        // Strict (generation, pts) pairing
+        let pb1 = try make10BitPixelBuffer(width: 16, height: 16, yCode: 400, cbCode: 512, crCode: 512)
+        let pb2 = try make10BitPixelBuffer(width: 16, height: 16, yCode: 700, cbCode: 512, crCode: 512)
+        el.storeDecodedBufferForTesting(pb1, pts: 2.0, generation: 2)
+        el.storeDecodedBufferForTesting(pb2, pts: 2.0, generation: 3)
+
+        XCTAssertNil(el.takeMatching(pts: 2.0, generation: 4, tolerance: 0.004, timeoutMs: 0))
+        // Note: gen 4 pruned older gens; re-seed and verify exact gen 3 match returns pb2 (not pb1)
+        el.storeDecodedBufferForTesting(pb1, pts: 2.0, generation: 2)
+        el.storeDecodedBufferForTesting(pb2, pts: 2.0, generation: 3)
+        let matched = try XCTUnwrap(el.takeMatching(pts: 2.0, generation: 3, tolerance: 0.004, timeoutMs: 0))
+        XCTAssertTrue(matched === pb2)
+
+        // invalidate() (stream switch / close) must clear parameterSets
+        el.invalidate()
+        XCTAssertEqual(el.cachedParameterSetCount, 0)
+    }
+
+    func testDoviP7FELAndMELPixelExactAgainstLibplaceboReference() throws {
+        // Independent libplacebo / ETSI GS CCM 001 LINEAR_DZ reference implementation
+        func libplaceboReferencePixel(
+            blCode: SIMD3<Double>,
+            elCode: SIMD3<Double>,
+            isFEL: Bool,
+            nlqOffset: SIMD3<Double>,
+            vdrInMax: SIMD3<Double>,
+            dzSlope: SIMD3<Double>,
+            dzThresh: SIMD3<Double>,
+            dstPeak: Double,
+            sdrWhite: Double
+        ) -> SIMD3<Float> {
+            // Identity polynomial reshaping: r = bl / 1023
+            var r = blCode / 1023.0
+            if isFEL {
+                for c in 0..<3 {
+                    let dq = elCode[c] - nlqOffset[c]
+                    if abs(dq) > 1e-3 {
+                        let sign: Double = dq > 0 ? 1.0 : -1.0
+                        let mag = max(abs(dq) - 0.5, 0.0) * dzSlope[c] + dzThresh[c]
+                        let residual = sign * min(mag, vdrInMax[c])
+                        r[c] = min(1.0, max(0.0, r[c] + residual))
+                    }
+                }
+            }
+            // Identity ycc_to_rgb (offset 0) -> PQ EOTF -> lms2rgb (hpe * rgbToXYZ(bt2020))^-1 * I
+            let lmsNits = SIMD3<Double>(
+                ColorMath.pqEOTF(min(1.0, max(0.0, r.x))),
+                ColorMath.pqEOTF(min(1.0, max(0.0, r.y))),
+                ColorMath.pqEOTF(min(1.0, max(0.0, r.z)))
+            )
+            let lmsFrom2020 = DoviParams.hpe * ColorMath.rgbToXYZ(ColorMath.bt2020)
+            let rgb2020Nits = max(lmsFrom2020.inverse * lmsNits, SIMD3<Double>(repeating: 0))
+            // Tone mapping = .clip -> min(rgb, dstPeak)
+            let clipped = SIMD3<Double>(min(rgb2020Nits.x, dstPeak), min(rgb2020Nits.y, dstPeak), min(rgb2020Nits.z, dstPeak))
+            // Gamut BT.2020 -> Display P3 + gamut_compress + divide by sdrWhite
+            var p3 = ColorMath.gamut(from: .bt2020, to: .p3) * clipped
+            let y = simd_dot(p3, SIMD3(0.2126, 0.7152, 0.0722))
+            if y > 0 {
+                let mn = min(p3.x, min(p3.y, p3.z))
+                if mn < 0 { p3 = SIMD3(repeating: y) + (p3 - SIMD3(repeating: y)) * (y / (y - mn)) }
+                let mx = max(p3.x, max(p3.y, p3.z))
+                if mx > dstPeak {
+                    let scaled = p3 * (dstPeak / mx)
+                    let ys = simd_dot(scaled, SIMD3(0.2126, 0.7152, 0.0722))
+                    let desat = SIMD3(repeating: ys) + (scaled - SIMD3(repeating: ys)) * 0.85
+                    p3 = scaled * 0.5 + desat * 0.5
+                }
+            }
+            p3 = SIMD3(min(dstPeak, max(0, p3.x)), min(dstPeak, max(0, p3.y)), min(dstPeak, max(0, p3.z)))
+            return SIMD3<Float>(Float(p3.x / sdrWhite), Float(p3.y / sdrWhite), Float(p3.z / sdrWhite))
+        }
+
+        let identityCurve: [String: Any] = [
+            "pivots": [0, 1023],
+            "mapping_idc": "Polynomial",
+            "poly_coef_int": [[0, 1, 0]],
+            "poly_coef": [[0, 0, 0]]
+        ]
+        let felJSON: [String: Any] = [
+            "header": [
+                "coefficient_data_type": 0,
+                "coefficient_log2_denom": 10,
+                "bl_bit_depth_minus8": 2,
+                "el_bit_depth_minus8": 2,
+                "disable_residual_flag": false
+            ],
+            "rpu_data_mapping": [
+                "mapping_color_space": 0,
+                "curves": [identityCurve, identityCurve, identityCurve],
+                "nlq": [
+                    "nlq_offset": [512, 512, 512],
+                    "vdr_in_max_int": [0, 0, 0],
+                    "vdr_in_max": [256, 256, 256],
+                    "linear_deadzone_slope_int": [0, 0, 0],
+                    "linear_deadzone_slope": [4, 4, 4],
+                    "linear_deadzone_threshold_int": [0, 0, 0],
+                    "linear_deadzone_threshold": [32, 32, 32]
+                ]
+            ],
+            "vdr_dm_data": [
+                "source_max_pq": 3079,
+                "source_min_pq": 62,
+                "ycc_to_rgb_coef0": 8192, "ycc_to_rgb_coef1": 0, "ycc_to_rgb_coef2": 0,
+                "ycc_to_rgb_coef3": 0, "ycc_to_rgb_coef4": 8192, "ycc_to_rgb_coef5": 0,
+                "ycc_to_rgb_coef6": 0, "ycc_to_rgb_coef7": 0, "ycc_to_rgb_coef8": 8192,
+                "ycc_to_rgb_offset0": 0, "ycc_to_rgb_offset1": 0, "ycc_to_rgb_offset2": 0,
+                "rgb_to_lms_coef0": 16384, "rgb_to_lms_coef1": 0, "rgb_to_lms_coef2": 0,
+                "rgb_to_lms_coef3": 0, "rgb_to_lms_coef4": 16384, "rgb_to_lms_coef5": 0,
+                "rgb_to_lms_coef6": 0, "rgb_to_lms_coef7": 0, "rgb_to_lms_coef8": 16384
+            ]
+        ]
+        let felMeta = try DolbyRPUParser.parameters(felJSON)
+        XCTAssertTrue(felMeta.isFEL)
+
+        var melJSON = felJSON
+        var melMap = melJSON["rpu_data_mapping"] as! [String: Any]
+        melMap["nlq"] = [
+            "nlq_offset": [512, 512, 512],
+            "vdr_in_max_int": [1, 1, 1], "vdr_in_max": [0, 0, 0],
+            "linear_deadzone_slope_int": [0, 0, 0], "linear_deadzone_slope": [0, 0, 0],
+            "linear_deadzone_threshold_int": [0, 0, 0], "linear_deadzone_threshold": [0, 0, 0]
+        ]
+        melJSON["rpu_data_mapping"] = melMap
+        let melMeta = try DolbyRPUParser.parameters(melJSON)
+        XCTAssertFalse(melMeta.isFEL)
+
+        let blCode = SIMD3<Double>(450, 450, 450)
+        let blPB = try make10BitPixelBuffer(width: 32, height: 16, yCode: 450, cbCode: 450, crCode: 450)
+        let dvConfig = DolbyVisionConfig(profile: 7, level: 6, rpuPresent: true, elPresent: true, blPresent: true, blSignalCompatibilityID: 1)
+        let color = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10, dolbyVision: dvConfig)
+
+        let renderer = VideoRenderer()
+        renderer.settings.toneMapping = .clip
+        renderer.settings.dolbyVisionTrims = false
+        let dstPeak = renderer.settings.sdrWhiteNits * 4.0
+
+        // Test positive, negative, zero (deadzone), and clamped EL residuals for FEL, plus MEL
+        let cases: [(name: String, meta: DoviRenderMetadata, elY: UInt16, expectFEL: Bool)] = [
+            ("FEL positive", felMeta, 530, true),
+            ("FEL negative", felMeta, 490, true),
+            ("FEL zero deadzone", felMeta, 512, true),
+            ("FEL clamped vdrInMax", felMeta, 900, true),
+            ("MEL zero residual", melMeta, 900, false)
+        ]
+        for c in cases {
+            let elPB = try make10BitPixelBuffer(width: 16, height: 8, yCode: c.elY, cbCode: c.elY, crCode: c.elY)
+            let frame = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: c.meta, elPixelBuffer: elPB)
+            let pixels = try renderOffscreen(frame: frame, width: 32, height: 16, renderer: renderer)
+            XCTAssertEqual(renderer.lastFrameFELApplied, c.expectFEL, "lastFrameFELApplied mismatch for \(c.name)")
+            let gpu = pixels[8 * 32 + 16]
+            let ref = libplaceboReferencePixel(
+                blCode: blCode,
+                elCode: SIMD3<Double>(repeating: Double(c.elY)),
+                isFEL: c.expectFEL,
+                nlqOffset: SIMD3<Double>(512, 512, 512),
+                vdrInMax: SIMD3<Double>(repeating: 256.0 / 1024.0),
+                dzSlope: SIMD3<Double>(repeating: 4.0 / 1024.0),
+                dzThresh: SIMD3<Double>(repeating: 32.0 / 1024.0),
+                dstPeak: dstPeak,
+                sdrWhite: renderer.settings.sdrWhiteNits
+            )
+            XCTAssertEqual(gpu.x, ref.x, accuracy: 1e-3, "R mismatch for \(c.name): gpu=\(gpu.x) ref=\(ref.x)")
+            XCTAssertEqual(gpu.y, ref.y, accuracy: 1e-3, "G mismatch for \(c.name): gpu=\(gpu.y) ref=\(ref.y)")
+            XCTAssertEqual(gpu.z, ref.z, accuracy: 1e-3, "B mismatch for \(c.name): gpu=\(gpu.z) ref=\(ref.z)")
+        }
+
+        // Verify lastFrameFELApplied drops back to false when EL is nil or setting is off
+        let frameNoEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: felMeta, elPixelBuffer: nil)
+        _ = try renderOffscreen(frame: frameNoEL, width: 32, height: 16, renderer: renderer)
+        XCTAssertFalse(renderer.lastFrameFELApplied)
+    }
+
+    func testRealDolbyVisionSamplesP5AndP81RPUAndOffscreenPixels() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let samples: [(name: String, path: String, expectedProfile: Int)] = [
+            ("DV P5", root.appendingPathComponent("Samples/DolbyVision/Test Jellyfin 1080p DV P5.mp4").path, 5),
+            ("DV P8.1", root.appendingPathComponent("Samples/DolbyVision/Test Jellyfin 1080p DV P8.1.mp4").path, 8)
+        ]
+
+        for sample in samples {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sample.path), "Missing local sample: \(sample.path)")
+            let demuxer = try Demuxer(url: sample.path)
+            let vIdx = try XCTUnwrap(demuxer.info.videoStreams.first?.index)
+            XCTAssertEqual(demuxer.info.streams[vIdx].color.dolbyVision?.profile, sample.expectedProfile, "\(sample.name) profile mismatch")
+
+            let decoder = try NativeVTDecoder(demuxer: demuxer, streamIndex: vIdx)
+            defer { decoder.invalidate() }
+
+            var decodedFrame: VideoFrame?
+            let pkt = Packet()
+            var packetsRead = 0
+            while decodedFrame == nil && packetsRead < 120 {
+                guard av_read_frame(demuxer.ctx, pkt.ptr) >= 0 else { break }
+                defer { av_packet_unref(pkt.ptr) }
+                packetsRead += 1
+                guard Int(pkt.ptr.pointee.stream_index) == vIdx else { continue }
+                let frames = try decoder.submit(pkt, serial: 1)
+                if let first = frames.first(where: { $0.nativeDovi != nil }) {
+                    decodedFrame = first
+                    break
+                }
+            }
+            if decodedFrame == nil {
+                decodedFrame = try decoder.drain().first(where: { $0.nativeDovi != nil })
+            }
+
+            let frame = try XCTUnwrap(decodedFrame, "Failed to decode DV frame with RPU from \(sample.name)")
+            let dovi = try XCTUnwrap(frame.nativeDovi, "\(sample.name) missing parsed RPU metadata")
+            XCTAssertEqual(dovi.shaderBytes.count, 3520, "\(sample.name) invalid DoviParams size")
+            XCTAssertGreaterThan(dovi.maximumNits, 100.0, "\(sample.name) invalid maximumNits")
+            XCTAssertFalse(dovi.isFEL, "\(sample.name) should not report FEL")
+
+            let renderer = VideoRenderer()
+            let pixels = try renderOffscreen(frame: frame, width: 128, height: 72, renderer: renderer)
+            XCTAssertFalse(renderer.lastFrameFELApplied, "\(sample.name) must not claim FEL applied")
+            XCTAssertEqual(pixels.count, 128 * 72)
+
+            var maxLuma: Float = 0
+            for px in pixels {
+                XCTAssertTrue(px.x.isFinite && px.y.isFinite && px.z.isFinite, "\(sample.name) produced non-finite pixel")
+                XCTAssertGreaterThanOrEqual(px.x, -1e-4)
+                XCTAssertGreaterThanOrEqual(px.y, -1e-4)
+                XCTAssertGreaterThanOrEqual(px.z, -1e-4)
+                maxLuma = max(maxLuma, max(px.x, max(px.y, px.z)))
+            }
+            XCTAssertGreaterThan(maxLuma, 0.05, "\(sample.name) rendered frame unexpectedly black")
+        }
+    }
+
     // MARK: - Helpers
 
     private func make10BitPixelBuffer(width: Int, height: Int, yCode: UInt16, cbCode: UInt16, crCode: UInt16) throws -> CVPixelBuffer {
@@ -417,8 +764,8 @@ final class DolbyVisionFullTests: XCTestCase {
         return buffer
     }
 
-    private func renderOffscreen(frame: VideoFrame, width: Int, height: Int) throws -> [SIMD4<Float>] {
-        let renderer = VideoRenderer()
+    private func renderOffscreen(frame: VideoFrame, width: Int, height: Int, renderer: VideoRenderer? = nil) throws -> [SIMD4<Float>] {
+        let renderer = renderer ?? VideoRenderer()
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         desc.usage = [.renderTarget, .shaderRead]
         desc.storageMode = .managed

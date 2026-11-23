@@ -5,6 +5,8 @@ import simd
 /// Per-target-display Dolby Vision L2/L8 trim parameters (normalized, 0 = neutral).
 public struct DoviTrimPass: Equatable, Sendable {
     public let targetPeakNits: Double
+    public let targetMinNits: Double
+    public let targetPrimaries: ColorPrimaries
     public let level: Int
     public let slope: Float
     public let offset: Float
@@ -15,10 +17,13 @@ public struct DoviTrimPass: Equatable, Sendable {
     public let midContrast: Float
     public let clipTrim: Float
 
-    public init(targetPeakNits: Double, level: Int = 2, slope: Float = 0, offset: Float = 0, power: Float = 0,
+    public init(targetPeakNits: Double, targetMinNits: Double = 0, targetPrimaries: ColorPrimaries = .unknown,
+                level: Int = 2, slope: Float = 0, offset: Float = 0, power: Float = 0,
                 chromaWeight: Float = 0, saturationGain: Float = 0, msWeight: Float = 0,
                 midContrast: Float = 0, clipTrim: Float = 0) {
         self.targetPeakNits = targetPeakNits
+        self.targetMinNits = targetMinNits
+        self.targetPrimaries = targetPrimaries
         self.level = level
         self.slope = slope
         self.offset = offset
@@ -36,14 +41,57 @@ public struct DoviTrimPass: Equatable, Sendable {
         abs(msWeight) < 1e-5 && abs(midContrast) < 1e-5 && abs(clipTrim) < 1e-5
     }
 
-    /// PQ-domain linear interpolation across trim levels sorted by `targetPeakNits`,
-    /// preferring L8 over L2 at the same target peak and returning `nil` for neutral trims.
-    public static func interpolated(from trims: [DoviTrimPass], targetPeakNits: Double) -> DoviTrimPass? {
+    /// Maps Dolby Vision L9/L10 primary index to `ColorPrimaries`.
+    static func primaries(fromDoviIndex index: Int) -> ColorPrimaries {
+        switch index {
+        case 0, 3, 4: return .p3
+        case 1: return .bt709
+        case 2: return .bt2020
+        default: return .unknown
+        }
+    }
+
+    /// Default primaries for standard CMv4.0 L8 `target_display_index` values when L10 is absent.
+    static func defaultL8Primaries(forDisplayIndex index: Int) -> ColorPrimaries {
+        switch index {
+        case 0, 16: return .bt709
+        case 1, 2, 3, 4, 5, 6, 7, 18, 21, 27, 28: return .p3
+        case 37, 38, 42, 48, 49: return .bt2020
+        default: return .unknown
+        }
+    }
+
+    /// PQ-domain linear interpolation across trim levels sorted by `targetPeakNits`.
+    /// When multiple trims share the same target peak (within 0.5 nits), prefers:
+    /// 1) matching `targetPrimaries` (when specified), 2) L8 over L2, 3) closest `targetMinNits`.
+    /// Returns `nil` when the resolved trim is neutral.
+    public static func interpolated(from trims: [DoviTrimPass], targetPeakNits: Double,
+                                    targetPrimaries: ColorPrimaries = .unknown,
+                                    targetMinNits: Double = 0) -> DoviTrimPass? {
         guard !trims.isEmpty else { return nil }
+        func isBetterSamePeak(_ candidate: DoviTrimPass, than current: DoviTrimPass) -> Bool {
+            if targetPrimaries != .unknown {
+                func primaryRank(_ p: ColorPrimaries) -> Int {
+                    if p == targetPrimaries { return 2 }
+                    if p == .unknown { return 1 }
+                    return 0
+                }
+                let rc = primaryRank(candidate.targetPrimaries)
+                let re = primaryRank(current.targetPrimaries)
+                if rc != re { return rc > re }
+            }
+            let lc = candidate.level == 8 ? 1 : 0
+            let le = current.level == 8 ? 1 : 0
+            if lc != le { return lc > le }
+            let dc = abs(candidate.targetMinNits - targetMinNits)
+            let de = abs(current.targetMinNits - targetMinNits)
+            if abs(dc - de) > 1e-6 { return dc < de }
+            return false
+        }
         var deduped: [DoviTrimPass] = []
         for trim in trims.sorted(by: { $0.targetPeakNits < $1.targetPeakNits }) {
             if let last = deduped.last, abs(last.targetPeakNits - trim.targetPeakNits) < 0.5 {
-                if trim.level == 8 && last.level != 8 {
+                if isBetterSamePeak(trim, than: last) {
                     deduped[deduped.count - 1] = trim
                 }
             } else {
@@ -65,8 +113,13 @@ public struct DoviTrimPass: Equatable, Sendable {
                     let pqT = ColorMath.pqOETF(targetPeakNits)
                     let t = Float(max(0, min(1, (pqT - pqLo) / max(1e-9, pqHi - pqLo))))
                     func lerp(_ a: Float, _ b: Float) -> Float { a + (b - a) * t }
+                    let resolvedPrimaries = lo.targetPrimaries == hi.targetPrimaries
+                        ? lo.targetPrimaries
+                        : (targetPrimaries != .unknown ? targetPrimaries : lo.targetPrimaries)
                     matched = DoviTrimPass(
                         targetPeakNits: targetPeakNits,
+                        targetMinNits: lo.targetMinNits + (hi.targetMinNits - lo.targetMinNits) * Double(t),
+                        targetPrimaries: resolvedPrimaries,
                         level: max(lo.level, hi.level),
                         slope: lerp(lo.slope, hi.slope),
                         offset: lerp(lo.offset, hi.offset),
@@ -257,13 +310,21 @@ struct DoviParams {
             0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800,
             16: 100, 18: 600, 21: 1000, 27: 2000, 28: 4000, 37: 100, 38: 600, 42: 1000, 48: 1000, 49: 600
         ]
-        var l10Targets: [UInt8: Double] = [:]
+        struct L10Target {
+            let maxNits: Double
+            let minNits: Double
+            let primaries: ColorPrimaries
+        }
+        var l10Targets: [UInt8: L10Target] = [:]
         var trims: [DoviTrimPass] = []
         let count = Int(md.pointee.num_ext_blocks)
         for i in 0..<count {
             let ext = av_dovi_get_ext(md, Int32(i)).pointee
             if ext.level == 10 && ext.l10.target_max_pq > 0 {
-                l10Targets[ext.l10.target_display_index] = ColorMath.pqEOTF(Double(ext.l10.target_max_pq) / 4095.0)
+                let maxNits = ColorMath.pqEOTF(Double(ext.l10.target_max_pq) / 4095.0)
+                let minNits = ext.l10.target_min_pq > 0 ? ColorMath.pqEOTF(Double(ext.l10.target_min_pq) / 4095.0) : 0
+                let primaries = DoviTrimPass.primaries(fromDoviIndex: Int(ext.l10.target_primary_index))
+                l10Targets[ext.l10.target_display_index] = L10Target(maxNits: maxNits, minNits: minNits, primaries: primaries)
             }
         }
         for i in 0..<count {
@@ -273,6 +334,8 @@ struct DoviParams {
                 if targetNits > 0 {
                     trims.append(DoviTrimPass(
                         targetPeakNits: targetNits,
+                        targetMinNits: 0,
+                        targetPrimaries: .unknown,
                         level: 2,
                         slope: norm12(ext.l2.trim_slope),
                         offset: norm12(ext.l2.trim_offset),
@@ -283,9 +346,14 @@ struct DoviParams {
                     ))
                 }
             } else if ext.level == 8 {
-                let targetNits = l10Targets[ext.l8.target_display_index] ?? l8DefaultNits[ext.l8.target_display_index] ?? 100.0
+                let l10 = l10Targets[ext.l8.target_display_index]
+                let targetNits = l10?.maxNits ?? l8DefaultNits[ext.l8.target_display_index] ?? 100.0
+                let targetMin = l10?.minNits ?? 0
+                let targetPrimaries = l10?.primaries ?? DoviTrimPass.defaultL8Primaries(forDisplayIndex: Int(ext.l8.target_display_index))
                 trims.append(DoviTrimPass(
                     targetPeakNits: targetNits,
+                    targetMinNits: targetMin,
+                    targetPrimaries: targetPrimaries,
                     level: 8,
                     slope: norm12(ext.l8.trim_slope),
                     offset: norm12(ext.l8.trim_offset),

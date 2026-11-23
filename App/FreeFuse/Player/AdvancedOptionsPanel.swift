@@ -252,6 +252,7 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+            .disabled(player.usesSystemVideoOutput)
 
             Toggle("杜比视界 L2/L8 目标显示微调", isOn: Binding(
                 get: { player.prefs.dolbyVisionTrims },
@@ -262,6 +263,13 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+            .disabled(player.usesSystemVideoOutput)
+
+            if player.usesSystemVideoOutput {
+                Text("当前处于画中画 / AirPlay 系统视频输出，杜比视界 P7 FEL 重建与 L2/L8 目标显示微调暂不可用。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("AI 超分 (MetalFX)").font(.caption).foregroundStyle(.secondary)
@@ -297,12 +305,18 @@ struct PlayerSidebarView: View {
         }
 
         section("画质后处理与自定义着色器") {
+            if player.usesSystemVideoOutput {
+                Text("当前处于画中画 / AirPlay 系统视频输出，Metal 后处理（二次元增强、去色带、锐化、自定义着色器）暂不可用。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
             Toggle("去色带 (Deband)", isOn: Binding(
                 get: { player.postProcess.deband },
                 set: { player.setDeband($0) }
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+            .disabled(player.usesSystemVideoOutput)
             if player.postProcess.deband {
                 sliderRow(
                     title: "去色带强度",
@@ -313,16 +327,18 @@ struct PlayerSidebarView: View {
                     ),
                     range: 0.1...1.0, step: 0.05
                 )
+                .disabled(player.usesSystemVideoOutput)
             }
-            Toggle("对比度自适应锐化 (CAS)", isOn: Binding(
+            Toggle("自研对比度自适应锐化 (CAS)", isOn: Binding(
                 get: { player.postProcess.sharpenCAS },
                 set: { player.setSharpenCAS($0) }
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+            .disabled(player.usesSystemVideoOutput)
             if player.postProcess.sharpenCAS {
                 sliderRow(
-                    title: "CAS 锐化强度",
+                    title: "自研 CAS 锐化强度",
                     valueText: "\(Int((player.postProcess.casStrength * 100).rounded()))%",
                     value: Binding(
                         get: { Double(player.postProcess.casStrength) },
@@ -330,7 +346,11 @@ struct PlayerSidebarView: View {
                     ),
                     range: 0.1...1.0, step: 0.05
                 )
+                .disabled(player.usesSystemVideoOutput)
             }
+            Text("自研 Metal 局部对比度自适应锐化滤镜，零强度严格透传。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             HStack(spacing: 6) {
                 pill(player.postProcess.customShaderPath == nil ? "载入 .metal 着色器…" : "更换着色器…", selected: player.postProcess.customShaderPath != nil) {
                     player.pickCustomShader()

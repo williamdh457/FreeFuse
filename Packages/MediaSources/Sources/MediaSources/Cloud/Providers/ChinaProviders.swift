@@ -256,6 +256,13 @@ struct QuarkAPI: CloudDriveAPI {
     static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36"
     static let pageSize = 100
 
+    static let authorizedDownloadHosts: Set<String> = [
+        "dl-pc.quark.cn",
+        "dl.quark.cn",
+        "drive-pc.quark.cn",
+        "pan.quark.cn",
+    ]
+
     init(auth: OAuthSession, session: URLSession = CloudNetworking.session) {
         self.auth = auth
         http = CloudHTTP(
@@ -263,12 +270,19 @@ struct QuarkAPI: CloudDriveAPI {
             auth: auth,
             placement: .cookie,
             extraHeaders: ["User-Agent": Self.userAgent, "Referer": Self.referer],
+            authError: { json in
+                if let code = J.number(json["code"]), [401, 403, 31001].contains(code) { return true }
+                if let status = J.number(json["status"]), status == 401 || status == 403 { return true }
+                return false
+            },
             bodyError: { json in
                 if let code = J.number(json["code"]), code != 0 {
-                    return "夸克网盘 \(code): \(J.string(json["message"]) ?? "")"
+                    let msg = NASServerValidation.sanitizeErrorMessage(J.string(json["message"]))
+                    return "夸克网盘 \(code)\(msg.isEmpty ? "" : ": \(msg)")"
                 }
                 if let status = J.number(json["status"]), status >= 400 {
-                    return "夸克网盘 HTTP \(status): \(J.string(json["message"]) ?? "")"
+                    let msg = NASServerValidation.sanitizeErrorMessage(J.string(json["message"]))
+                    return "夸克网盘 HTTP \(status)\(msg.isEmpty ? "" : ": \(msg)")"
                 }
                 return nil
             }
@@ -306,10 +320,7 @@ struct QuarkAPI: CloudDriveAPI {
     static func isAuthorizedDownloadHost(_ host: String) -> Bool {
         let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard !normalized.isEmpty else { return false }
-        let allowed = ["quark.cn", "uc.cn", "ucweb.com"]
-        return allowed.contains { domain in
-            normalized == domain || normalized.hasSuffix("." + domain)
-        }
+        return authorizedDownloadHosts.contains(normalized)
     }
 
     func link(for file: CloudItem) async throws -> ResolvedLink {
@@ -359,6 +370,25 @@ struct Tianyi189API: CloudDriveAPI {
     static let referer = "https://cloud.189.cn/"
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     static let pageSize = 100
+    /// Progressive backoff totaling 3,000 ms across 9 intervals (10 checks).
+    static let deletePollDelaysMs: [Int] = [50, 100, 150, 200, 300, 400, 500, 600, 700]
+
+    private static func isCookieExpiredError(_ json: [String: Any]) -> Bool {
+        if let code = J.number(json["res_code"]), [401, 403, 10001, 10002].contains(code) {
+            return true
+        }
+        if let err = J.string(json["errorCode"])?.lowercased(), !err.isEmpty {
+            let exact: Set<String> = [
+                "invalidsessionkey", "usernotlogin", "notlogin", "sessionexpired",
+                "invalidaccesstoken", "userinvalidopentoken", "unauthorized", "authfailed",
+            ]
+            if exact.contains(err) || err.contains("notlogin") || err.contains("sessionexpired")
+                || err.contains("invalidsession") || err.contains("invalidtoken") {
+                return true
+            }
+        }
+        return false
+    }
 
     init(auth: OAuthSession, session: URLSession = CloudNetworking.session) {
         http = CloudHTTP(
@@ -366,12 +396,17 @@ struct Tianyi189API: CloudDriveAPI {
             auth: auth,
             placement: .cookie,
             extraHeaders: ["Accept": "application/json;charset=UTF-8", "Referer": Self.referer, "User-Agent": Self.userAgent],
+            authError: { json in
+                Self.isCookieExpiredError(json)
+            },
             bodyError: { json in
                 if let code = J.number(json["res_code"]), code != 0 {
-                    return "天翼云盘 \(code): \(J.string(json["res_message"]) ?? "")"
+                    let msg = NASServerValidation.sanitizeErrorMessage(J.string(json["res_message"]))
+                    return "天翼云盘 \(code)\(msg.isEmpty ? "" : ": \(msg)")"
                 }
                 if let err = J.string(json["errorCode"]), !err.isEmpty {
-                    return "天翼云盘 \(err): \(J.string(json["errorMsg"]) ?? "")"
+                    let msg = NASServerValidation.sanitizeErrorMessage(J.string(json["errorMsg"]))
+                    return "天翼云盘 \(err)\(msg.isEmpty ? "" : ": \(msg)")"
                 }
                 return nil
             }
@@ -394,21 +429,38 @@ struct Tianyi189API: CloudDriveAPI {
         guard let data = json["fileListAO"] as? [String: Any] else {
             throw MediaSourceError.decoding("Tianyi189 fileListAO missing")
         }
-        let folders = J.dicts(data["folderList"]).compactMap { e -> CloudItem? in
-            guard let id = J.string(e["id"]), let name = J.string(e["name"]) else { return nil }
-            return CloudItem(id: id, name: name, isFolder: true, modified: J.date(e["lastOpTime"] ?? e["createDate"]))
+        guard let rawFolders = data["folderList"] as? [[String: Any]],
+              let rawFiles = data["fileList"] as? [[String: Any]] else {
+            throw MediaSourceError.decoding("Tianyi189 folderList/fileList missing or invalid")
         }
-        let files = J.dicts(data["fileList"]).compactMap { e -> CloudItem? in
-            guard let id = J.string(e["id"]), let name = J.string(e["name"]) else { return nil }
-            return CloudItem(id: id, name: name, isFolder: false, size: J.number(e["size"]),
-                             modified: J.date(e["lastOpTime"] ?? e["createDate"]))
+        var folders: [CloudItem] = []
+        folders.reserveCapacity(rawFolders.count)
+        for e in rawFolders {
+            guard let id = J.string(e["id"]), !id.isEmpty,
+                  let name = J.string(e["name"]), !name.isEmpty else {
+                throw MediaSourceError.decoding("Tianyi189 folder row invalid")
+            }
+            folders.append(CloudItem(id: id, name: name, isFolder: true, modified: J.date(e["lastOpTime"] ?? e["createDate"])))
+        }
+        var files: [CloudItem] = []
+        files.reserveCapacity(rawFiles.count)
+        for e in rawFiles {
+            guard let id = J.string(e["id"]), !id.isEmpty,
+                  let name = J.string(e["name"]), !name.isEmpty else {
+                throw MediaSourceError.decoding("Tianyi189 file row invalid")
+            }
+            files.append(CloudItem(id: id, name: name, isFolder: false, size: J.number(e["size"]),
+                                   modified: J.date(e["lastOpTime"] ?? e["createDate"])))
         }
         let items = folders + files
         let fetched = priorCount + items.count
         let total = Int(J.number(data["count"]) ?? 0)
         let hasMore: Bool
         if total > 0 {
-            hasMore = fetched < total && !items.isEmpty
+            if fetched < total && items.isEmpty {
+                throw MediaSourceError.decoding("Tianyi189 empty page before total")
+            }
+            hasMore = fetched < total
         } else {
             hasMore = items.count >= Self.pageSize
         }
@@ -452,18 +504,42 @@ struct Tianyi189API: CloudDriveAPI {
         guard let taskID, !taskID.isEmpty else {
             throw MediaSourceError.decoding("天翼云盘批量删除 taskId 缺失")
         }
-        for attempt in 0..<10 {
+        let maxAttempts = Self.deletePollDelaysMs.count + 1
+        for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
             let status = try await http.json("POST", url("\(Self.base)/batch/checkBatchTask.action"),
                                              body: .form(["type": "DELETE", "taskId": taskID]))
-            let taskStatus = J.number(status["taskStatus"]) ?? J.number(J.dict(status["data"])["taskStatus"])
-            let failedCount = J.number(status["failedCount"]) ?? J.number(J.dict(status["data"])["failedCount"]) ?? 0
-            if failedCount > 0 || taskStatus == 2 || taskStatus == 3 || taskStatus == -1 {
+            let dataObj = J.dict(status["data"])
+            guard let taskStatus = J.number(status["taskStatus"]) ?? J.number(dataObj["taskStatus"]) else {
+                throw MediaSourceError.decoding("天翼云盘删除任务状态缺失")
+            }
+            let rawFailed = status["failedCount"] ?? dataObj["failedCount"]
+            let failedCount: Int64?
+            if let rawFailed, !(rawFailed is NSNull) {
+                guard let parsed = J.number(rawFailed) else {
+                    throw MediaSourceError.decoding("天翼云盘删除任务 failedCount 无效")
+                }
+                failedCount = parsed
+            } else {
+                failedCount = nil
+            }
+            if (failedCount ?? 0) > 0 || taskStatus == 2 || taskStatus == 3 || taskStatus == -1 {
                 throw MediaSourceError.unsupported("天翼云盘删除任务失败")
             }
-            if taskStatus == 4 { return }
-            if attempt < 9 {
-                try await Task.sleep(for: .milliseconds(50))
+            if taskStatus == 4 {
+                guard let failedCount else {
+                    throw MediaSourceError.decoding("天翼云盘删除任务 failedCount 缺失")
+                }
+                guard failedCount == 0 else {
+                    throw MediaSourceError.unsupported("天翼云盘删除任务失败")
+                }
+                return
+            }
+            guard taskStatus == 0 || taskStatus == 1 else {
+                throw MediaSourceError.decoding("天翼云盘删除任务未知状态")
+            }
+            if attempt < Self.deletePollDelaysMs.count {
+                try await Task.sleep(for: .milliseconds(Self.deletePollDelaysMs[attempt]))
             }
         }
         throw MediaSourceError.unsupported("天翼云盘删除任务超时")

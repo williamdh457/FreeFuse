@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Metal
 import simd
@@ -66,11 +67,59 @@ public struct PostProcessSettings: Equatable, Sendable, Codable {
     }
 }
 
+/// Working color space & dynamic range parameters passed into Metal post-processing passes.
+public struct PostWorkingSpace: Equatable, Sendable {
+    public var lumaScale: Float
+    public var isLinear: Bool
+    /// `0.0` = BT.709 / sRGB primaries, `1.0` = Display P3 primaries.
+    public var gamutMode: Float
+
+    public init(lumaScale: Float = 1.0, isLinear: Bool = false, gamutMode: Float = 0.0) {
+        self.lumaScale = max(1.0, lumaScale.isFinite ? lumaScale : 1.0)
+        self.isLinear = isLinear
+        self.gamutMode = gamutMode
+    }
+
+    /// Derives exact post-processing working space from `OutputConfig` and current display headroom.
+    public static func from(outputConfig cfg: OutputConfig, displayHeadroom: Double = 1.0) -> PostWorkingSpace {
+        let headroom = displayHeadroom.isFinite ? max(1.0, displayHeadroom) : 1.0
+        let lumaScale = Float(cfg.wantsEDR ? headroom : 1.0)
+        switch cfg.pixelFormat {
+        case .rgba16Float:
+            let isP3 = cfg.colorSpaceName == (CGColorSpace.extendedLinearDisplayP3 as String)
+                || cfg.colorSpaceName == (CGColorSpace.displayP3 as String)
+                || cfg.colorSpaceName == (CGColorSpace.extendedDisplayP3 as String)
+            return PostWorkingSpace(lumaScale: lumaScale, isLinear: true, gamutMode: isP3 ? 1.0 : 0.0)
+        case .bgra8Unorm_srgb:
+            // Metal decodes sRGB -> linear on texture read and encodes linear -> sRGB on render target write.
+            return PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0)
+        default:
+            // .bgra8Unorm: gamma-encoded BT.709 / sRGB working space.
+            return PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 0.0)
+        }
+    }
+
+    public static func defaultFor(format: MTLPixelFormat, lumaScale: Float = 1.0) -> PostWorkingSpace {
+        switch format {
+        case .rgba16Float:
+            return PostWorkingSpace(lumaScale: lumaScale, isLinear: true, gamutMode: 0.0)
+        case .bgra8Unorm_srgb:
+            return PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0)
+        default:
+            return PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 0.0)
+        }
+    }
+}
+
 private struct PostUniforms {
     var strength: Float
     var passIndex: Float
     var lumaScale: Float = 1.0
-    var colorSpaceMode: Float = 0.0
+    var isLinear: Float = 0.0
+    var gamutMode: Float = 0.0
+    var _pad0: Float = 0.0
+    var _pad1: Float = 0.0
+    var _pad2: Float = 0.0
 }
 
 /// Multi-pass Metal post-processing pipeline with ping-pong render targets and custom `.metal` hot-reload.
@@ -97,10 +146,23 @@ public final class ShaderPipeline: @unchecked Sendable {
     private var cachedCustomPipeline: MTLRenderPipelineState?
     private var watchedPath: String?
     private var watchedFormat: MTLPixelFormat = .invalid
+    private var compileGeneration: UInt64 = 0
 
     private var fileSource: DispatchSourceFileSystemObject?
     private var dirSource: DispatchSourceFileSystemObject?
     private var pendingCompileWork: DispatchWorkItem?
+
+    internal var hasActiveCustomShaderWatcher: Bool {
+        customShaderQueue.sync {
+            fileSource != nil || dirSource != nil || pendingCompileWork != nil
+        }
+    }
+
+    internal var currentCompileGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return compileGeneration
+    }
 
     public init(context: MetalContext = .shared) {
         self.context = context
@@ -118,24 +180,53 @@ public final class ShaderPipeline: @unchecked Sendable {
         dirSource?.cancel()
     }
 
+    /// Immediately stops any custom shader file watchers, increments the compile generation
+    /// to discard in-flight compilations, and clears cached custom pipeline/error state.
+    public func clearCustomShader() {
+        lock.lock()
+        compileGeneration &+= 1
+        let generation = compileGeneration
+        let hadError = lastCustomShaderError != nil
+        cachedCustomPath = nil
+        cachedCustomFormat = .invalid
+        cachedCustomPipeline = nil
+        watchedPath = nil
+        watchedFormat = .invalid
+        lastCustomShaderError = nil
+        let cb = hadError ? onCustomShaderStateChange : nil
+        lock.unlock()
+
+        customShaderQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldTeardown = (self.compileGeneration == generation)
+            self.lock.unlock()
+            if shouldTeardown {
+                self.teardownWatcher()
+            }
+        }
+        cb?(nil)
+    }
+
     /// Executes enabled post-processing passes in order and returns the resulting texture.
     public func process(
         sourceTexture: MTLTexture,
         targetFormat: MTLPixelFormat,
         settings: PostProcessSettings,
-        lumaScale: Float = 1.0,
-        colorSpaceMode: Float? = nil,
+        workingSpace: PostWorkingSpace? = nil,
         commandBuffer cb: MTLCommandBuffer
     ) -> MTLTexture {
         let width = sourceTexture.width
         let height = sourceTexture.height
         guard width > 0, height > 0, settings.isActive else {
-            clearCustomCache()
+            clearCustomShaderIfNeeded()
             return sourceTexture
         }
 
-        let safeLumaScale = max(1.0, lumaScale.isFinite ? lumaScale : 1.0)
-        let mode = colorSpaceMode ?? ((targetFormat == .rgba16Float) ? 1.0 : 0.0)
+        let space = workingSpace ?? PostWorkingSpace.defaultFor(format: targetFormat)
+        let safeLumaScale = max(1.0, space.lumaScale.isFinite ? space.lumaScale : 1.0)
+        let isLinearVal: Float = space.isLinear ? 1.0 : 0.0
+        let gamutVal: Float = space.gamutMode
         let texW = max(1, min(width, Self.maxIntermediateDimension))
         let texH = max(1, min(height, Self.maxIntermediateDimension))
 
@@ -143,7 +234,7 @@ public final class ShaderPipeline: @unchecked Sendable {
 
         if settings.deband,
            let p = try? context.postPipeline(fragment: "debandFragment", format: targetFormat) {
-            passes.append((p, PostUniforms(strength: settings.debandStrength, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
+            passes.append((p, PostUniforms(strength: settings.debandStrength, passIndex: 0, lumaScale: safeLumaScale, isLinear: isLinearVal, gamutMode: gamutVal)))
         }
 
         switch settings.animeMode {
@@ -151,28 +242,28 @@ public final class ShaderPipeline: @unchecked Sendable {
             break
         case .fast:
             if let p = try? context.postPipeline(fragment: "anime4kFastFragment", format: targetFormat) {
-                passes.append((p, PostUniforms(strength: 0.65, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
+                passes.append((p, PostUniforms(strength: 0.65, passIndex: 0, lumaScale: safeLumaScale, isLinear: isLinearVal, gamutMode: gamutVal)))
             }
         case .hq:
             if let p1 = try? context.postPipeline(fragment: "anime4kFastFragment", format: targetFormat) {
-                passes.append((p1, PostUniforms(strength: 0.75, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
+                passes.append((p1, PostUniforms(strength: 0.75, passIndex: 0, lumaScale: safeLumaScale, isLinear: isLinearVal, gamutMode: gamutVal)))
             }
             if let p2 = try? context.postPipeline(fragment: "anime4kRefineFragment", format: targetFormat) {
-                passes.append((p2, PostUniforms(strength: 0.70, passIndex: 1, lumaScale: safeLumaScale, colorSpaceMode: mode)))
+                passes.append((p2, PostUniforms(strength: 0.70, passIndex: 1, lumaScale: safeLumaScale, isLinear: isLinearVal, gamutMode: gamutVal)))
             }
         }
 
         if settings.sharpenCAS,
            let p = try? context.postPipeline(fragment: "casFragment", format: targetFormat) {
-            passes.append((p, PostUniforms(strength: settings.casStrength, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
+            passes.append((p, PostUniforms(strength: settings.casStrength, passIndex: 0, lumaScale: safeLumaScale, isLinear: isLinearVal, gamutMode: gamutVal)))
         }
 
         if let path = settings.customShaderPath, !path.isEmpty {
             if let customPipeline = customPipelineSnapshotAndEnsureWatch(path: path, format: targetFormat) {
-                passes.append((customPipeline, PostUniforms(strength: 1.0, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
+                passes.append((customPipeline, PostUniforms(strength: 1.0, passIndex: 0, lumaScale: safeLumaScale, isLinear: isLinearVal, gamutMode: gamutVal)))
             }
         } else {
-            clearCustomCache()
+            clearCustomShaderIfNeeded()
         }
 
         guard !passes.isEmpty else {
@@ -264,32 +355,23 @@ public final class ShaderPipeline: @unchecked Sendable {
         cachedFormat = format
     }
 
-    private func clearCustomCache() {
+    private func clearCustomShaderIfNeeded() {
         lock.lock()
-        let hadError = lastCustomShaderError != nil
-        let wasWatching = watchedPath != nil || cachedCustomPath != nil
-        cachedCustomPath = nil
-        cachedCustomFormat = .invalid
-        cachedCustomPipeline = nil
-        watchedPath = nil
-        watchedFormat = .invalid
-        lastCustomShaderError = nil
-        let cb = hadError ? onCustomShaderStateChange : nil
+        let hasState = watchedPath != nil || cachedCustomPath != nil || lastCustomShaderError != nil
         lock.unlock()
-
-        if wasWatching {
-            customShaderQueue.async { [weak self] in
-                self?.teardownWatcher()
-            }
+        if hasState {
+            clearCustomShader()
         }
-        cb?(nil)
     }
 
     private func customPipelineSnapshotAndEnsureWatch(path: String, format: MTLPixelFormat) -> MTLRenderPipelineState? {
         lock.lock()
         let pipeline = (cachedCustomPath == path && cachedCustomFormat == format) ? cachedCustomPipeline : nil
         let needsWatchUpdate = (watchedPath != path || watchedFormat != format)
+        var generation = compileGeneration
         if needsWatchUpdate {
+            compileGeneration &+= 1
+            generation = compileGeneration
             watchedPath = path
             watchedFormat = format
         }
@@ -297,7 +379,7 @@ public final class ShaderPipeline: @unchecked Sendable {
 
         if needsWatchUpdate {
             customShaderQueue.async { [weak self] in
-                self?.configureCustomWatcher(path: path, format: format)
+                self?.configureCustomWatcher(path: path, format: format, generation: generation)
             }
         }
         return pipeline
@@ -312,15 +394,20 @@ public final class ShaderPipeline: @unchecked Sendable {
         dirSource = nil
     }
 
-    private func configureCustomWatcher(path: String, format: MTLPixelFormat) {
+    private func configureCustomWatcher(path: String, format: MTLPixelFormat, generation: UInt64) {
         teardownWatcher()
 
         lock.lock()
-        let stillTarget = (watchedPath == path && watchedFormat == format)
+        let stillTarget = (compileGeneration == generation && watchedPath == path && watchedFormat == format)
         lock.unlock()
         guard stillTarget else { return }
 
-        compileCustomShader(path: path, format: format)
+        compileCustomShader(path: path, format: format, generation: generation)
+
+        lock.lock()
+        let stillTargetAfterCompile = (compileGeneration == generation && watchedPath == path && watchedFormat == format)
+        lock.unlock()
+        guard stillTargetAfterCompile else { return }
 
         let parentDir = (path as NSString).deletingLastPathComponent
         if !parentDir.isEmpty {
@@ -332,7 +419,7 @@ public final class ShaderPipeline: @unchecked Sendable {
                     queue: customShaderQueue
                 )
                 ds.setEventHandler { [weak self] in
-                    self?.scheduleCustomShaderCompile(path: path, format: format)
+                    self?.scheduleCustomShaderCompile(path: path, format: format, generation: generation)
                 }
                 ds.setCancelHandler {
                     close(dirFD)
@@ -342,12 +429,17 @@ public final class ShaderPipeline: @unchecked Sendable {
             }
         }
 
-        installFileSource(path: path, format: format)
+        installFileSource(path: path, format: format, generation: generation)
     }
 
-    private func installFileSource(path: String, format: MTLPixelFormat) {
+    private func installFileSource(path: String, format: MTLPixelFormat, generation: UInt64) {
         fileSource?.cancel()
         fileSource = nil
+
+        lock.lock()
+        let stillTarget = (compileGeneration == generation && watchedPath == path && watchedFormat == format)
+        lock.unlock()
+        guard stillTarget else { return }
 
         let fileFD = open(path, O_EVTONLY)
         guard fileFD >= 0 else { return }
@@ -358,7 +450,7 @@ public final class ShaderPipeline: @unchecked Sendable {
             queue: customShaderQueue
         )
         fs.setEventHandler { [weak self] in
-            self?.scheduleCustomShaderCompile(path: path, format: format)
+            self?.scheduleCustomShaderCompile(path: path, format: format, generation: generation)
         }
         fs.setCancelHandler {
             close(fileFD)
@@ -367,22 +459,27 @@ public final class ShaderPipeline: @unchecked Sendable {
         fileSource = fs
     }
 
-    private func scheduleCustomShaderCompile(path: String, format: MTLPixelFormat) {
+    private func scheduleCustomShaderCompile(path: String, format: MTLPixelFormat, generation: UInt64) {
         pendingCompileWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let matches = (self.watchedPath == path && self.watchedFormat == format)
+            let matches = (self.compileGeneration == generation && self.watchedPath == path && self.watchedFormat == format)
             self.lock.unlock()
             guard matches else { return }
-            self.installFileSource(path: path, format: format)
-            self.compileCustomShader(path: path, format: format)
+            self.installFileSource(path: path, format: format, generation: generation)
+            self.compileCustomShader(path: path, format: format, generation: generation)
         }
         pendingCompileWork = work
         customShaderQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
     }
 
-    private func compileCustomShader(path: String, format: MTLPixelFormat) {
+    private func compileCustomShader(path: String, format: MTLPixelFormat, generation: UInt64) {
+        lock.lock()
+        let validBeforeCompile = (compileGeneration == generation && watchedPath == path && watchedFormat == format)
+        lock.unlock()
+        guard validBeforeCompile else { return }
+
         do {
             let attrs = try FileManager.default.attributesOfItem(atPath: path)
             if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > Self.maxCustomShaderBytes {
@@ -403,7 +500,7 @@ public final class ShaderPipeline: @unchecked Sendable {
             )
 
             lock.lock()
-            let stillTarget = (watchedPath == path && watchedFormat == format)
+            let stillTarget = (compileGeneration == generation && watchedPath == path && watchedFormat == format)
             var cb: ((String?) -> Void)?
             if stillTarget {
                 cachedCustomPath = path
@@ -417,7 +514,7 @@ public final class ShaderPipeline: @unchecked Sendable {
         } catch {
             let errMsg = error.localizedDescription
             lock.lock()
-            let stillTarget = (watchedPath == path && watchedFormat == format)
+            let stillTarget = (compileGeneration == generation && watchedPath == path && watchedFormat == format)
             var cb: ((String?) -> Void)?
             if stillTarget {
                 // Preserve last valid cachedCustomPipeline for the same path & format on compile error.

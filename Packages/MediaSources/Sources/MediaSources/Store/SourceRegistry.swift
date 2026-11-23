@@ -19,6 +19,10 @@ public struct SourceConfiguration: Codable, Sendable, Hashable, Identifiable {
     /// FTP: TLS mode and whether self-signed certificates are accepted.
     public var ftpSecurity: FTPSource.Security?
     public var allowInvalidCertificates: Bool?
+    /// Explicit user opt-in for plaintext HTTP on private LAN / loopback NAS servers (FnOS / ZSpace).
+    public var allowInsecureHTTP: Bool?
+    /// Monotonic configuration revision incremented on origin/account/credential changes to invalidate stale sessions.
+    public var configRevision: Int?
     public var cloudProvider: CloudProvider?
     /// Jellyfin/Emby user id learned at login (not secret).
     public var serverUserID: String?
@@ -86,12 +90,16 @@ public struct SourceConfiguration: Codable, Sendable, Hashable, Identifiable {
         SourceConfiguration(kind: .plex, displayName: name ?? url.host() ?? "Plex", url: url)
     }
 
-    public static func fnos(_ url: URL, username: String, name: String? = nil) -> SourceConfiguration {
-        SourceConfiguration(kind: .fnos, displayName: name ?? url.host() ?? "飞牛影视", url: url, username: username)
+    public static func fnos(_ url: URL, username: String, name: String? = nil, allowInsecureHTTP: Bool = false) -> SourceConfiguration {
+        var c = SourceConfiguration(kind: .fnos, displayName: name ?? url.host() ?? "飞牛影视", url: url, username: username)
+        if allowInsecureHTTP { c.allowInsecureHTTP = true }
+        return c
     }
 
-    public static func zspace(_ url: URL, username: String, name: String? = nil) -> SourceConfiguration {
-        SourceConfiguration(kind: .zspace, displayName: name ?? url.host() ?? "极空间", url: url, username: username)
+    public static func zspace(_ url: URL, username: String, name: String? = nil, allowInsecureHTTP: Bool = false) -> SourceConfiguration {
+        var c = SourceConfiguration(kind: .zspace, displayName: name ?? url.host() ?? "极空间", url: url, username: username)
+        if allowInsecureHTTP { c.allowInsecureHTTP = true }
+        return c
     }
 
     public static func cloud(_ provider: CloudProvider, id: UUID = UUID(), name: String? = nil) -> SourceConfiguration {
@@ -154,13 +162,35 @@ public actor SourceRegistry {
 
     public func configuration(id: UUID) -> SourceConfiguration? { configurations.first { $0.id == id } }
 
+    private static func originChanged(_ a: URL?, _ b: URL?) -> Bool {
+        a.flatMap(NASServerValidation.canonicalOrigin) != b.flatMap(NASServerValidation.canonicalOrigin)
+    }
+
     /// Add a source. `password` (SMB/WebDAV/Jellyfin) or `token` (Plex) goes to the Keychain.
     public func add(_ config: SourceConfiguration, password: String? = nil, token: String? = nil) throws {
         try validate(config)
+        var stored = config
+        if let existing = configuration(id: config.id) {
+            let changed = password != nil || token != nil
+                || Self.originChanged(existing.url, config.url)
+                || existing.username != config.username
+            if changed {
+                let nextRev = max(existing.configRevision ?? 0, config.configRevision ?? 0, (try? keychain.configRevision(for: config.id)) ?? 0) + 1
+                stored.configRevision = nextRev
+                try keychain.setConfigRevision(nextRev, for: config.id)
+                try keychain.delete(.session, for: config.id)
+            } else {
+                stored.configRevision = max(existing.configRevision ?? 1, config.configRevision ?? 1)
+            }
+        } else {
+            let initialRev = max(1, config.configRevision ?? 1, (try? keychain.configRevision(for: config.id)) ?? 0)
+            stored.configRevision = initialRev
+            try keychain.setConfigRevision(initialRev, for: config.id)
+        }
         if let password { try keychain.setPassword(password, for: config.id) }
         if let token { try keychain.setString(token, .plexToken, for: config.id) }
         configurations.removeAll { $0.id == config.id }
-        configurations.append(config)
+        configurations.append(stored)
         live[config.id] = nil
         try save()
     }
@@ -171,16 +201,22 @@ public actor SourceRegistry {
         guard let i = configurations.firstIndex(where: { $0.id == config.id }) else {
             throw MediaSourceError.notFound(config.id.uuidString)
         }
+        var stored = config
+        let existing = configurations[i]
+        let changed = password != nil || token != nil
+            || Self.originChanged(existing.url, config.url)
+            || existing.username != config.username
+        if changed {
+            let nextRev = max(existing.configRevision ?? 0, config.configRevision ?? 0, (try? keychain.configRevision(for: config.id)) ?? 0) + 1
+            stored.configRevision = nextRev
+            try keychain.setConfigRevision(nextRev, for: config.id)
+            try keychain.delete(.session, for: config.id)
+        } else {
+            stored.configRevision = max(existing.configRevision ?? 1, config.configRevision ?? 1)
+        }
         if let password { try keychain.setPassword(password, for: config.id) }
         if let token { try keychain.setString(token, .plexToken, for: config.id) }
-        let existing = configurations[i]
-        let originChanged = existing.url?.scheme?.lowercased() != config.url?.scheme?.lowercased()
-            || existing.url?.host?.lowercased() != config.url?.host?.lowercased()
-            || existing.url?.port != config.url?.port
-        if password != nil || originChanged {
-            try keychain.delete(.session, for: config.id)
-        }
-        configurations[i] = config
+        configurations[i] = stored
         live[config.id] = nil
         try save()
     }
@@ -223,8 +259,8 @@ public actor SourceRegistry {
                 }
             }
         }
-        if config.kind.isMediaServer, let existing = configuration(id: config.id), existing.username != config.username {
-            throw MediaSourceError.invalidConfiguration("A different server account requires a new source id")
+        if (config.kind == .fnos || config.kind == .zspace), let url = config.url {
+            try NASServerValidation.validateURL(url, allowInsecureHTTP: config.allowInsecureHTTP ?? false)
         }
     }
 
@@ -288,14 +324,18 @@ public actor SourceRegistry {
             guard let url = c.url, let user = c.username else {
                 throw MediaSourceError.invalidConfiguration("fnos source needs url and username")
             }
-            return FnOSClient(id: c.id, displayName: c.displayName, serverURL: url, username: user,
-                              password: password, userID: c.serverUserID, keychain: keychain)
+            return try FnOSClient(id: c.id, displayName: c.displayName, serverURL: url, username: user,
+                                  password: password, userID: c.serverUserID,
+                                  allowInsecureHTTP: c.allowInsecureHTTP ?? false,
+                                  configRevision: c.configRevision ?? 0, keychain: keychain)
         case .zspace:
             guard let url = c.url, let user = c.username else {
                 throw MediaSourceError.invalidConfiguration("zspace source needs url and username")
             }
-            return ZSpaceClient(id: c.id, displayName: c.displayName, serverURL: url, username: user,
-                                password: password, userID: c.serverUserID, keychain: keychain)
+            return try ZSpaceClient(id: c.id, displayName: c.displayName, serverURL: url, username: user,
+                                    password: password, userID: c.serverUserID,
+                                    allowInsecureHTTP: c.allowInsecureHTTP ?? false,
+                                    configRevision: c.configRevision ?? 0, keychain: keychain)
         case .cloud:
             guard let provider = c.cloudProvider else { throw MediaSourceError.invalidConfiguration("cloud source needs provider") }
             return CloudDriveSource(id: c.id, displayName: c.displayName,

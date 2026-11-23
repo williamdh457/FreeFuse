@@ -22,6 +22,8 @@ struct AudioTags: Sendable {
         var ctx: UnsafeMutablePointer<AVFormatContext>?
         guard avformat_open_input(&ctx, url.path, nil, nil) == 0, let fmt = ctx else { return tags.withFolderCover(url) }
         defer { avformat_close_input(&ctx) }
+        let bestVideo = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        let bestAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestVideo >= 0 ? bestVideo : -1, nil, 0)
         // Some demuxers (FLAC, Ogg) only fill sample rate / channels / duration after probing a few packets.
         let needsProbe = fmt.pointee.duration <= 0 || (0..<Int(fmt.pointee.nb_streams)).contains { i in
             guard let par = fmt.pointee.streams[i]?.pointee.codecpar.pointee else { return false }
@@ -32,6 +34,8 @@ struct AudioTags: Sendable {
             fmt.pointee.probesize = 1 << 20
             _ = avformat_find_stream_info(fmt, nil)
         }
+        let selectedAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestVideo >= 0 ? bestVideo : -1, nil, 0)
+        let targetAudioIndex = selectedAudio >= 0 ? Int(selectedAudio) : (bestAudio >= 0 ? Int(bestAudio) : nil)
         var meta = dictionary(fmt.pointee.metadata)
         if fmt.pointee.duration > 0 { tags.duration = Double(fmt.pointee.duration) / Double(AV_TIME_BASE) }
         for i in 0..<Int(fmt.pointee.nb_streams) {
@@ -40,7 +44,8 @@ struct AudioTags: Sendable {
             if st.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC != 0, tags.cover == nil {
                 let pkt = st.pointee.attached_pic
                 if let data = pkt.data, pkt.size > 0 { tags.cover = Data(bytes: data, count: Int(pkt.size)) }
-            } else if par.codec_type == AVMEDIA_TYPE_AUDIO, tags.format.isEmpty {
+            } else if par.codec_type == AVMEDIA_TYPE_AUDIO,
+                      (targetAudioIndex == nil ? tags.format.isEmpty : i == targetAudioIndex) {
                 // Ogg / Opus keep Vorbis comments on the stream.
                 for (k, v) in dictionary(st.pointee.metadata) where meta[k] == nil { meta[k] = v }
                 var parts = [codecName(String(cString: avcodec_get_name(par.codec_id)))]
@@ -122,8 +127,15 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
     @Published var hasNext = false
     @Published var errorMessage: String?
     @Published var hifiStatus: HiFiOutputStatus?
+    @Published var audioRouteLabel = ""
+    @Published var audioRouteDetail = ""
 
     private let hardwareControl = CoreAudioHardwareControl()
+    nonisolated(unsafe) private var defaultsObserver: NSObjectProtocol?
+    private var lastHiFiPrefs: (autoSampleRate: Bool, exclusiveMode: Bool) = {
+        let p = Preferences.load()
+        return (p.hifiAutoSampleRate, p.hifiExclusiveMode)
+    }()
 
     private(set) var current: URL?
     private var queue: [URL] = []
@@ -157,6 +169,21 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 self?.refreshHiFiForCurrentSession()
             }
         }
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handlePreferencesChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
     }
 
     func open(_ url: URL, history newHistory: [URL], queue newQueue: [URL]) {
@@ -188,6 +215,8 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             // Resume only long files (audiobooks, podcasts, live sets); songs start from the top.
             let saved = tags.duration >= 600 ? QuickProgressStore.shared.position(for: url) ?? 0 : 0
             let prePrefs = Preferences.load()
+            self.lastHiFiPrefs = (prePrefs.hifiAutoSampleRate, prePrefs.hifiExclusiveMode)
+            // Confirm selected audio track sample rate before starting CoreAudio output.
             if prePrefs.hifiAutoSampleRate, tags.sampleRate > 0 {
                 self.hifiStatus = self.hardwareControl.matchSampleRate(
                     Double(tags.sampleRate),
@@ -203,6 +232,7 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 guard token == self.token else { await s.close(); return }
                 self.session = s
                 let prefs = Preferences.load()
+                self.lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
                 let selectedIdx = s.engine.tracks.audio
                 let streamRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
                     ?? s.engine.info?.audioStreams.first?.sampleRate
@@ -218,6 +248,7 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                     self.hardwareControl.restore()
                     self.hifiStatus = nil
                 }
+                self.updateAudioRouteDisplay(for: s)
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
                 if !autoplay { try? await s.pause() }
                 self.startTimer()
@@ -226,6 +257,8 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 guard token == self.token else { return }
                 self.hardwareControl.restore()
                 self.hifiStatus = nil
+                self.audioRouteLabel = ""
+                self.audioRouteDetail = ""
                 self.errorMessage = "无法播放：\(AppModel.describe(error))"
             }
             self.opening = false
@@ -259,6 +292,8 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             if let failure = final.failureMessage {
                 hardwareControl.restore()
                 hifiStatus = nil
+                audioRouteLabel = ""
+                audioRouteDetail = ""
                 errorMessage = "播放失败：\(failure)"; isPlaying = false; position = final.position
                 timer?.invalidate(); timer = nil; return
             }
@@ -267,6 +302,8 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             } else {
                 hardwareControl.restore()
                 hifiStatus = nil
+                audioRouteLabel = ""
+                audioRouteDetail = ""
                 isPlaying = false; position = 0; timer?.invalidate(); timer = nil
             }
             return
@@ -277,6 +314,7 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         position = snap.position
         if snap.duration > 0 { duration = snap.duration }
         isPlaying = s.engine.playbackRequested
+        updateAudioRouteDisplay(for: s)
         #if DEBUG
         if position > 3 { LaunchMetrics.mark("music-position-3s", detail: "playing=\(isPlaying) \(s.engine.stats.audioInfo) route=\(s.engine.stats.audioRouteReason)") }
         #endif
@@ -346,12 +384,24 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         return true
     }
 
+    private func handlePreferencesChanged() {
+        let prefs = Preferences.load()
+        let current = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
+        guard current != lastHiFiPrefs else { return }
+        lastHiFiPrefs = current
+        refreshHiFiForCurrentSession()
+    }
+
     private func refreshHiFiForCurrentSession() {
         guard let s = session else {
+            hardwareControl.restore()
             hifiStatus = nil
+            audioRouteLabel = ""
+            audioRouteDetail = ""
             return
         }
         let prefs = Preferences.load()
+        lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
         let selectedIdx = s.engine.tracks.audio
         let actualRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
             ?? s.engine.info?.audioStreams.first?.sampleRate
@@ -361,16 +411,35 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             hardwareControl.restore()
             hifiStatus = nil
         }
+        updateAudioRouteDisplay(for: s)
+    }
+
+    private func updateAudioRouteDisplay(for session: LocalPlaybackSession) {
+        let reason = session.engine.stats.audioRouteReason
+        let deviceName = hifiStatus?.deviceName ?? hardwareControl.defaultOutputDeviceInfo()?.name ?? "默认输出"
+        let routeKind: String
+        if reason.contains("system-compressed-decoder") {
+            routeKind = "系统压缩直通"
+        } else {
+            routeKind = "系统 PCM"
+        }
+        let nextLabel = "\(deviceName) · \(routeKind)"
+        let nextDetail = reason.isEmpty ? "当前系统音频输出设备：\(deviceName)" : "\(deviceName)（\(reason)）"
+        if audioRouteLabel != nextLabel { audioRouteLabel = nextLabel }
+        if audioRouteDetail != nextDetail { audioRouteDetail = nextDetail }
     }
 
     func windowWillClose(_ notification: Notification) {
         token += 1
         timer?.invalidate(); timer = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
+        if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }; defaultsObserver = nil
         let s = session; session = nil
         s?.engine.close()
         hardwareControl.restore()
         hifiStatus = nil
+        audioRouteLabel = ""
+        audioRouteDetail = ""
         Task<Void, Never> { @MainActor in await s?.close() }
         host.musicDidClose()
     }
@@ -392,26 +461,41 @@ struct MusicPlayerView: View {
                 if !player.artist.isEmpty { Text(player.artist).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1) }
                 if !player.album.isEmpty { Text(player.album).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 if !player.format.isEmpty { Text(player.format).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.tertiary).padding(.top, 2) }
-                if let hifi = player.hifiStatus {
-                    let khz = hifi.hardwareRateHz / 1000.0
-                    let rateText = khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
-                    let modeText = hifi.exclusive ? "独占" : "共享"
-                    let matchText: String = {
-                        guard hifi.matched else { return "未匹配" }
-                        if abs(hifi.hardwareRateHz - hifi.sourceRateHz) <= 1.0 {
-                            return "精确"
+                if player.hifiStatus != nil || !player.audioRouteLabel.isEmpty {
+                    VStack(spacing: 4) {
+                        if let hifi = player.hifiStatus {
+                            let khz = hifi.hardwareRateHz / 1000.0
+                            let rateText = khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
+                            let modeText = hifi.exclusive ? "独占" : "共享"
+                            let matchText: String = {
+                                guard hifi.matched else { return "未匹配" }
+                                if abs(hifi.hardwareRateHz - hifi.sourceRateHz) <= 1.0 {
+                                    return "精确"
+                                }
+                                let mult = hifi.sourceRateHz > 0 ? max(1, Int((hifi.hardwareRateHz / hifi.sourceRateHz).rounded())) : 1
+                                return "\(mult)×整数倍"
+                            }()
+                            Label("硬件标称 · \(rateText) · \(matchText) · \(modeText)", systemImage: "hifispeaker.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.12), in: Capsule())
+                                .help(hifi.note)
                         }
-                        let mult = hifi.sourceRateHz > 0 ? max(1, Int((hifi.hardwareRateHz / hifi.sourceRateHz).rounded())) : 1
-                        return "\(mult)×整数倍"
-                    }()
-                    Label("Hi-Fi · \(rateText) · \(matchText) · \(modeText)", systemImage: "hifispeaker.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(.white.opacity(0.12), in: Capsule())
-                        .help(hifi.note)
-                        .padding(.top, 3)
+                        if !player.audioRouteLabel.isEmpty {
+                            Label("输出路由 · \(player.audioRouteLabel)", systemImage: "speaker.wave.2.fill")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(.white.opacity(0.08), in: Capsule())
+                                .help(player.audioRouteDetail)
+                        }
+                    }
+                    .padding(.top, 3)
                 }
             }
             .frame(maxWidth: .infinity).padding(.horizontal, 20)

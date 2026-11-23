@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 
 enum PluginInstallError: LocalizedError {
@@ -7,6 +8,7 @@ enum PluginInstallError: LocalizedError {
     case invalidManifest(String)
     case entryScriptMissing(String)
     case entryScriptOutsideDirectory(String)
+    case entryScriptTooLarge(Int)
     case symlinkEscapeDetected(String)
     case invalidPluginID
 
@@ -20,6 +22,8 @@ enum PluginInstallError: LocalizedError {
             return "插件缺少入口脚本：\(entry)"
         case .entryScriptOutsideDirectory(let entry):
             return "入口脚本路径越界：\(entry)"
+        case .entryScriptTooLarge(let limit):
+            return "入口脚本大小超过上限（\(limit / 1024) KiB）"
         case .symlinkEscapeDetected(let path):
             return "检测到越界符号链接：\(path)"
         case .invalidPluginID:
@@ -28,7 +32,7 @@ enum PluginInstallError: LocalizedError {
     }
 }
 
-/// 插件管理器：负责发现、安全校验、权限授权、启停、快照同步、事件分发、日志环形缓冲与菜单项聚合。
+/// 插件管理器：负责发现、单次字节校验、权限授权、独立进程启停、会话路由、事件限流与菜单项聚合。
 @MainActor
 final class PluginManager: ObservableObject {
     struct LoadedPlugin: Identifiable, Equatable {
@@ -37,9 +41,19 @@ final class PluginManager: ObservableObject {
         var enabled: Bool
         var approved: Bool = false
         var entrySHA256: String = ""
+        var helperPID: Int32?
         var error: String?
 
         var id: String { manifest.id }
+    }
+
+    private struct WeakPlayerBox {
+        weak var player: PlayerController?
+    }
+
+    private struct VerifiedScript {
+        let data: Data
+        let sha256: String
     }
 
     static let shared = PluginManager()
@@ -48,16 +62,42 @@ final class PluginManager: ObservableObject {
     @Published var menuItems: [PluginMenuItem] = []
     @Published var logs: [PluginLogEntry] = []
 
-    weak var activePlayer: PlayerController?
+    weak var activePlayer: PlayerController? {
+        didSet {
+            if let player = activePlayer {
+                let binding = registerPlayer(player)
+                activeSessionID = binding.sessionID
+                activeWindowID = binding.windowID
+            } else {
+                activeSessionID = nil
+                activeWindowID = nil
+            }
+        }
+    }
 
     private(set) var currentSnapshot = PluginPlayerSnapshot()
 
     private var runtimes: [String: PluginRuntime] = [:]
     private var runtimeMenuItemsByPlugin: [String: [PluginMenuItem]] = [:]
+    private var playersBySessionID: [String: WeakPlayerBox] = [:]
+    private var sessionIDByObjectID: [ObjectIdentifier: String] = [:]
+    private var activeSessionID: String?
+    private var activeWindowID: Int?
+
+    // 按 (pluginID, sessionID) 限流与去重，防止异步事件回路
+    private var lastControlUptimeByKey: [String: UInt64] = [:]
+    private var controlBurstWindowByPluginSession: [String: [UInt64]] = [:]
+    private var lastEventUptimeBySessionEvent: [String: UInt64] = [:]
+
     private let maxLogEntries = 200
     private let enabledMapKey = "FreeFusePluginEnabledMap"
     private let approvedRecordsKey = "FreeFusePluginApprovedRecords_v1"
     private let sampleSeededKey = "FreeFusePluginsSampleSeeded_v1"
+
+    private static let controlDedupWindowNs: UInt64 = 100_000_000 // 100 ms
+    private static let controlBurstWindowNs: UInt64 = 1_000_000_000 // 1 s
+    private static let maxControlCommandsPerSecond = 25
+    private static let eventDedupWindowNs: UInt64 = 50_000_000 // 50 ms
 
     let pluginsDirectory: URL
 
@@ -77,6 +117,103 @@ final class PluginManager: ObservableObject {
         return id.range(of: "^[a-zA-Z0-9._-]{1,64}$", options: .regularExpression) != nil
     }
 
+    /// 一次性读取并校验入口脚本字节（<= 512 KiB），消除读盘与执行间的 TOCTOU。
+    nonisolated static func readVerifiedEntryScript(
+        entryURL: URL,
+        inside directory: URL,
+        maxBytes: Int = PluginIPCLimits.maxScriptBytes
+    ) -> Result<(data: Data, sha256: String), PluginRuntimeError> {
+        guard PluginRuntime.isStrictlyContained(entryURL, inside: directory) else {
+            return .failure(.entryOutsideDirectory(entryURL.lastPathComponent))
+        }
+
+        let resolvedPath = entryURL.resolvingSymlinksInPath().path
+        let fd = Darwin.open(resolvedPath, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ENOENT {
+                return .failure(.entryNotFound(entryURL.lastPathComponent))
+            }
+            return .failure(.entryUnreadable(entryURL.lastPathComponent))
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return .failure(.entryUnreadable(entryURL.lastPathComponent))
+        }
+        if st.st_size > Int64(maxBytes) {
+            return .failure(.entryTooLarge(maxBytes))
+        }
+
+        var buffer = Data()
+        buffer.reserveCapacity(min(Int(st.st_size), maxBytes))
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return .failure(.entryUnreadable(entryURL.lastPathComponent))
+            }
+            if n == 0 { break }
+            if buffer.count + n > maxBytes {
+                return .failure(.entryTooLarge(maxBytes))
+            }
+            buffer.append(chunk, count: n)
+        }
+
+        let digest = SHA256.hash(data: buffer)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return .success((buffer, hex))
+    }
+
+    // MARK: - Player Session Registry
+
+    @discardableResult
+    func registerPlayer(_ player: PlayerController) -> (sessionID: String, windowID: Int) {
+        pruneDeadPlayers()
+        let objID = ObjectIdentifier(player)
+        let sessionID: String
+        if let existing = sessionIDByObjectID[objID] {
+            sessionID = existing
+        } else {
+            sessionID = UUID().uuidString
+            sessionIDByObjectID[objID] = sessionID
+        }
+        playersBySessionID[sessionID] = WeakPlayerBox(player: player)
+        return (sessionID, player.window.windowNumber)
+    }
+
+    private func pruneDeadPlayers() {
+        var deadSessions: [String] = []
+        for (sid, box) in playersBySessionID where box.player == nil {
+            deadSessions.append(sid)
+        }
+        for sid in deadSessions {
+            playersBySessionID.removeValue(forKey: sid)
+        }
+        sessionIDByObjectID = sessionIDByObjectID.filter { playersBySessionID[$0.value]?.player != nil }
+    }
+
+    private func resolveTargetPlayer(sessionID: String?, windowID: Int?) -> PlayerController? {
+        pruneDeadPlayers()
+        if let sessionID {
+            guard let player = playersBySessionID[sessionID]?.player else {
+                return nil
+            }
+            if let windowID, player.window.windowNumber != windowID {
+                return nil
+            }
+            return player
+        }
+        if let windowID {
+            return playersBySessionID.values.compactMap(\.player).first {
+                $0.window.windowNumber == windowID
+            }
+        }
+        // 绝不盲取全局 activePlayer
+        return nil
+    }
+
     // MARK: - Public API
 
     func reloadAll() {
@@ -86,6 +223,8 @@ final class PluginManager: ObservableObject {
         runtimes.removeAll()
         runtimeMenuItemsByPlugin.removeAll()
         menuItems.removeAll()
+        lastControlUptimeByKey.removeAll()
+        controlBurstWindowByPluginSession.removeAll()
 
         ensurePluginsDirectoryExists()
         seedBuiltInSamplesIfNeeded()
@@ -135,31 +274,22 @@ final class PluginManager: ObservableObject {
                 }
 
                 let entryURL = dir.appendingPathComponent(manifest.entry)
-                guard PluginRuntime.isStrictlyContained(entryURL, inside: dir) else {
+                let verified: VerifiedScript
+                switch Self.readVerifiedEntryScript(entryURL: entryURL, inside: dir) {
+                case .success(let pair):
+                    verified = VerifiedScript(data: pair.data, sha256: pair.sha256)
+                case .failure(let err):
                     let item = LoadedPlugin(
                         manifest: manifest,
                         directory: dir,
                         enabled: false,
                         approved: false,
                         entrySHA256: "",
-                        error: PluginRuntimeError.entryOutsideDirectory(manifest.entry).localizedDescription
+                        helperPID: nil,
+                        error: err.localizedDescription
                     )
                     loaded.append(item)
-                    appendLog(pluginID: manifest.id, level: "error", message: item.error ?? "入口脚本路径越界")
-                    continue
-                }
-
-                guard let sha256 = computeSHA256(for: entryURL.resolvingSymlinksInPath()) else {
-                    let item = LoadedPlugin(
-                        manifest: manifest,
-                        directory: dir,
-                        enabled: false,
-                        approved: false,
-                        entrySHA256: "",
-                        error: PluginRuntimeError.entryNotFound(manifest.entry).localizedDescription
-                    )
-                    loaded.append(item)
-                    appendLog(pluginID: manifest.id, level: "error", message: item.error ?? "无法读取入口脚本")
+                    appendLog(pluginID: manifest.id, level: "error", message: err.localizedDescription)
                     continue
                 }
 
@@ -168,7 +298,7 @@ final class PluginManager: ObservableObject {
                 var approvedPermissions: Set<String> = []
 
                 if let record = approvedRecords[manifest.id] {
-                    if record.entrySHA256 == sha256 && record.approvedPermissions.isSuperset(of: requestedPermissions) {
+                    if record.entrySHA256 == verified.sha256 && record.approvedPermissions.isSuperset(of: requestedPermissions) {
                         isApproved = true
                         approvedPermissions = record.approvedPermissions
                     } else {
@@ -193,17 +323,18 @@ final class PluginManager: ObservableObject {
                     directory: dir,
                     enabled: isEnabled,
                     approved: isApproved,
-                    entrySHA256: sha256,
+                    entrySHA256: verified.sha256,
+                    helperPID: nil,
                     error: nil
                 )
                 loaded.append(item)
 
                 if isEnabled {
-                    let runtime = PluginRuntime(
+                    let runtime = makeRuntime(
                         manifest: manifest,
                         directory: dir,
                         approvedPermissions: approvedPermissions,
-                        manager: self
+                        verifiedScriptData: verified.data
                     )
                     runtimes[manifest.id] = runtime
                     startRuntime(runtime, forPluginID: manifest.id)
@@ -217,12 +348,8 @@ final class PluginManager: ObservableObject {
             }
         }
 
-        if enabledMapDirty {
-            saveEnabledMap(enabledMap)
-        }
-        if approvedRecordsDirty {
-            saveApprovedRecords(approvedRecords)
-        }
+        if enabledMapDirty { saveEnabledMap(enabledMap) }
+        if approvedRecordsDirty { saveApprovedRecords(approvedRecords) }
 
         plugins = loaded
         rebuildMenuItems()
@@ -233,12 +360,16 @@ final class PluginManager: ObservableObject {
         let plugin = plugins[index]
         let entryURL = plugin.directory.appendingPathComponent(plugin.manifest.entry)
 
-        guard PluginRuntime.isStrictlyContained(entryURL, inside: plugin.directory),
-              let sha256 = computeSHA256(for: entryURL.resolvingSymlinksInPath()) else {
+        let verified: VerifiedScript
+        switch Self.readVerifiedEntryScript(entryURL: entryURL, inside: plugin.directory) {
+        case .success(let pair):
+            verified = VerifiedScript(data: pair.data, sha256: pair.sha256)
+        case .failure(let err):
             plugins[index].enabled = false
             plugins[index].approved = false
-            plugins[index].error = PluginRuntimeError.entryUnreadable(plugin.manifest.entry).localizedDescription
-            appendLog(pluginID: id, level: "error", message: plugins[index].error ?? "入口脚本校验失败")
+            plugins[index].helperPID = nil
+            plugins[index].error = err.localizedDescription
+            appendLog(pluginID: id, level: "error", message: err.localizedDescription)
             return
         }
 
@@ -247,7 +378,7 @@ final class PluginManager: ObservableObject {
         approvedRecords[id] = ApprovedPluginRecord(
             pluginID: id,
             version: plugin.manifest.version,
-            entrySHA256: sha256,
+            entrySHA256: verified.sha256,
             approvedPermissions: permissions
         )
         saveApprovedRecords(approvedRecords)
@@ -257,8 +388,9 @@ final class PluginManager: ObservableObject {
         saveEnabledMap(enabledMap)
 
         plugins[index].approved = true
-        plugins[index].entrySHA256 = sha256
+        plugins[index].entrySHA256 = verified.sha256
         plugins[index].enabled = true
+        plugins[index].helperPID = nil
         plugins[index].error = nil
 
         runtimes.removeValue(forKey: id)?.teardown()
@@ -266,11 +398,11 @@ final class PluginManager: ObservableObject {
         rebuildMenuItems()
 
         refreshSnapshotFromActivePlayer()
-        let runtime = PluginRuntime(
+        let runtime = makeRuntime(
             manifest: plugin.manifest,
             directory: plugin.directory,
             approvedPermissions: permissions,
-            manager: self
+            verifiedScriptData: verified.data
         )
         runtimes[id] = runtime
         startRuntime(runtime, forPluginID: id)
@@ -290,6 +422,7 @@ final class PluginManager: ObservableObject {
             runtimes.removeValue(forKey: id)?.teardown()
             runtimeMenuItemsByPlugin.removeValue(forKey: id)
             plugins[index].enabled = false
+            plugins[index].helperPID = nil
             plugins[index].error = nil
             rebuildMenuItems()
             return
@@ -299,15 +432,29 @@ final class PluginManager: ObservableObject {
         let entryURL = plugin.directory.appendingPathComponent(plugin.manifest.entry)
         let approvedRecords = loadApprovedRecords()
 
-        guard PluginRuntime.isStrictlyContained(entryURL, inside: plugin.directory),
-              let sha256 = computeSHA256(for: entryURL.resolvingSymlinksInPath()),
-              let record = approvedRecords[id],
-              record.entrySHA256 == sha256,
+        let verified: VerifiedScript
+        switch Self.readVerifiedEntryScript(entryURL: entryURL, inside: plugin.directory) {
+        case .success(let pair):
+            verified = VerifiedScript(data: pair.data, sha256: pair.sha256)
+        case .failure(let err):
+            enabledMap[id] = false
+            saveEnabledMap(enabledMap)
+            plugins[index].enabled = false
+            plugins[index].approved = false
+            plugins[index].helperPID = nil
+            plugins[index].error = err.localizedDescription
+            appendLog(pluginID: id, level: "error", message: err.localizedDescription)
+            return
+        }
+
+        guard let record = approvedRecords[id],
+              record.entrySHA256 == verified.sha256,
               record.approvedPermissions.isSuperset(of: plugin.manifest.normalizedPermissions) else {
             enabledMap[id] = false
             saveEnabledMap(enabledMap)
             plugins[index].enabled = false
             plugins[index].approved = false
+            plugins[index].helperPID = nil
             plugins[index].error = "插件尚未获得权限授权或脚本已变更，请先确认授权"
             appendLog(pluginID: id, level: "warn", message: "未授权插件不可直接启用，请先通过授权确认")
             return
@@ -317,8 +464,9 @@ final class PluginManager: ObservableObject {
         saveEnabledMap(enabledMap)
 
         plugins[index].approved = true
-        plugins[index].entrySHA256 = sha256
+        plugins[index].entrySHA256 = verified.sha256
         plugins[index].enabled = true
+        plugins[index].helperPID = nil
         plugins[index].error = nil
 
         runtimes.removeValue(forKey: id)?.teardown()
@@ -326,26 +474,38 @@ final class PluginManager: ObservableObject {
         rebuildMenuItems()
 
         refreshSnapshotFromActivePlayer()
-        let runtime = PluginRuntime(
+        let runtime = makeRuntime(
             manifest: plugin.manifest,
             directory: plugin.directory,
             approvedPermissions: record.approvedPermissions,
-            manager: self
+            verifiedScriptData: verified.data
         )
         runtimes[id] = runtime
         startRuntime(runtime, forPluginID: id)
     }
 
     func updateSnapshot(_ snapshot: PluginPlayerSnapshot) {
+        updateSnapshot(snapshot, sessionID: activeSessionID, windowID: activeWindowID)
+    }
+
+    func updateSnapshot(_ snapshot: PluginPlayerSnapshot, sessionID: String?, windowID: Int?) {
         currentSnapshot = snapshot
         for runtime in runtimes.values {
-            runtime.updateSnapshot(snapshot)
+            runtime.updateSnapshot(snapshot, sessionID: sessionID, windowID: windowID)
         }
     }
 
     func refreshSnapshotFromActivePlayer() {
         guard let player = activePlayer else { return }
-        let snapshot = PluginPlayerSnapshot(
+        let binding = registerPlayer(player)
+        activeSessionID = binding.sessionID
+        activeWindowID = binding.windowID
+        let snapshot = buildSnapshot(from: player)
+        updateSnapshot(snapshot, sessionID: binding.sessionID, windowID: binding.windowID)
+    }
+
+    private func buildSnapshot(from player: PlayerController) -> PluginPlayerSnapshot {
+        PluginPlayerSnapshot(
             isPlaying: player.isPlaying,
             position: player.position,
             duration: player.duration,
@@ -368,14 +528,43 @@ final class PluginManager: ObservableObject {
                 )
             }
         )
-        updateSnapshot(snapshot)
     }
 
     func emit(_ event: String, payload: [String: Any] = [:]) {
-        refreshSnapshotFromActivePlayer()
+        emit(event, payload: payload, player: activePlayer)
+    }
+
+    func emit(_ event: String, payload: [String: Any] = [:], player: PlayerController?) {
+        let sessionID: String?
+        let windowID: Int?
+        if let player {
+            let binding = registerPlayer(player)
+            sessionID = binding.sessionID
+            windowID = binding.windowID
+            updateSnapshot(buildSnapshot(from: player), sessionID: sessionID, windowID: windowID)
+        } else {
+            sessionID = activeSessionID
+            windowID = activeWindowID
+        }
+
+        // 按会话与事件名去重，防止短时间重复事件放大成回路
+        if event != "timeUpdate" {
+            let dedupKey = "\(sessionID ?? "none"):\(event)"
+            let now = DispatchTime.now().uptimeNanoseconds
+            if let prev = lastEventUptimeBySessionEvent[dedupKey], now &- prev < Self.eventDedupWindowNs {
+                return
+            }
+            lastEventUptimeBySessionEvent[dedupKey] = now
+        }
+
         let sendablePayload = PluginSendableValue.convertPayload(payload)
         for plugin in plugins where plugin.enabled {
-            runtimes[plugin.id]?.dispatchEvent(event, payload: sendablePayload)
+            runtimes[plugin.id]?.dispatchEvent(
+                event,
+                payload: sendablePayload,
+                sessionID: sessionID,
+                windowID: windowID
+            )
         }
     }
 
@@ -384,12 +573,24 @@ final class PluginManager: ObservableObject {
     }
 
     func triggerMenuItem(id: String, targetPlayer: PlayerController?) {
-        if let targetPlayer {
-            activePlayer = targetPlayer
+        let resolvedPlayer = targetPlayer ?? activePlayer
+        let sessionID: String?
+        let windowID: Int?
+        if let resolvedPlayer {
+            let binding = registerPlayer(resolvedPlayer)
+            sessionID = binding.sessionID
+            windowID = binding.windowID
+            if targetPlayer != nil {
+                activePlayer = resolvedPlayer
+            }
+            updateSnapshot(buildSnapshot(from: resolvedPlayer), sessionID: sessionID, windowID: windowID)
+        } else {
+            sessionID = activeSessionID
+            windowID = activeWindowID
         }
-        refreshSnapshotFromActivePlayer()
+
         guard let item = menuItems.first(where: { $0.id == id }) else { return }
-        runtimes[item.pluginID]?.invokeMenuItem(id: id)
+        runtimes[item.pluginID]?.invokeMenuItem(id: id, sessionID: sessionID, windowID: windowID)
     }
 
     func clearLogs() {
@@ -401,6 +602,8 @@ final class PluginManager: ObservableObject {
         NSWorkspace.shared.open(pluginsDirectory)
     }
 
+    /// 原子安装/覆盖插件：先完成暂存拷贝、symlink 校验、脚本字节校验与 `replaceItemAt` 落盘提交，
+    /// 磁盘提交成功后再切换内存运行状态与清理旧授权（避免落盘失败导致旧实例/授权被破坏）。
     func installPlugin(from folderOrManifestURL: URL) throws {
         ensurePluginsDirectoryExists()
         let fm = FileManager.default
@@ -425,7 +628,7 @@ final class PluginManager: ObservableObject {
             throw PluginInstallError.invalidPluginID
         }
 
-        // 在同一卷宗下的隐藏暂存目录中完成拷贝与完整安全校验，再原子替换
+        // 1. 在同一卷宗下的隐藏暂存目录中完成拷贝与全部安全校验
         let stagingRoot = pluginsDirectory.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stagingRoot) }
@@ -436,26 +639,18 @@ final class PluginManager: ObservableObject {
         try validateNoSymlinkEscape(in: stagingPluginDir)
 
         let stagedEntryURL = stagingPluginDir.appendingPathComponent(manifest.entry)
-        guard PluginRuntime.isStrictlyContained(stagedEntryURL, inside: stagingPluginDir) else {
-            throw PluginInstallError.entryScriptOutsideDirectory(manifest.entry)
-        }
-        guard fm.fileExists(atPath: stagedEntryURL.resolvingSymlinksInPath().path),
-              computeSHA256(for: stagedEntryURL.resolvingSymlinksInPath()) != nil else {
+        switch Self.readVerifiedEntryScript(entryURL: stagedEntryURL, inside: stagingPluginDir) {
+        case .success:
+            break
+        case .failure(.entryOutsideDirectory(let entry)):
+            throw PluginInstallError.entryScriptOutsideDirectory(entry)
+        case .failure(.entryTooLarge(let limit)):
+            throw PluginInstallError.entryScriptTooLarge(limit)
+        case .failure:
             throw PluginInstallError.entryScriptMissing(manifest.entry)
         }
 
-        // 全部校验通过后才停用旧实例并原子替换
-        runtimes.removeValue(forKey: manifest.id)?.teardown()
-        runtimeMenuItemsByPlugin.removeValue(forKey: manifest.id)
-
-        var approvedRecords = loadApprovedRecords()
-        approvedRecords.removeValue(forKey: manifest.id)
-        saveApprovedRecords(approvedRecords)
-
-        var enabledMap = loadEnabledMap()
-        enabledMap[manifest.id] = false
-        saveEnabledMap(enabledMap)
-
+        // 2. 先完成磁盘原子替换/提交
         let destinationDir = pluginsDirectory.appendingPathComponent(manifest.id, isDirectory: true)
         if fm.fileExists(atPath: destinationDir.path) {
             _ = try fm.replaceItemAt(
@@ -468,10 +663,128 @@ final class PluginManager: ObservableObject {
             try fm.moveItem(at: stagingPluginDir, to: destinationDir)
         }
 
+        // 3. 磁盘提交成功后再切换内存运行状态与清理旧授权
+        runtimes.removeValue(forKey: manifest.id)?.teardown()
+        runtimeMenuItemsByPlugin.removeValue(forKey: manifest.id)
+
+        var approvedRecords = loadApprovedRecords()
+        approvedRecords.removeValue(forKey: manifest.id)
+        saveApprovedRecords(approvedRecords)
+
+        var enabledMap = loadEnabledMap()
+        enabledMap[manifest.id] = false
+        saveEnabledMap(enabledMap)
+
         reloadAll()
     }
 
-    // MARK: - Internal Runtime Callbacks
+    // MARK: - Internal Runtime Callbacks (Always @MainActor)
+
+    func handleControlCommand(
+        pluginID: String,
+        instanceID: UUID,
+        payload: PluginHostEvent.ControlPayload
+    ) {
+        // 1. 复验实例身份与运行状态
+        guard let runtime = runtimes[pluginID],
+              runtime.instanceID == instanceID,
+              !runtime.isTornDown else {
+            return
+        }
+
+        // 2. 实时复验授权权限（screenshot 与 playback.control 严格独立）
+        let required = payload.action.requiredPermission
+        let approvedRecords = loadApprovedRecords()
+        guard let record = approvedRecords[pluginID],
+              record.approvedPermissions.contains(required),
+              runtime.approvedPermissions.contains(required) else {
+            appendLog(pluginID: pluginID, level: "warn", message: "宿主复验拒绝未授权操作：缺少 \(required) 权限")
+            return
+        }
+
+        // 3. 按会话与动作来源限流/去重，阻断异步事件回路
+        let sessionKey = payload.sessionID ?? (payload.windowID.map { "win:\($0)" } ?? "unbound")
+        let now = DispatchTime.now().uptimeNanoseconds
+
+        let burstKey = "\(pluginID)|\(sessionKey)"
+        var timestamps = controlBurstWindowByPluginSession[burstKey] ?? []
+        timestamps.removeAll { now &- $0 > Self.controlBurstWindowNs }
+        timestamps.append(now)
+        controlBurstWindowByPluginSession[burstKey] = timestamps
+        if timestamps.count > Self.maxControlCommandsPerSecond {
+            appendLog(pluginID: pluginID, level: "error", message: "检测到高频异步事件回路（1 秒内超过 \(Self.maxControlCommandsPerSecond) 次控制调用），已强杀并停用")
+            runtime.forceKill(reason: .runawayEventLoop)
+            disableTimedOutPlugin(pluginID, instanceID: instanceID, error: PluginRuntimeError.runawayEventLoop)
+            return
+        }
+
+        let dedupKey = "\(pluginID)|\(sessionKey)|\(payload.action.throttleKind)"
+        if payload.action.throttleKind != "showOSD",
+           let last = lastControlUptimeByKey[dedupKey],
+           now &- last < Self.controlDedupWindowNs {
+            return
+        }
+        lastControlUptimeByKey[dedupKey] = now
+
+        // 4. 按 sessionID / windowID 路由到对应窗口（绝不盲取全局 activePlayer）
+        guard let player = resolveTargetPlayer(sessionID: payload.sessionID, windowID: payload.windowID) else {
+            return
+        }
+
+        switch payload.action {
+        case .playPause:
+            player.togglePlay()
+        case .seek(let seconds):
+            guard seconds.isFinite else { return }
+            player.seek(to: seconds, showOSD: false)
+        case .setRate(let rate):
+            guard rate.isFinite else { return }
+            player.setRate(rate)
+        case .setVolume(let volume):
+            guard volume.isFinite else { return }
+            player.setVolume(volume)
+        case .skip(let forward):
+            player.skip(forward)
+        case .next:
+            player.next()
+        case .previous:
+            player.previous()
+        case .screenshot:
+            player.captureSnapshot(copyOnly: false)
+        case .toggleABLoop:
+            player.toggleABLoop()
+        case .selectAudio(let index):
+            player.selectAudio(index)
+        case .selectSubtitle(let id):
+            guard let id, !id.isEmpty, id != "off" else {
+                player.selectSubtitle(nil)
+                return
+            }
+            if let option = player.subtitleOptions.first(where: { $0.id == id }) {
+                player.selectSubtitle(option.source)
+            }
+        case .showOSD(let symbol, let text):
+            player.showOSD(symbol: symbol, text: text)
+        }
+    }
+
+    func setPreference(for pluginID: String, instanceID: UUID, key: String, value: PluginIPCValue?) {
+        guard let runtime = runtimes[pluginID],
+              runtime.instanceID == instanceID,
+              !runtime.isTornDown,
+              runtime.approvedPermissions.contains("preferences") else {
+            return
+        }
+        let fullKey = "FreeFusePluginPrefs.\(pluginID).\(key)"
+        guard let value else {
+            UserDefaults.standard.removeObject(forKey: fullKey)
+            return
+        }
+        let obj = value.foundationObject
+        if PropertyListSerialization.propertyList(obj, isValidFor: .binary) {
+            UserDefaults.standard.set(obj, forKey: fullKey)
+        }
+    }
 
     func appendLog(pluginID: String, level: String, message: String) {
         let entry = PluginLogEntry(timestamp: Date(), pluginID: pluginID, level: level, message: message)
@@ -481,13 +794,29 @@ final class PluginManager: ObservableObject {
         }
     }
 
-    func updateMenuItems(for pluginID: String, items: [PluginMenuItem]) {
-        guard runtimes[pluginID] != nil else { return }
+    func updateMenuItems(for pluginID: String, instanceID: UUID, items: [PluginMenuItem]) {
+        guard let runtime = runtimes[pluginID],
+              runtime.instanceID == instanceID,
+              !runtime.isTornDown else {
+            return
+        }
         runtimeMenuItemsByPlugin[pluginID] = items
         rebuildMenuItems()
     }
 
-    func disableTimedOutPlugin(_ id: String) {
+    func updateHelperPID(for pluginID: String, instanceID: UUID, pid: Int32) {
+        guard let runtime = runtimes[pluginID],
+              runtime.instanceID == instanceID,
+              !runtime.isTornDown else {
+            return
+        }
+        if let index = plugins.firstIndex(where: { $0.id == pluginID }) {
+            plugins[index].helperPID = pid
+        }
+    }
+
+    func disableTimedOutPlugin(_ id: String, instanceID: UUID, error: PluginRuntimeError = .executionTimedOut) {
+        guard runtimes[id]?.instanceID == instanceID else { return }
         runtimes.removeValue(forKey: id)?.teardown()
         runtimeMenuItemsByPlugin.removeValue(forKey: id)
 
@@ -497,8 +826,33 @@ final class PluginManager: ObservableObject {
 
         if let index = plugins.firstIndex(where: { $0.id == id }) {
             plugins[index].enabled = false
-            plugins[index].error = PluginRuntimeError.executionTimedOut.localizedDescription
+            plugins[index].helperPID = nil
+            plugins[index].error = error.localizedDescription
         }
+        rebuildMenuItems()
+    }
+
+    func handleHelperExitedUnexpectedly(
+        pluginID: String,
+        instanceID: UUID,
+        status: Int32,
+        uncaughtSignal: Bool
+    ) {
+        guard runtimes[pluginID]?.instanceID == instanceID else { return }
+        runtimes.removeValue(forKey: pluginID)
+        runtimeMenuItemsByPlugin.removeValue(forKey: pluginID)
+
+        var enabledMap = loadEnabledMap()
+        enabledMap[pluginID] = false
+        saveEnabledMap(enabledMap)
+
+        let reasonText = uncaughtSignal ? "独立沙盒进程因信号终止（signal=\(status)）" : "独立沙盒进程异常退出（code=\(status)）"
+        if let index = plugins.firstIndex(where: { $0.id == pluginID }) {
+            plugins[index].enabled = false
+            plugins[index].helperPID = nil
+            plugins[index].error = reasonText
+        }
+        appendLog(pluginID: pluginID, level: "error", message: reasonText)
         rebuildMenuItems()
     }
 
@@ -514,21 +868,61 @@ final class PluginManager: ObservableObject {
 
     // MARK: - Private Helpers
 
+    private func makeRuntime(
+        manifest: PluginManifest,
+        directory: URL,
+        approvedPermissions: Set<String>,
+        verifiedScriptData: Data
+    ) -> PluginRuntime {
+        let prefs = approvedPermissions.contains("preferences")
+            ? loadPluginPreferences(for: manifest.id)
+            : [:]
+        return PluginRuntime(
+            manifest: manifest,
+            directory: directory,
+            approvedPermissions: approvedPermissions,
+            verifiedScriptData: verifiedScriptData,
+            initialPreferences: prefs,
+            manager: self
+        )
+    }
+
+    private func loadPluginPreferences(for pluginID: String) -> [String: PluginIPCValue] {
+        let prefix = "FreeFusePluginPrefs.\(pluginID)."
+        var result: [String: PluginIPCValue] = [:]
+        for (k, v) in UserDefaults.standard.dictionaryRepresentation() where k.hasPrefix(prefix) {
+            let shortKey = String(k.dropFirst(prefix.count))
+            if let ipcVal = PluginIPCValue(foundationObject: v) {
+                result[shortKey] = ipcVal
+            }
+        }
+        return result
+    }
+
     private func startRuntime(_ runtime: PluginRuntime, forPluginID id: String) {
-        runtime.start(initialSnapshot: currentSnapshot) { [weak self] result in
+        let instID = runtime.instanceID
+        runtime.start(
+            initialSnapshot: currentSnapshot,
+            sessionID: activeSessionID,
+            windowID: activeWindowID
+        ) { [weak self] result in
             guard let self else { return }
-            guard self.runtimes[id] === runtime else { return }
+            guard self.runtimes[id]?.instanceID == instID else { return }
 
             switch result {
             case .success(let items):
                 self.runtimeMenuItemsByPlugin[id] = items
+                if let index = self.plugins.firstIndex(where: { $0.id == id }) {
+                    self.plugins[index].helperPID = runtime.childPID
+                }
                 self.rebuildMenuItems()
             case .failure(let error):
-                self.runtimes.removeValue(forKey: id)
+                self.runtimes.removeValue(forKey: id)?.teardown()
                 self.runtimeMenuItemsByPlugin.removeValue(forKey: id)
                 if let index = self.plugins.firstIndex(where: { $0.id == id }) {
                     self.plugins[index].error = error.localizedDescription
                     self.plugins[index].enabled = false
+                    self.plugins[index].helperPID = nil
                 }
                 var enabledMap = self.loadEnabledMap()
                 enabledMap[id] = false
@@ -552,12 +946,6 @@ final class PluginManager: ObservableObject {
                 throw PluginInstallError.symlinkEscapeDetected(itemURL.lastPathComponent)
             }
         }
-    }
-
-    private func computeSHA256(for fileURL: URL) -> String? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        let digest = SHA256.hash(data: data)
-        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func loadEnabledMap() -> [String: Bool] {

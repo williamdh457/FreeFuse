@@ -164,10 +164,15 @@ public struct ServerItemPage: Sendable {
     public let items: [ServerItem]
     public let isComplete: Bool
     public let nextOffset: Int?
-    public init(items: [ServerItem], isComplete: Bool, nextOffset: Int? = nil) {
+    /// True only when the server authoritatively confirmed the listing is complete
+    /// (e.g. explicit total reached or explicit has_more == false).
+    /// When false, callers may merge seen items but must never mark unseen items missing or delete them.
+    public let authoritativeComplete: Bool
+    public init(items: [ServerItem], isComplete: Bool, nextOffset: Int? = nil, authoritativeComplete: Bool? = nil) {
         self.items = items
         self.isComplete = isComplete
         self.nextOffset = nextOffset
+        self.authoritativeComplete = authoritativeComplete ?? isComplete
     }
 }
 
@@ -222,7 +227,14 @@ public extension ServerLibrary {
 }
 
 enum NASServerValidation {
-    static func validateURL(_ url: URL) throws {
+    static func canonicalOrigin(_ url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    static func validateURL(_ url: URL, allowInsecureHTTP: Bool = false) throws {
         guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = url.host?.lowercased(), !host.isEmpty else {
             throw MediaSourceError.invalidConfiguration("服务器地址无效")
@@ -230,8 +242,13 @@ enum NASServerValidation {
         guard url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
             throw MediaSourceError.invalidConfiguration("服务器地址不能包含凭据、查询参数或片段")
         }
-        if scheme == "http" && !isPrivateOrLoopbackHost(host) {
-            throw MediaSourceError.invalidConfiguration("公网地址禁止使用明文 HTTP，请改用 HTTPS")
+        if scheme == "http" {
+            guard isPrivateOrLoopbackHost(host) else {
+                throw MediaSourceError.invalidConfiguration("公网地址禁止使用明文 HTTP，请改用 HTTPS")
+            }
+            guard allowInsecureHTTP else {
+                throw MediaSourceError.invalidConfiguration("使用明文 HTTP 连接局域网或回环地址前必须显式授权")
+            }
         }
     }
 
@@ -264,9 +281,19 @@ enum NASServerValidation {
     static func sanitizeErrorMessage(_ raw: String?, maxLength: Int = 160) -> String {
         guard let raw, !raw.isEmpty else { return "" }
         let scalars = raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }.joined()
-        let collapsed = scalars.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        if collapsed.count <= maxLength { return collapsed }
-        return String(collapsed.prefix(maxLength)) + "…"
+        var text = scalars.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let patterns: [(String, String)] = [
+            (#"(?i)(bearer\s+)[^\s,;\"']+"#, "$1[REDACTED]"),
+            (#"(?i)((?:access_?token|refresh_?token|token|password|passwd|secret|cookie|authorization|api_?key|x-plex-token|x-zspace-token)\s*[:=]\s*\"?)[^\s,;\"'&}]+"#, "$1[REDACTED]"),
+        ]
+        for (pattern, replacement) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(text.startIndex..., in: text)
+                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
+            }
+        }
+        if text.count <= maxLength { return text }
+        return String(text.prefix(maxLength)) + "…"
     }
 }
 

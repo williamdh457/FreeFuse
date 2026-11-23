@@ -215,6 +215,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    let sessionID = UUID()
     /// Subtitle files next to the current file (quick-open windows), listed in the subtitle menu.
     private var sidecars: [URL] = []
     /// Window fully hidden (other window on top, minimised, other Space): the view stops drawing.
@@ -230,6 +231,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
+        PluginManager.shared.registerPlayer(self)
         PluginManager.shared.activePlayer = self
         airPlay.owner = self
         // Infuse-style chrome: the picture runs edge to edge under a transparent titlebar, so the traffic
@@ -352,6 +354,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                         let st = s.engine.stats
                         LaunchMetrics.mark("decoder", detail: "video=\(st.videoDecoder) hw=\(st.hardwareDecoding) render=\(st.renderPath) route=\(st.videoRouteReason) fallback=\(st.fallbackReason ?? "-") audio=\(st.audioInfo) audioRoute=\(st.audioRouteReason) subtitle=\(st.subtitleInfo) subSource=\(String(describing: s.engine.subtitleSource))")
                     }
+                }
+                if let backendSession = s as? BackendPlaybackSession {
+                    await backendSession.setDiscInteractiveMenus(self.prefs.discInteractiveMenus)
                 }
                 try await s.start(headless: false, muted: false)
                 guard token == self.openToken else { try? await s.close(); return }
@@ -530,7 +535,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         mediaInfo = e.info
         chapters = e.info?.chapters ?? []
         discMenu = e.discMenu
+        syncDiscOverlayTransform()
         isInDiscMenu = e.discMenu?.isInMenu ?? false
+        PluginManager.shared.registerPlayer(self)
         PluginManager.shared.activePlayer = self
         let serverSegments = await s.mediaSegments()
         skipCandidates = SkipCandidate.build(server: serverSegments, chapters: chapters)
@@ -548,7 +555,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         autoSelectTracks()
-        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration])
+        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration], player: self)
         if MacPiPVideoController.isSupported { pip = MacPiPVideoController(owner: self) }
         updateSkipButton()
         hasPrevious = !history.isEmpty; hasNext = !queue.isEmpty
@@ -726,7 +733,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         checkSleepTimer()
         if let dm = discMenu { isInDiscMenu = dm.isInMenu }
         if tickCount % 5 == 0 {
-            PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration])
+            PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration], player: self)
         }
         pip?.invalidatePlaybackState()
     }
@@ -796,7 +803,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func dismissUpNext() { dismissedUpNext = true; upNextTitle = nil; upNextCountdown = nil }
 
     private func playbackEnded() async {
-        PluginManager.shared.emit("ended")
+        PluginManager.shared.emit("ended", player: self)
         if sleepTimer == .afterCurrent {
             sleepTimer = .off; sleepRemainingText = nil
             showToast("睡眠定时：本集结束，已暂停播放")
@@ -839,7 +846,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         guard let s = session else { return }
         let willPlay = !s.engine.playbackRequested
         Task { if willPlay { try? await s.play() } else { try? await s.pause() }; await tick() }
-        PluginManager.shared.emit(willPlay ? "play" : "pause")
+        PluginManager.shared.emit(willPlay ? "play" : "pause", player: self)
         flashControls()
     }
 
@@ -856,7 +863,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         } else {
             Task { try? await s.seek(to: target) }
         }
-        PluginManager.shared.emit("seek", payload: ["position": target])
+        PluginManager.shared.emit("seek", payload: ["position": target], player: self)
     }
 
     func skip(_ forward: Bool) {
@@ -928,7 +935,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         }
         let name = audioOptions.first { $0.audioIndex == index }?.title ?? "默认"
         showOSD(symbol: "waveform", text: "音轨：\(name)")
-        PluginManager.shared.emit("trackChanged", payload: ["kind": "audio", "title": name])
+        PluginManager.shared.emit("trackChanged", payload: ["kind": "audio", "title": name], player: self)
     }
     func selectSubtitle(_ src: SubtitleSource?) {
         engine?.selectSubtitle(src); selectedSubtitle = src
@@ -955,10 +962,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         } else if let src {
             let name = subtitleOptions.first { $0.source == src }?.title ?? "已开启"
             showOSD(symbol: "captions.bubble.fill", text: "字幕：\(name)")
-            PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": name])
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": name], player: self)
         } else {
             showOSD(symbol: "captions.bubble", text: "字幕：关")
-            PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": "off"])
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": "off"], player: self)
         }
     }
 
@@ -1031,10 +1038,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         } else if let src {
             let name = subtitleOptions.first { $0.source == src }?.title ?? "已开启"
             showOSD(symbol: "captions.bubble.fill", text: "第二字幕：\(name)")
-            PluginManager.shared.emit("trackChanged", payload: ["kind": "secondarySubtitle", "title": name])
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "secondarySubtitle", "title": name], player: self)
         } else {
             showOSD(symbol: "captions.bubble", text: "第二字幕：关")
-            PluginManager.shared.emit("trackChanged", payload: ["kind": "secondarySubtitle", "title": "off"])
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "secondarySubtitle", "title": "off"], player: self)
         }
     }
 
@@ -1254,7 +1261,16 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     // MARK: - Video Equalizer, Rotation & Flip
 
+    private func syncDiscOverlayTransform() {
+        discMenu?.overlay.transform = DiscOverlayTransform(
+            rotation: userRotation,
+            flipH: flipHorizontal,
+            flipV: flipVertical
+        )
+    }
+
     private func syncRenderSettings() {
+        syncDiscOverlayTransform()
         guard let e = engine else { videoView.setNeedsRedraw(); return }
         var rs = prefs.renderSettings
         rs.userRotation = userRotation
@@ -1858,7 +1874,14 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         Task { try? await s.resumeLocalPlayback(at: position, autoplay: resume); guard session === s else { return }; await tick() }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        PluginManager.shared.activePlayer = self
+    }
+
     func windowWillClose(_ notification: Notification) {
+        if PluginManager.shared.activePlayer === self {
+            PluginManager.shared.activePlayer = nil
+        }
         host.playerDidClose(self)
         openToken += 1
         timer?.invalidate(); timer = nil

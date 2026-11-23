@@ -80,6 +80,20 @@ public struct RenderSettings: Sendable {
     public var requiresMetalComposition: Bool {
         normalizedUserRotation != 0 || flipHorizontal || flipVertical || !equalizer.isIdentity
     }
+
+    /// Whether Dolby Vision playback requires the Metal renderer (for Profile 7 FEL reconstruction
+    /// or L2/L8 target display trims) rather than the compressed system display layer.
+    public func requiresMetalForDolbyVision(_ dv: DolbyVisionConfig?) -> Bool {
+        guard let dv, dolbyVisionEnabled else { return false }
+        if dolbyVisionTrims { return true }
+        if dolbyVisionFEL && dv.profile == 7 { return true }
+        return false
+    }
+
+    /// Convenience flag indicating any advanced Dolby Vision Metal feature (FEL or Target Trims) is enabled.
+    public var usesDolbyVisionMetalFeatures: Bool {
+        dolbyVisionEnabled && (dolbyVisionFEL || dolbyVisionTrims)
+    }
 }
 
 /// Converts decoded frames to RGB on the GPU: zero-copy VideoToolbox buffers or uploaded software planes.
@@ -93,6 +107,8 @@ public final class VideoRenderer: @unchecked Sendable {
     private var swsCtx: UnsafeMutablePointer<SwsContext>?
     private var swsFrame: Frame?
     public var settings = RenderSettings()
+    /// True only when the most recently encoded frame actually completed EL decode, texture upload, and valid NLQ composition.
+    public private(set) var lastFrameFELApplied: Bool = false
 
     public init() {
         CVMetalTextureCacheCreate(nil, nil, ctx.device, nil, &textureCache)
@@ -158,9 +174,13 @@ public final class VideoRenderer: @unchecked Sendable {
         var hdr10pWin1Bounds: SIMD4<Float> = .zero
         var hdr10pWin1Knee: SIMD4<Float> = .zero
         var hdr10pWin1Anchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
+        var hdr10pWin1Ellipse: SIMD4<Float> = .zero
+        var hdr10pWin1EllipseRot: SIMD4<Float> = .zero
         var hdr10pWin2Bounds: SIMD4<Float> = .zero
         var hdr10pWin2Knee: SIMD4<Float> = .zero
         var hdr10pWin2Anchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
+        var hdr10pWin2Ellipse: SIMD4<Float> = .zero
+        var hdr10pWin2EllipseRot: SIMD4<Float> = .zero
     }
 
     public func effectiveRotation(for frame: VideoFrame) -> Int {
@@ -177,6 +197,7 @@ public final class VideoRenderer: @unchecked Sendable {
     /// Returns textures that must stay alive until the command buffer completes.
     public func encode(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
                        display: DisplayCapabilities, rect: SIMD4<Float>) throws -> [Any] {
+        lastFrameFELApplied = false
         guard let (textures, baseKeep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return [] }
         var keep = baseKeep
         let c = frame.color
@@ -199,7 +220,11 @@ public final class VideoRenderer: @unchecked Sendable {
         if let m = c.mastering, m.maxLuminance > 0 { srcPeak = m.maxLuminance }
         if let cl = c.contentLight, cl.maxCLL > 100 { srcPeak = min(srcPeak, cl.maxCLL) }
         if settings.dynamicPeakDetection, let peak = peakDetector.measure(frame) { srcPeak = peak }
-        if let d = frame.dynamicPeak, d > 100 { srcPeak = d }
+        if let d = frame.dynamicPeak, d > 100 {
+            if frame.hdr10Plus == nil || frame.hdr10Plus?.hasGlobalCurve == true {
+                srcPeak = d
+            }
+        }
         // Source black is passed as 0 (no BT.2390 black-point mapping): the display black level is unknown (dstMin = 0),
         // and mapping mastering-min (or the 0.005-nit default) to 0 crushed shadows (0.25 -> 0.19 nit) only when tone
         // mapping was active, so the same shadows changed with the EDR headroom (≈14% at 1 nit between headroom 4 and 8).
@@ -220,37 +245,59 @@ public final class VideoRenderer: @unchecked Sendable {
             eq0: SIMD4(min(0.5, max(-0.5, eq.brightness)), min(1.5, max(0.5, eq.contrast)), min(2.0, max(0.0, eq.saturation)), min(2.0, max(0.5, eq.gamma))),
             eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, 0))
         var ext = DoviHDR10ExtUniforms()
-        if let hdr = frame.hdr10Plus, doviBytes == nil, let w0 = hdr.windows.first {
+        if let hdr = frame.hdr10Plus, doviBytes == nil {
             func packAnchors(_ list: [Double]) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
                 let a = list.map(Float.init) + [Float](repeating: 0, count: max(0, 16 - list.count))
                 return (SIMD4(a[0], a[1], a[2], a[3]), SIMD4(a[4], a[5], a[6], a[7]),
                         SIMD4(a[8], a[9], a[10], a[11]), SIMD4(a[12], a[13], a[14], a[15]))
             }
-            let w1 = hdr.windows.count > 1 ? hdr.windows[1] : nil
-            let w2 = hdr.windows.count > 2 ? hdr.windows[2] : nil
-            u.hdrKnee = SIMD4(Float(w0.kneeX), Float(w0.kneeY), Float(w0.anchors.count), 1)
-            u.hdrAnchors = packAnchors(w0.anchors)
+            func packEllipse(_ w: HDR10PlusWindow) -> (SIMD4<Float>, SIMD4<Float>) {
+                guard let c = w.ellipseCenter, let r = w.ellipseRadii, r.x > 0, r.y > 0 else { return (.zero, .zero) }
+                let rad = w.ellipseRotation * Float.pi / 180.0
+                return (SIMD4(c.x, c.y, r.x, r.y), SIMD4(cos(rad), sin(rad), min(1, max(0, w.ellipseInnerRatio)), 0))
+            }
+            let w0 = hdr.window(at: 0)
+            let w1 = hdr.window(at: 1)
+            let w2 = hdr.window(at: 2)
+            if let w0 {
+                u.hdrKnee = SIMD4(Float(w0.kneeX), Float(w0.kneeY), Float(w0.anchors.count), 1)
+                u.hdrAnchors = packAnchors(w0.anchors)
+            } else {
+                u.hdrKnee = .zero
+            }
+            let mask = (w0 != nil ? 1 : 0) | (w1 != nil ? 2 : 0) | (w2 != nil ? 4 : 0)
             ext.hdr10pMeta = SIMD4(
-                Float(min(3, hdr.windows.count)),
+                Float(mask),
                 Float(w1?.overlapProcessOption ?? 0),
                 Float(w2?.overlapProcessOption ?? 0),
-                w0.colorSaturationWeight
+                w0?.colorSaturationWeight ?? 1.0
             )
-            ext.hdr10pWinPeaks = SIMD4(Float(w0.peak), Float(w1?.peak ?? 0), Float(w2?.peak ?? 0), 0)
+            ext.hdr10pWinPeaks = SIMD4(Float(w0?.peak ?? 0), Float(w1?.peak ?? 0), Float(w2?.peak ?? 0), 0)
             if let w1 {
                 ext.hdr10pWin1Bounds = w1.bounds
                 ext.hdr10pWin1Knee = SIMD4(Float(w1.kneeX), Float(w1.kneeY), Float(w1.anchors.count), w1.colorSaturationWeight)
                 ext.hdr10pWin1Anchors = packAnchors(w1.anchors)
+                let (ell, rot) = packEllipse(w1)
+                ext.hdr10pWin1Ellipse = ell
+                ext.hdr10pWin1EllipseRot = rot
             }
             if let w2 {
                 ext.hdr10pWin2Bounds = w2.bounds
                 ext.hdr10pWin2Knee = SIMD4(Float(w2.kneeX), Float(w2.kneeY), Float(w2.anchors.count), w2.colorSaturationWeight)
                 ext.hdr10pWin2Anchors = packAnchors(w2.anchors)
+                let (ell, rot) = packEllipse(w2)
+                ext.hdr10pWin2Ellipse = ell
+                ext.hdr10pWin2EllipseRot = rot
             }
         }
+        var felApplied = false
         var elTextures: [MTLTexture] = [textures[0], textures[min(1, textures.count - 1)]]
-        if reconstructDovi, doviBytes != nil, settings.dolbyVisionFEL,
+        if mode == 4, reconstructDovi, doviBytes != nil, settings.dolbyVisionFEL,
+           doviMeta?.isFEL == true,
            let nlq = doviMeta?.nlq, nlq.enabled,
+           (nlq.vdrInMax.x > 0 || nlq.vdrInMax.y > 0 || nlq.vdrInMax.z > 0),
+           (nlq.linearDeadzoneSlope.x > 0 || nlq.linearDeadzoneSlope.y > 0 || nlq.linearDeadzoneSlope.z > 0 ||
+            nlq.linearDeadzoneThreshold.x > 0 || nlq.linearDeadzoneThreshold.y > 0 || nlq.linearDeadzoneThreshold.z > 0),
            let elPB = frame.elPixelBuffer,
            let (elTex, elKeep, elBits, elMsb, _) = hwTextures(elPB), elTex.count >= 2 {
             let elScale: Float = elBits > 8
@@ -264,14 +311,19 @@ public final class VideoRenderer: @unchecked Sendable {
             ext.nlqDzThresh = SIMD4(nlq.linearDeadzoneThreshold, 0)
             elTextures = [elTex[0], elTex[1]]
             keep.append(contentsOf: elKeep)
+            felApplied = true
         }
         if reconstructDovi, doviBytes != nil, settings.dolbyVisionTrims,
-           let trims = doviMeta?.trims, !trims.isEmpty,
-           let trim = DoviTrimPass.interpolated(from: trims, targetPeakNits: dstPeak),
+           let doviMeta, !doviMeta.trims.isEmpty,
+           let trim = DoviTrimPass.interpolated(from: doviMeta.trims, targetPeakNits: dstPeak,
+                                                targetPrimaries: outPrimaries, targetMinNits: 0),
            !trim.isNeutral {
             ext.trim0 = SIMD4(1.0, trim.slope, trim.offset, trim.power)
             ext.trim1 = SIMD4(trim.chromaWeight, trim.saturationGain, trim.msWeight, trim.midContrast)
-            ext.trim2 = SIMD4(trim.clipTrim, 0, 0, 0)
+            let l1MinPQ = Float(ColorMath.pqOETF(max(0, doviMeta.l1MinNits)))
+            let l1AvgPQ = Float(doviMeta.l1AvgNits > 0 ? ColorMath.pqOETF(doviMeta.l1AvgNits) : 0)
+            let l1MaxPQ = Float(ColorMath.pqOETF(max(1, doviMeta.maximumNits)))
+            ext.trim2 = SIMD4(trim.clipTrim, l1MinPQ, l1AvgPQ, l1MaxPQ)
         }
         let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
         enc.setRenderPipelineState(pipe)
@@ -288,6 +340,7 @@ public final class VideoRenderer: @unchecked Sendable {
         }
         enc.setFragmentBytes(&ext, length: MemoryLayout<DoviHDR10ExtUniforms>.stride, index: 2)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        lastFrameFELApplied = felApplied
         return keep
     }
 

@@ -24,12 +24,25 @@ settings:
     LIBRARY_SEARCH_PATHS: "$(inherited) /opt/homebrew/lib $(SRCROOT)/../.build/dovi"
     LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks /opt/homebrew/lib"
 targets:
+  FreeFusePluginHost:
+    type: tool
+    platform: macOS
+    sources:
+      - path: FreeFusePluginHost
+    settings:
+      base:
+        PRODUCT_NAME: FreeFusePluginHost
+        PRODUCT_BUNDLE_IDENTIFIER: dev.freefuse.plugin-host
+        ENABLE_APP_SANDBOX: NO
   FreeFuse:
     type: application
     platform: macOS
     sources:
       - path: FreeFuse
+      - path: FreeFusePluginHost/IPCProtocol.swift
     dependencies:
+      - target: FreeFusePluginHost
+        embed: false
       - package: FuseCore
         product: FuseCore
       - package: FuseCore
@@ -38,6 +51,22 @@ targets:
         product: MediaLibrary
       - package: MediaSources
         product: MediaSources
+    postBuildScripts:
+      - name: Embed FreeFusePluginHost into Contents/MacOS
+        script: |
+          set -e
+          SRC="${BUILT_PRODUCTS_DIR}/FreeFusePluginHost"
+          DST="${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}/FreeFusePluginHost"
+          mkdir -p "${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}"
+          cp -f "${SRC}" "${DST}"
+          chmod +x "${DST}"
+          if [ -n "${EXPANDED_CODE_SIGN_IDENTITY}" ] && [ "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]; then
+            /usr/bin/codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY}" --timestamp=none "${DST}"
+          fi
+        inputFiles:
+          - "$(BUILT_PRODUCTS_DIR)/FreeFusePluginHost"
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/FreeFusePluginHost"
     info:
       path: FreeFuse/Info.plist
       properties:

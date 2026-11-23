@@ -38,22 +38,57 @@ public struct DVDButton: Equatable, Sendable {
     }
 }
 
+/// Timed PCI button set parsed from a VOBU's PCI NAV pack (90 kHz PTM timestamps).
+public struct DVDNavButtonSet: Equatable, Sendable {
+    public let vobuStartPTM90kHz: UInt32
+    public let vobuEndPTM90kHz: UInt32
+    public let hliStartPTM90kHz: UInt32
+    public let hliEndPTM90kHz: UInt32
+    public let forcedSelectedButton: Int
+    public let buttons: [DVDButton]
+
+    public var effectiveStartPTM90kHz: UInt32 {
+        hliStartPTM90kHz > 0 ? hliStartPTM90kHz : vobuStartPTM90kHz
+    }
+
+    public var effectiveEndPTM90kHz: UInt32 {
+        if hliEndPTM90kHz > effectiveStartPTM90kHz && hliEndPTM90kHz != UInt32.max {
+            return hliEndPTM90kHz
+        }
+        return vobuEndPTM90kHz
+    }
+}
+
 /// Parses MPEG-2 Program Stream PCI NAV packets (`0x000001BF` private_stream_2, substream ID `0x00`).
 public enum DVDNavPackParser {
     /// Scans `data` for the first valid PCI NAV packet and returns its parsed buttons.
     public static func parse(packet data: Data) -> [DVDButton] {
         let bytes = [UInt8](data)
-        return parse(bytes: bytes)
+        return parseAll(bytes: bytes).first?.buttons ?? []
     }
 
     /// Scans `data` for all PCI NAV packets and returns the first non-empty button set found.
     public static func parseFirstButtonSet(in data: Data) -> [DVDButton] {
         let bytes = [UInt8](data)
-        return parse(bytes: bytes)
+        return parseAll(bytes: bytes).first?.buttons ?? []
     }
 
-    private static func parse(bytes: [UInt8]) -> [DVDButton] {
+    /// Scans `data` for all timed PCI NAV button sets (deduplicating consecutive identical sets).
+    public static func parseButtonSets(in data: Data) -> [DVDNavButtonSet] {
+        let bytes = [UInt8](data)
+        return parseAll(bytes: bytes)
+    }
+
+    private static func readU32(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func parseAll(bytes: [UInt8]) -> [DVDNavButtonSet] {
         guard bytes.count >= 0x8E + 7 else { return [] }
+        var result: [DVDNavButtonSet] = []
         var i = 0
         while i + 7 < bytes.count {
             if bytes[i] == 0x00 && bytes[i + 1] == 0x00 && bytes[i + 2] == 0x01 && bytes[i + 3] == 0xBF {
@@ -63,9 +98,23 @@ public enum DVDNavPackParser {
                 let pesEnd = min(bytes.count, i + 6 + pesLen)
                 let pciEnd = min(pesEnd, pciStart + 980)
                 if substreamID == 0x00, pesLen >= 1 + 0x8E, pciStart + 0x8E <= pciEnd {
-                    let buttons = parsePCI(bytes: bytes, pciStart: pciStart, pciEnd: pciEnd)
-                    if !buttons.isEmpty {
-                        return buttons
+                    if let set = parsePCI(bytes: bytes, pciStart: pciStart, pciEnd: pciEnd) {
+                        if let last = result.last,
+                           last.buttons == set.buttons &&
+                           last.forcedSelectedButton == set.forcedSelectedButton &&
+                           last.hliStartPTM90kHz == set.hliStartPTM90kHz {
+                            // Extend the active VOBU end window for identical consecutive highlight info.
+                            result[result.count - 1] = DVDNavButtonSet(
+                                vobuStartPTM90kHz: last.vobuStartPTM90kHz,
+                                vobuEndPTM90kHz: max(last.vobuEndPTM90kHz, set.vobuEndPTM90kHz),
+                                hliStartPTM90kHz: last.hliStartPTM90kHz,
+                                hliEndPTM90kHz: max(last.hliEndPTM90kHz, set.hliEndPTM90kHz),
+                                forcedSelectedButton: last.forcedSelectedButton,
+                                buttons: last.buttons
+                            )
+                        } else {
+                            result.append(set)
+                        }
                     }
                 }
                 i += max(4, pesLen > 0 ? 6 + pesLen : 4)
@@ -73,19 +122,26 @@ public enum DVDNavPackParser {
                 i += 1
             }
         }
-        return []
+        return result
     }
 
-    private static func parsePCI(bytes: [UInt8], pciStart: Int, pciEnd: Int) -> [DVDButton] {
+    private static func parsePCI(bytes: [UInt8], pciStart: Int, pciEnd: Int) -> DVDNavButtonSet? {
+        // pci_gi: vobu_s_ptm at +0x0C, vobu_e_ptm at +0x10.
+        let vobuStart = (pciStart + 0x14 <= pciEnd) ? readU32(bytes, at: pciStart + 0x0C) : 0
+        let vobuEnd = (pciStart + 0x14 <= pciEnd) ? readU32(bytes, at: pciStart + 0x10) : 0
+
         // hli_gi starts at pciStart + 0x60 (96).
         let hliStart = pciStart + 0x60
-        guard hliStart + 46 <= pciEnd else { return [] }
+        guard hliStart + 46 <= pciEnd else { return nil }
 
         let hliSS = (Int(bytes[hliStart]) << 8) | Int(bytes[hliStart + 1])
+        let hliStartPTM = readU32(bytes, at: hliStart + 2)
+        let hliEndPTM = readU32(bytes, at: hliStart + 6)
         // btn_ns is at hliStart + 17 (6-bit button count, 0..36).
         let rawBtnCount = Int(bytes[hliStart + 17] & 0x3F)
         let btnCount = min(rawBtnCount, 36)
-        guard btnCount > 0, (hliSS & 0x03) != 0 else { return [] }
+        let forcedSelected = Int(bytes[hliStart + 20] & 0x3F)
+        guard btnCount > 0, (hliSS & 0x03) != 0 else { return nil }
 
         // btnit[36] starts after hli_gi (22 bytes) + btn_coli (24 bytes) = +46 bytes from hliStart (0x8E from pciStart).
         let btnitStart = hliStart + 46
@@ -127,7 +183,246 @@ public enum DVDNavPackParser {
                 command: cmd
             ))
         }
-        return buttons
+        guard !buttons.isEmpty else { return nil }
+        return DVDNavButtonSet(
+            vobuStartPTM90kHz: vobuStart,
+            vobuEndPTM90kHz: vobuEnd,
+            hliStartPTM90kHz: hliStartPTM,
+            hliEndPTM90kHz: hliEndPTM,
+            forcedSelectedButton: forcedSelected,
+            buttons: buttons
+        )
+    }
+}
+
+// MARK: - DVD IFO Parser (VMGI TT_SRPT, VTS_PTT_SRPT, VTS_PGCI)
+
+/// Entry from `VIDEO_TS.IFO` `TT_SRPT` mapping a global Title Number (1..99) to a VTS and VTS Title.
+public struct DVDTitleEntry: Equatable, Sendable {
+    public let titleNumber: Int
+    public let vtsn: Int
+    public let vtsTitleNumber: Int
+    public let pttCount: Int
+    public let angles: Int
+}
+
+/// Entry from `VTS_xx_0.IFO` `VTS_PTT_SRPT` mapping a Chapter (PTT) to a `(PGCN, PGN)` pair.
+public struct DVDPTTEntry: Equatable, Sendable {
+    public let chapter: Int
+    public let pgcn: Int
+    public let pgn: Int
+}
+
+/// Inclusive 2048-byte sector range for a single DVD PGC cell.
+public struct DVDCellSectorRange: Equatable, Sendable {
+    public let firstSector: UInt32
+    public let lastSector: UInt32
+}
+
+/// Parsed Program Chain from `VTS_xx_0.IFO` `VTS_PGCI`.
+public struct DVDPGCInfo: Equatable, Sendable {
+    public let pgcn: Int
+    public let entryTitleNumber: Int
+    public let isEntryPGC: Bool
+    public let programMap: [Int]
+    public let cells: [DVDCellSectorRange]
+    public let preCommands: [[UInt8]]
+    public let postCommands: [[UInt8]]
+    public let cellCommands: [[UInt8]]
+}
+
+/// Parsed tables from `VTS_xx_0.IFO`.
+public struct DVDVTSIFO: Equatable, Sendable {
+    public let vtsn: Int
+    public let pttSRPT: [Int: [DVDPTTEntry]]
+    public let pgcs: [Int: DVDPGCInfo]
+}
+
+/// Bounds-checked parser for `VIDEO_TS.IFO` (`TT_SRPT`) and `VTS_xx_0.IFO` (`VTS_PTT_SRPT` + `VTS_PGCI`).
+public enum DVDIFOParser {
+    private static func u8(_ bytes: [UInt8], _ offset: Int) -> UInt8? {
+        guard offset >= 0, offset < bytes.count else { return nil }
+        return bytes[offset]
+    }
+
+    private static func u16(_ bytes: [UInt8], _ offset: Int) -> Int? {
+        guard offset >= 0, offset + 1 < bytes.count else { return nil }
+        return (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+    }
+
+    private static func u32(_ bytes: [UInt8], _ offset: Int) -> Int? {
+        guard offset >= 0, offset + 3 < bytes.count else { return nil }
+        return (Int(bytes[offset]) << 24)
+            | (Int(bytes[offset + 1]) << 16)
+            | (Int(bytes[offset + 2]) << 8)
+            | Int(bytes[offset + 3])
+    }
+
+    /// Parses `VIDEO_TS.IFO` `TT_SRPT` (sector pointer at `0xC4`).
+    public static func parseVMGI(_ data: Data) -> [DVDTitleEntry] {
+        guard data.count >= 0xC8, data.count <= 16 << 20 else { return [] }
+        let bytes = [UInt8](data)
+        guard String(bytes: bytes.prefix(12), encoding: .ascii) == "DVDVIDEO-VMG" else { return [] }
+        guard let sector = u32(bytes, 0xC4), sector > 0 else { return [] }
+        let table = sector * 2048
+        guard table >= 2048, table + 8 <= bytes.count else { return [] }
+        guard let count = u16(bytes, table), let lastByte = u32(bytes, table + 4), count > 0, count <= 99 else {
+            return []
+        }
+        let limit = min(bytes.count, table + lastByte + 1)
+        var entries: [DVDTitleEntry] = []
+        entries.reserveCapacity(count)
+        for i in 0..<count {
+            let off = table + 8 + i * 12
+            guard off + 12 <= limit else { break }
+            let angles = Int(bytes[off + 1])
+            let pttCount = (Int(bytes[off + 2]) << 8) | Int(bytes[off + 3])
+            let vtsn = Int(bytes[off + 6])
+            let vtsTTN = Int(bytes[off + 7])
+            guard vtsn > 0, vtsTTN > 0 else { continue }
+            entries.append(DVDTitleEntry(
+                titleNumber: i + 1,
+                vtsn: vtsn,
+                vtsTitleNumber: vtsTTN,
+                pttCount: pttCount,
+                angles: angles
+            ))
+        }
+        return entries
+    }
+
+    /// Parses `VTS_xx_0.IFO` `VTS_PTT_SRPT` (at `0xC8`) and `VTS_PGCI` (at `0xCC`).
+    public static func parseVTSI(_ data: Data, vtsn: Int) -> DVDVTSIFO? {
+        guard data.count >= 0xD0, data.count <= 16 << 20 else { return nil }
+        let bytes = [UInt8](data)
+        guard String(bytes: bytes.prefix(12), encoding: .ascii) == "DVDVIDEO-VTS" else { return nil }
+
+        let pttSRPT = parseVTSPttSRPT(bytes)
+        let pgcs = parseVTSPGCI(bytes)
+        if pttSRPT.isEmpty && pgcs.isEmpty { return nil }
+        return DVDVTSIFO(vtsn: vtsn, pttSRPT: pttSRPT, pgcs: pgcs)
+    }
+
+    private static func parseVTSPttSRPT(_ bytes: [UInt8]) -> [Int: [DVDPTTEntry]] {
+        guard let sector = u32(bytes, 0xC8), sector > 0 else { return [:] }
+        let table = sector * 2048
+        guard table >= 2048, table + 8 <= bytes.count else { return [:] }
+        guard let nrOfSrpts = u16(bytes, table), let lastByte = u32(bytes, table + 4),
+              nrOfSrpts > 0, nrOfSrpts <= 99 else { return [:] }
+        let tableEnd = min(bytes.count, table + lastByte + 1)
+        var offsets: [Int] = []
+        offsets.reserveCapacity(nrOfSrpts)
+        for i in 0..<nrOfSrpts {
+            guard let rel = u32(bytes, table + 8 + i * 4) else { return [:] }
+            offsets.append(table + rel)
+        }
+        var result: [Int: [DVDPTTEntry]] = [:]
+        for i in 0..<nrOfSrpts {
+            let start = offsets[i]
+            let end = (i + 1 < nrOfSrpts) ? min(tableEnd, offsets[i + 1]) : tableEnd
+            guard start >= table + 8 + nrOfSrpts * 4, start < end else { continue }
+            var chapters: [DVDPTTEntry] = []
+            var pos = start
+            var chapIdx = 1
+            while pos + 4 <= end {
+                guard let pgcn = u16(bytes, pos), let pgn = u16(bytes, pos + 2) else { break }
+                if pgcn > 0 && pgn > 0 {
+                    chapters.append(DVDPTTEntry(chapter: chapIdx, pgcn: pgcn, pgn: pgn))
+                }
+                chapIdx += 1
+                pos += 4
+            }
+            if !chapters.isEmpty {
+                result[i + 1] = chapters
+            }
+        }
+        return result
+    }
+
+    private static func parseVTSPGCI(_ bytes: [UInt8]) -> [Int: DVDPGCInfo] {
+        guard let sector = u32(bytes, 0xCC), sector > 0 else { return [:] }
+        let table = sector * 2048
+        guard table >= 2048, table + 8 <= bytes.count else { return [:] }
+        guard let count = u16(bytes, table), let lastByte = u32(bytes, table + 4),
+              count > 0, count <= 4096 else { return [:] }
+        let limit = min(bytes.count, table + lastByte + 1)
+        var result: [Int: DVDPGCInfo] = [:]
+
+        for i in 0..<count {
+            let srpOff = table + 8 + i * 8
+            guard srpOff + 8 <= limit else { break }
+            let entryID = bytes[srpOff]
+            guard let pgcRel = u32(bytes, srpOff + 4) else { continue }
+            let pgc = table + pgcRel
+            guard pgc >= table + 8 + count * 8, pgc + 236 <= limit else { continue }
+
+            let nrOfPrograms = Int(bytes[pgc + 2])
+            let nrOfCells = Int(bytes[pgc + 3])
+
+            // Command table at pgc + u16(pgc + 228)
+            var preCommands: [[UInt8]] = []
+            var postCommands: [[UInt8]] = []
+            var cellCommands: [[UInt8]] = []
+            if let cmdRel = u16(bytes, pgc + 228), cmdRel > 0 {
+                let cmdTbl = pgc + cmdRel
+                if cmdTbl + 8 <= limit,
+                   let nrPre = u16(bytes, cmdTbl),
+                   let nrPost = u16(bytes, cmdTbl + 2),
+                   let nrCell = u16(bytes, cmdTbl + 4) {
+                    var cursor = cmdTbl + 8
+                    func readCmds(_ n: Int) -> [[UInt8]] {
+                        var list: [[UInt8]] = []
+                        let bounded = min(n, 256)
+                        for _ in 0..<bounded {
+                            guard cursor + 8 <= limit else { break }
+                            list.append(Array(bytes[cursor..<(cursor + 8)]))
+                            cursor += 8
+                        }
+                        return list
+                    }
+                    preCommands = readCmds(nrPre)
+                    postCommands = readCmds(nrPost)
+                    cellCommands = readCmds(nrCell)
+                }
+            }
+
+            // Program map at pgc + u16(pgc + 230)
+            var programMap: [Int] = []
+            if nrOfPrograms > 0, let mapRel = u16(bytes, pgc + 230), mapRel > 0 {
+                let mapStart = pgc + mapRel
+                if mapStart + nrOfPrograms <= limit {
+                    programMap = (0..<nrOfPrograms).map { Int(bytes[mapStart + $0]) }
+                }
+            }
+
+            // Cell playback table at pgc + u16(pgc + 232) (24 bytes per cell)
+            var cells: [DVDCellSectorRange] = []
+            if nrOfCells > 0, let cellRel = u16(bytes, pgc + 232), cellRel > 0 {
+                let cellBase = pgc + cellRel
+                if cellBase + nrOfCells * 24 <= limit {
+                    cells.reserveCapacity(nrOfCells)
+                    for c in 0..<nrOfCells {
+                        let entry = cellBase + c * 24
+                        guard let first = u32(bytes, entry + 8), let last = u32(bytes, entry + 20),
+                              first >= 0, last >= first else { continue }
+                        cells.append(DVDCellSectorRange(firstSector: UInt32(first), lastSector: UInt32(last)))
+                    }
+                }
+            }
+
+            let pgcn = i + 1
+            result[pgcn] = DVDPGCInfo(
+                pgcn: pgcn,
+                entryTitleNumber: Int(entryID & 0x7F),
+                isEntryPGC: (entryID & 0x80) != 0,
+                programMap: programMap,
+                cells: cells,
+                preCommands: preCommands,
+                postCommands: postCommands,
+                cellCommands: cellCommands
+            )
+        }
+        return result
     }
 }
 
@@ -143,7 +438,7 @@ public enum DVDVMAction: Equatable, Sendable {
     case resume
 }
 
-/// Pure-Swift DVD Virtual Machine interpreter (16 GPRMs + 24 SPRMs).
+/// Pure-Swift DVD Virtual Machine interpreter (16 GPRMs + 24 SPRMs), aligned with `libdvdnav/src/vm/decoder.c`.
 public final class DVDVMInterpreter: @unchecked Sendable {
     private let lock = NSLock()
     public private(set) var gprms: [UInt16] = [UInt16](repeating: 0, count: 16)
@@ -192,14 +487,20 @@ public final class DVDVMInterpreter: @unchecked Sendable {
         guard command.count == 8 else { return .none }
         lock.lock()
         defer { lock.unlock() }
+        return executeLocked(command)
+    }
 
+    private func executeLocked(_ command: [UInt8]) -> DVDVMAction {
         let opType = (command[0] >> 5) & 0x07
+        let direct = (command[0] & 0x10) != 0
+        let cmpDirect = (command[1] & 0x80) != 0
+        let cmpOp = (command[1] >> 4) & 0x07
 
         switch opType {
         case 0:
             // Special: NOP (0), Goto (1), Break (2), SetTmpPML (3).
-            let cmpOp = command[0] & 0x0F
-            guard evaluateCondition(cmpOp: cmpOp, command: command, immBitInByte0: true) else {
+            // Condition: eval_if_version_1 -> reg(cmd[3]) vs (cmpDirect ? cmd[4..5] : reg(cmd[5])).
+            guard evalIfVersion1(cmpOp: cmpOp, cmpDirect: cmpDirect, command: command) else {
                 return .none
             }
             let subOp = command[1] & 0x0F
@@ -210,58 +511,92 @@ public final class DVDVMInterpreter: @unchecked Sendable {
             return .none
 
         case 1:
-            // Link / Jump / Call: cmd[0] = [001][direct/jump:1][cmp:4], cmd[1] = [cmp_imm?][000][subOp:4]
-            let cmpOp = command[0] & 0x0F
-            let isJumpOrCall = (command[0] & 0x10) != 0
+            // Link (direct == false) / Jump or Call (direct == true).
             let subOp = command[1] & 0x0F
-            guard evaluateCondition(cmpOp: cmpOp, command: command, immBitInByte0: false) else {
-                return .none
+            if direct {
+                // Jump / Call: eval_if_version_2 -> reg(cmd[6]) vs reg(cmd[7]).
+                guard evalIfVersion2(cmpOp: cmpOp, command: command) else {
+                    return .none
+                }
+            } else {
+                // Link: eval_if_version_1 -> reg(cmd[3]) vs (cmpDirect ? cmd[4..5] : reg(cmd[5])).
+                guard evalIfVersion1(cmpOp: cmpOp, cmpDirect: cmpDirect, command: command) else {
+                    return .none
+                }
             }
-            return executeLinkJumpCall(subOp: subOp, isJumpOrCall: isJumpOrCall, command: command)
+            return executeLinkJumpCall(subOp: subOp, isJumpOrCall: direct, command: command)
 
         case 2:
-            // System Set: SetSTN (1), SetNVTMR (2), SetGPRMMD (3), SetAMXMD (4), SetHL_BTN (6)
-            let cmpOp = command[0] & 0x0F
-            guard evaluateCondition(cmpOp: cmpOp, command: command, immBitInByte0: true) else {
+            // SetSystem: SetSTN (1), SetNVTMR (2), SetGPRMMD (3), SetAMXMD (4), SetHL_BTN (6).
+            // Opcode is in command[0] & 0x0F; condition is eval_if_version_2 (cmd[6] vs cmd[7]).
+            guard evalIfVersion2(cmpOp: cmpOp, command: command) else {
                 return .none
             }
-            let subOp = command[1] & 0x0F
-            return executeSetSystem(subOp: subOp, isImmediate: (command[0] & 0x10) != 0, command: command)
+            let setSysOp = command[0] & 0x0F
+            let action = executeSetSystem(subOp: setSysOp, isImmediate: direct, command: command)
+            if (command[1] & 0x0F) == 1 {
+                let linkAction = executeLinkSIns(command: command)
+                if linkAction != .none { return linkAction }
+            }
+            return action
 
         case 3:
-            // Set GPRM (and optional Set+Link when link sub-op in command[1] & 0x0F or command[7] is non-zero).
-            let cmpOp = command[1] & 0x0F
-            guard evaluateCondition(cmpOp: cmpOp, command: command, immBitInByte0: false) else {
+            // Set GPRM: setOp = cmd[0] & 0x0F, dst = cmd[3] & 0x0F, rhs = direct ? cmd[4..5] : reg(cmd[5]).
+            // Condition: eval_if_version_3 -> reg(cmd[2]) vs (cmpDirect ? cmd[6..7] : reg(cmd[7])).
+            guard evalIfVersion3(cmpOp: cmpOp, cmpDirect: cmpDirect, command: command) else {
                 return .none
             }
-            executeSetGPRM(command: command)
+            let dstIdx = Int(command[3] & 0x0F)
+            let rhs: UInt16 = direct
+                ? ((UInt16(command[4]) << 8) | UInt16(command[5]))
+                : readRegister(code: command[5])
+            executeSetGPRM(setOp: command[0] & 0x0F, dstIdx: dstIdx, isImmediate: direct, srcCode: command[5], rhs: rhs)
             return .none
 
-        case 4, 5:
-            // SetSystem + Link
-            let cmpOp = command[0] & 0x0F
-            guard evaluateCondition(cmpOp: cmpOp, command: command, immBitInByte0: true) else {
-                return .none
-            }
-            let streamAction = executeSetSystem(subOp: command[1] & 0x0F, isImmediate: (command[0] & 0x10) != 0, command: command)
-            if opType == 5 {
-                let linkAction = executeLinkJumpCall(subOp: command[7] & 0x0F, isJumpOrCall: false, command: command)
-                if linkAction != .none { return linkAction }
-            }
-            return streamAction
+        case 4:
+            // Set GPRM + LinkSIns (unconditional): dst = cmd[1] & 0x0F, rhs = direct ? cmd[2..3] : reg(cmd[3]).
+            let dstIdx = Int(command[1] & 0x0F)
+            let rhs: UInt16 = direct
+                ? ((UInt16(command[2]) << 8) | UInt16(command[3]))
+                : readRegister(code: command[3])
+            executeSetGPRM(setOp: command[0] & 0x0F, dstIdx: dstIdx, isImmediate: direct, srcCode: command[3], rhs: rhs)
+            return executeLinkSIns(command: command)
 
-        case 6, 7:
-            // SetGPRM + Link
-            let cmpOp = command[1] & 0x0F
-            guard evaluateCondition(cmpOp: cmpOp, command: command, immBitInByte0: false) else {
+        case 5:
+            // Compare + Set GPRM + LinkSIns: eval_if_version_4 -> if true, Set + LinkSIns.
+            let dstIdx = Int(command[1] & 0x0F)
+            guard evalIfVersion4(cmpOp: cmpOp, cmpDirect: cmpDirect, dstIdx: dstIdx, command: command) else {
                 return .none
             }
-            executeSetGPRM(command: command)
-            if opType == 7 {
-                let linkAction = executeLinkJumpCall(subOp: command[7] & 0x0F, isJumpOrCall: false, command: command)
-                if linkAction != .none { return linkAction }
+            let rhs: UInt16 = direct
+                ? ((UInt16(command[2]) << 8) | UInt16(command[3]))
+                : readRegister(code: command[3])
+            executeSetGPRM(setOp: command[0] & 0x0F, dstIdx: dstIdx, isImmediate: direct, srcCode: command[3], rhs: rhs)
+            return executeLinkSIns(command: command)
+
+        case 6:
+            // Set GPRM, then Compare + LinkSIns: Set unconditionally, then eval_if_version_4 -> LinkSIns.
+            let dstIdx = Int(command[1] & 0x0F)
+            let rhs: UInt16 = direct
+                ? ((UInt16(command[2]) << 8) | UInt16(command[3]))
+                : readRegister(code: command[3])
+            executeSetGPRM(setOp: command[0] & 0x0F, dstIdx: dstIdx, isImmediate: direct, srcCode: command[3], rhs: rhs)
+            guard evalIfVersion4(cmpOp: cmpOp, cmpDirect: cmpDirect, dstIdx: dstIdx, command: command) else {
+                return .none
             }
-            return .none
+            return executeLinkSIns(command: command)
+
+        case 7:
+            // Set GPRM, then Compare(GPRM[dst], val) + LinkSIns: eval_if_version_5.
+            let dstIdx = Int(command[1] & 0x0F)
+            let rhs: UInt16 = direct
+                ? ((UInt16(command[2]) << 8) | UInt16(command[3]))
+                : readRegister(code: command[3])
+            executeSetGPRM(setOp: command[0] & 0x0F, dstIdx: dstIdx, isImmediate: direct, srcCode: command[3], rhs: rhs)
+            guard evalIfVersion5(cmpOp: cmpOp, cmpDirect: cmpDirect, dstIdx: dstIdx, command: command) else {
+                return .none
+            }
+            return executeLinkSIns(command: command)
 
         default:
             return .none
@@ -271,6 +606,8 @@ public final class DVDVMInterpreter: @unchecked Sendable {
     /// Executes a sequence of 8-byte commands, supporting Goto/Break and stopping on Jump/Link/Resume.
     @discardableResult
     public func executeProgram(_ commands: [[UInt8]]) -> DVDVMAction {
+        lock.lock()
+        defer { lock.unlock() }
         var lastAction: DVDVMAction = .none
         var pc = 0
         var steps = 0
@@ -280,10 +617,14 @@ public final class DVDVMInterpreter: @unchecked Sendable {
             guard cmd.count == 8 else { pc += 1; continue }
             let opType = (cmd[0] >> 5) & 0x07
             if opType == 0 {
-                let cmpOp = cmd[0] & 0x0F
-                if evaluateCondition(cmpOp: cmpOp, command: cmd, immBitInByte0: true) {
+                let cmpDirect = (cmd[1] & 0x80) != 0
+                let cmpOp = (cmd[1] >> 4) & 0x07
+                if evalIfVersion1(cmpOp: cmpOp, cmpDirect: cmpDirect, command: cmd) {
                     let subOp = cmd[1] & 0x0F
-                    if subOp == 1 {
+                    if subOp == 1 || subOp == 3 {
+                        if subOp == 3 {
+                            sprms[13] = UInt16(cmd[6] & 0x0F)
+                        }
                         let target = Int(cmd[7])
                         if target >= 1 && target <= commands.count {
                             pc = target - 1
@@ -293,8 +634,10 @@ public final class DVDVMInterpreter: @unchecked Sendable {
                         break
                     }
                 }
+                pc += 1
+                continue
             }
-            let action = execute(cmd)
+            let action = executeLocked(cmd)
             if action != .none {
                 lastAction = action
                 switch action {
@@ -309,7 +652,7 @@ public final class DVDVMInterpreter: @unchecked Sendable {
         return lastAction
     }
 
-    private func readRegisterOrImm(code: UInt8) -> UInt16 {
+    private func readRegister(code: UInt8) -> UInt16 {
         if (code & 0x80) != 0 {
             let idx = Int(code & 0x1F)
             return idx < sprms.count ? sprms[idx] : 0
@@ -319,15 +662,9 @@ public final class DVDVMInterpreter: @unchecked Sendable {
         }
     }
 
-    private func evaluateCondition(cmpOp: UInt8, command: [UInt8], immBitInByte0: Bool) -> Bool {
-        guard cmpOp != 0 else { return true }
-        let lhs = readRegisterOrImm(code: command[2])
-        let isImm = immBitInByte0 ? ((command[0] & 0x10) != 0) : ((command[1] & 0x80) != 0)
-        let rhs: UInt16 = isImm
-            ? ((UInt16(command[6]) << 8) | UInt16(command[7]))
-            : readRegisterOrImm(code: command[3])
-
+    private func compare(_ cmpOp: UInt8, lhs: UInt16, rhs: UInt16) -> Bool {
         switch cmpOp {
+        case 0: return true
         case 1: return (lhs & rhs) != 0
         case 2: return lhs == rhs
         case 3: return lhs != rhs
@@ -339,52 +676,117 @@ public final class DVDVMInterpreter: @unchecked Sendable {
         }
     }
 
+    /// `libdvdnav eval_if_version_1`: opType 0 (Special) and opType 1 direct=0 (Link).
+    private func evalIfVersion1(cmpOp: UInt8, cmpDirect: Bool, command: [UInt8]) -> Bool {
+        guard cmpOp != 0 else { return true }
+        let lhs = readRegister(code: command[3])
+        let rhs: UInt16 = cmpDirect
+            ? ((UInt16(command[4]) << 8) | UInt16(command[5]))
+            : readRegister(code: command[5])
+        return compare(cmpOp, lhs: lhs, rhs: rhs)
+    }
+
+    /// `libdvdnav eval_if_version_2`: opType 1 direct=1 (Jump/Call) and opType 2 (SetSystem).
+    private func evalIfVersion2(cmpOp: UInt8, command: [UInt8]) -> Bool {
+        guard cmpOp != 0 else { return true }
+        let lhs = readRegister(code: command[6])
+        let rhs = readRegister(code: command[7])
+        return compare(cmpOp, lhs: lhs, rhs: rhs)
+    }
+
+    /// `libdvdnav eval_if_version_3`: opType 3 (SetGPRM).
+    private func evalIfVersion3(cmpOp: UInt8, cmpDirect: Bool, command: [UInt8]) -> Bool {
+        guard cmpOp != 0 else { return true }
+        let lhs = readRegister(code: command[2])
+        let rhs: UInt16 = cmpDirect
+            ? ((UInt16(command[6]) << 8) | UInt16(command[7]))
+            : readRegister(code: command[7])
+        return compare(cmpOp, lhs: lhs, rhs: rhs)
+    }
+
+    /// `libdvdnav eval_if_version_4`: opType 5/6 (Compare + Set + LinkSIns).
+    private func evalIfVersion4(cmpOp: UInt8, cmpDirect: Bool, dstIdx: Int, command: [UInt8]) -> Bool {
+        guard cmpOp != 0 else { return true }
+        if cmpDirect {
+            let lhs = gprms[dstIdx]
+            let rhs = (UInt16(command[4]) << 8) | UInt16(command[5])
+            return compare(cmpOp, lhs: lhs, rhs: rhs)
+        }
+        let lhs = readRegister(code: command[4])
+        let rhs = readRegister(code: command[5])
+        return compare(cmpOp, lhs: lhs, rhs: rhs)
+    }
+
+    /// `libdvdnav eval_if_version_5`: opType 7 (Set + Compare(dst) + LinkSIns).
+    private func evalIfVersion5(cmpOp: UInt8, cmpDirect: Bool, dstIdx: Int, command: [UInt8]) -> Bool {
+        guard cmpOp != 0 else { return true }
+        let lhs = gprms[dstIdx]
+        let rhs: UInt16 = cmpDirect
+            ? ((UInt16(command[4]) << 8) | UInt16(command[5]))
+            : readRegister(code: command[5])
+        return compare(cmpOp, lhs: lhs, rhs: rhs)
+    }
+
+    private func applyLinkButtonIfPresent(_ command: [UInt8]) {
+        let btn = Int((command[6] >> 2) & 0x3F)
+        if btn > 0 {
+            sprms[8] = UInt16(btn << 10)
+        }
+    }
+
+    private func executeLinkSIns(command: [UInt8]) -> DVDVMAction {
+        applyLinkButtonIfPresent(command)
+        let ins = command[7] & 0x1F
+        switch ins {
+        case 16: return .resume
+        case 1, 2, 3, 5, 6, 7: return .linkChapter(Int(ins))
+        case 9, 10, 11, 12, 13: return .linkPGCN(Int(ins))
+        default: return .none
+        }
+    }
+
     private func executeLinkJumpCall(subOp: UInt8, isJumpOrCall: Bool, command: [UInt8]) -> DVDVMAction {
-        switch subOp {
-        case 1:
-            // LinkSIns: LinkNoLink(0), LinkTopC(1), LinkNextC(2), LinkPrevC(3), LinkTopPG(5),
-            // LinkNextPG(6), LinkPrevPG(7), LinkTopPGC(9), LinkNextPGC(10), LinkPrevPGC(11),
-            // LinkGoUpPGC(12), LinkTailPGC(13), RSM(16).
-            let ins = command[7] & 0x1F
-            switch ins {
-            case 16: return .resume
-            case 1, 2, 3, 5, 6, 7: return .linkChapter(Int(ins))
-            case 9, 10, 11, 12, 13: return .linkPGCN(currentPGCNOrDefault(ins))
-            default: return .none
+        if !isJumpOrCall {
+            switch subOp {
+            case 1:
+                return executeLinkSIns(command: command)
+            case 4: // LinkPGCN
+                let pgcn = ((Int(command[6]) & 0x7F) << 8) | Int(command[7])
+                return .linkPGCN(pgcn)
+            case 5: // LinkPTT
+                applyLinkButtonIfPresent(command)
+                let ptt = ((Int(command[6]) & 0x03) << 8) | Int(command[7])
+                return .linkChapter(ptt)
+            case 6: // LinkPGN
+                applyLinkButtonIfPresent(command)
+                return .linkChapter(Int(command[7] & 0x7F))
+            case 7: // LinkCN
+                applyLinkButtonIfPresent(command)
+                return .linkChapter(Int(command[7]))
+            default:
+                return .none
             }
+        }
+
+        // Jump / Call instructions (opType == 1, direct == 1).
+        switch subOp {
         case 2: // JumpTT
             return .jumpTitle(Int(command[5] & 0x7F))
         case 3: // JumpVTS_TT
             return .jumpVTSTitle(vts: Int(command[4]), title: Int(command[5] & 0x7F))
-        case 4: // LinkPGCN
-            let pgcn = ((Int(command[6]) & 0x7F) << 8) | Int(command[7])
-            return .linkPGCN(pgcn)
-        case 5: // JumpVTS_PTT (if isJumpOrCall) or LinkPTT
-            let ptt = ((Int(command[6]) & 0x03) << 8) | Int(command[7])
-            if isJumpOrCall {
-                return .jumpVTSTitle(vts: Int(command[4]), title: Int(command[5] & 0x7F))
-            }
-            return .linkChapter(ptt)
-        case 6: // JumpSS (if isJumpOrCall) or LinkPGN
-            if isJumpOrCall {
-                let domain = Int((command[5] >> 6) & 0x03)
-                let id = Int(command[5] & 0x3F)
-                return .jumpMenu(domain: domain, id: id)
-            }
-            return .linkChapter(Int(command[7] & 0x7F))
-        case 7: // LinkCN
-            return .linkChapter(Int(command[7]))
+        case 5: // JumpVTS_PTT
+            return .jumpVTSTitle(vts: Int(command[4]), title: Int(command[5] & 0x7F))
+        case 6: // JumpSS
+            let domain = Int((command[5] >> 6) & 0x03)
+            let id = Int(command[5] & 0x3F)
+            return .jumpMenu(domain: domain, id: id)
         case 8: // CallSS
-            let domain = Int(command[5] & 0x0F)
-            let id = Int(command[3])
+            let domain = Int((command[5] >> 6) & 0x03)
+            let id = Int(command[5] & 0x0F)
             return .jumpMenu(domain: domain, id: id)
         default:
             return .none
         }
-    }
-
-    private func currentPGCNOrDefault(_ ins: UInt8) -> Int {
-        Int(ins)
     }
 
     private func executeSetSystem(subOp: UInt8, isImmediate: Bool, command: [UInt8]) -> DVDVMAction {
@@ -393,43 +795,40 @@ public final class DVDVMInterpreter: @unchecked Sendable {
             var audio: Int?
             var subtitle: Int?
             if (command[3] & 0x80) != 0 {
-                let a = isImmediate ? Int(command[3] & 0x07) : Int(readRegisterOrImm(code: command[3] & 0x0F) & 0x07)
+                let a = isImmediate ? Int(command[3] & 0x07) : Int(readRegister(code: command[3] & 0x0F) & 0x07)
                 audio = a
                 sprms[1] = UInt16(a)
             }
             if (command[4] & 0x80) != 0 {
-                let s = isImmediate ? Int(command[4] & 0x3F) : Int(readRegisterOrImm(code: command[4] & 0x0F) & 0x3F)
+                let s = isImmediate ? Int(command[4] & 0x7F) : Int(readRegister(code: command[4] & 0x0F) & 0x7F)
                 subtitle = s
                 sprms[2] = UInt16(s)
             }
             if (command[5] & 0x80) != 0 {
-                let angle = isImmediate ? Int(command[5] & 0x0F) : Int(readRegisterOrImm(code: command[5] & 0x0F) & 0x0F)
+                let angle = isImmediate ? Int(command[5] & 0x0F) : Int(readRegister(code: command[5] & 0x0F) & 0x0F)
                 sprms[3] = UInt16(angle)
             }
             return .setStreams(audio: audio, subtitle: subtitle)
         case 6: // SetHL_BTN
-            let btn = isImmediate ? Int(command[4] & 0x3F) : Int(readRegisterOrImm(code: command[4] & 0x0F) & 0x3F)
-            sprms[8] = UInt16((btn & 0x3F) << 10)
+            if isImmediate {
+                let btn = Int((command[4] >> 2) & 0x3F)
+                sprms[8] = UInt16((btn & 0x3F) << 10)
+            } else {
+                sprms[8] = readRegister(code: command[5])
+            }
             return .none
         default:
             return .none
         }
     }
 
-    private func executeSetGPRM(command: [UInt8]) {
-        let dstIdx = Int(command[3] & 0x0F)
-        let isImmediate = (command[0] & 0x10) != 0
-        let rhs: UInt16 = isImmediate
-            ? ((UInt16(command[4]) << 8) | UInt16(command[5]))
-            : readRegisterOrImm(code: command[5])
+    private func executeSetGPRM(setOp: UInt8, dstIdx: Int, isImmediate: Bool, srcCode: UInt8, rhs: UInt16) {
         let lhs = gprms[dstIdx]
-        let setOp = command[0] & 0x0F
-
         switch setOp {
-        case 1: gprms[dstIdx] = rhs // assign
-        case 2: // swap
+        case 1: gprms[dstIdx] = rhs // mov
+        case 2: // swp
             if !isImmediate {
-                let srcIdx = Int(command[5] & 0x0F)
+                let srcIdx = Int(srcCode & 0x0F)
                 gprms[dstIdx] = gprms[srcIdx]
                 gprms[srcIdx] = lhs
             }
@@ -447,21 +846,91 @@ public final class DVDVMInterpreter: @unchecked Sendable {
     }
 }
 
+/// ByteSource that exposes an ordered list of PGC cell sector slices across a VTS VOB `ConcatSource`.
+private final class DVDCellSlicedSource: ByteSource, @unchecked Sendable {
+    private let backing: ConcatSource
+    private let ranges: [(logical: Int64, physical: Int64, length: Int64)]
+    public let size: Int64?
+
+    init(paths: [String], cells: [DVDCellSectorRange]) throws {
+        let concat = try ConcatSource(paths: paths)
+        self.backing = concat
+        let totalBytes = concat.size ?? 0
+        var built: [(logical: Int64, physical: Int64, length: Int64)] = []
+        var logicalOffset: Int64 = 0
+        for cell in cells {
+            let physical = Int64(cell.firstSector) * 2048
+            let length = (Int64(cell.lastSector) - Int64(cell.firstSector) + 1) * 2048
+            if physical >= 0, length > 0, physical < totalBytes {
+                let clampedLen = min(length, totalBytes - physical)
+                if clampedLen > 0 {
+                    built.append((logicalOffset, physical, clampedLen))
+                    logicalOffset += clampedLen
+                }
+            }
+        }
+        if built.isEmpty {
+            self.ranges = totalBytes > 0 ? [(0, 0, totalBytes)] : []
+            self.size = concat.size
+        } else {
+            self.ranges = built
+            self.size = logicalOffset
+        }
+    }
+
+    func read(at offset: Int64, count: Int) throws -> Data {
+        guard offset >= 0, count >= 0 else { throw FFError(code: -1, context: "invalid DVD cell read") }
+        guard count > 0, offset < (size ?? 0) else { return Data() }
+        var position = offset
+        var result = Data()
+        while result.count < count,
+              let range = ranges.last(where: { $0.logical <= position }),
+              position < range.logical + range.length {
+            let within = position - range.logical
+            let requested = Int(min(Int64(count - result.count), range.length - within))
+            let part = try backing.read(at: range.physical + within, count: requested)
+            if part.isEmpty { break }
+            result.append(part)
+            position += Int64(part.count)
+        }
+        return result
+    }
+
+    func cancel() {
+        backing.cancel()
+    }
+}
+
 /// Pure-Swift interactive DVD menu and VM engine backed by `VIDEO_TS` IFO/VOB files.
 public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sendable {
+    private enum ProgramTarget: Equatable {
+        case menu
+        case title(vts: Int, vtsTitle: Int, pgcn: Int, startProgram: Int)
+    }
+
     private let lock = NSLock()
     private let videoTSURL: URL
-    private let vm = DVDVMInterpreter()
+    public let vm = DVDVMInterpreter()
 
     private var menuVOBs: [String] = []
     private var titleVOBSets: [Int: [String]] = [:]
-    private var activeSource: ConcatSource?
+    private var titleEntries: [DVDTitleEntry] = []
+    private var vtsIFOs: [Int: DVDVTSIFO] = [:]
+    private var menuButtonSets: [DVDNavButtonSet] = []
+    private var activeButtonSetIndex: Int = -1
+    private var menuStartPTM90kHz: UInt32 = 0
+
+    private var activeSource: ByteSource?
+    private var currentTarget: ProgramTarget = .menu
+    private var streamOffset: Int64 = 0
     private var buttons: [DVDButton] = []
     private var selectedButtonIndex: Int = 1 // 1-based
     private var inMenu: Bool = false
     private var currentTitle: Int = 1
     private var currentVTS: Int = 1
+    private var currentVTSTitle: Int = 1
     private var currentPGCN: Int = 1
+    private var currentProgram: Int = 1
     private var lastAction: DVDVMAction = .none
     private var cancelled = false
     private var programChangeHandler: ((DiscNavigationAction) -> Void)?
@@ -472,6 +941,20 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     public let overlay = DiscMenuOverlay()
 
     public var isInteractiveStream: Bool { true }
+
+    /// Parsed `VIDEO_TS.IFO` `TT_SRPT` entries (1-based title number -> VTS/VTS_TTN).
+    public var parsedTitles: [DVDTitleEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return titleEntries
+    }
+
+    /// Currently active VTS, PGC, and title snapshot for diagnostics and tests.
+    public var activeProgram: (inMenu: Bool, title: Int, vts: Int, pgcn: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (inMenu, currentTitle, currentVTS, currentPGCN)
+    }
 
     public var onProgramChange: ((DiscNavigationAction) -> Void)? {
         get {
@@ -536,13 +1019,25 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
             scanMenuButtons(from: menuVOBs)
             if let menuSrc = try? ConcatSource(paths: menuVOBs) {
                 activeSource = menuSrc
+                currentTarget = .menu
                 inMenu = !buttons.isEmpty
             }
         }
-        if activeSource == nil, let firstTitle = titleVOBSets.keys.sorted().first, let paths = titleVOBSets[firstTitle] {
-            activeSource = try ConcatSource(paths: paths)
-            currentVTS = firstTitle
-            inMenu = false
+        if activeSource == nil {
+            if let firstEntry = titleEntries.first,
+               let src = makeTitleSourceLocked(vts: firstEntry.vtsn, pgcn: resolveInitialPGCNLocked(vts: firstEntry.vtsn, vtsTitle: firstEntry.vtsTitleNumber).pgcn, startProgram: 1) {
+                activeSource = src
+                currentTitle = firstEntry.titleNumber
+                currentVTS = firstEntry.vtsn
+                currentVTSTitle = firstEntry.vtsTitleNumber
+                currentTarget = .title(vts: currentVTS, vtsTitle: currentVTSTitle, pgcn: currentPGCN, startProgram: 1)
+                inMenu = false
+            } else if let firstVTS = titleVOBSets.keys.sorted().first, let paths = titleVOBSets[firstVTS] {
+                activeSource = try ConcatSource(paths: paths)
+                currentVTS = firstVTS
+                currentTarget = .title(vts: firstVTS, vtsTitle: 1, pgcn: 1, startProgram: 1)
+                inMenu = false
+            }
         }
         guard activeSource != nil else {
             throw FFError(code: -1, context: "No playable VOBs in \(vtsDir.path)")
@@ -559,7 +1054,13 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         lock.unlock()
         guard !cancelledNow else { throw HTTPSourceError.cancelled }
         guard let src else { return Data() }
-        return try src.read(at: offset, count: count)
+        let data = try src.read(at: offset, count: count)
+        if !data.isEmpty {
+            lock.lock()
+            streamOffset = offset + Int64(data.count)
+            lock.unlock()
+        }
+        return data
     }
 
     public func cancel() {
@@ -568,6 +1069,29 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         let src = activeSource
         lock.unlock()
         src?.cancel()
+    }
+
+    /// Rebuilds the active media slice for the currently selected Title/PGC/Menu and resets
+    /// cancellation and stream offset to 0 so a fresh `Demuxer` can cleanly open the new program.
+    public func prepareForProgramSwitch() {
+        lock.lock()
+        cancelled = false
+        streamOffset = 0
+        switch currentTarget {
+        case .menu:
+            if let menuSrc = try? ConcatSource(paths: menuVOBs) {
+                activeSource = menuSrc
+            }
+            inMenu = !buttons.isEmpty || !menuVOBs.isEmpty
+            renderButtonOverlayLocked()
+        case .title(let vts, _, let pgcn, let startProgram):
+            if let src = makeTitleSourceLocked(vts: vts, pgcn: pgcn, startProgram: startProgram) {
+                activeSource = src
+            }
+            inMenu = false
+            overlay.clear()
+        }
+        lock.unlock()
     }
 
     // MARK: - DiscMenuController
@@ -598,7 +1122,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
             case .activate:
                 if inMenu, let current = currentButtonLocked() {
                     let action = vm.execute(current.command)
-                    emitted.append(contentsOf: applyVMActionLocked(action))
+                    emitted.append(contentsOf: applyVMActionLocked(action, depth: 0))
                 }
 
             case .menu, .popupMenu:
@@ -618,7 +1142,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                     renderButtonOverlayLocked()
                     if let btn = currentButtonLocked() {
                         let action = vm.execute(btn.command)
-                        emitted.append(contentsOf: applyVMActionLocked(action))
+                        emitted.append(contentsOf: applyVMActionLocked(action, depth: 0))
                     }
                 }
             }
@@ -631,10 +1155,11 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     }
 
     public func mouseMoved(normalizedX: Double, normalizedY: Double) {
+        let mapped = overlay.mapScreenPointToCanvas(normalizedX: normalizedX, normalizedY: normalizedY)
         lock.lock()
         defer { lock.unlock() }
         guard inMenu, !buttons.isEmpty else { return }
-        if let hit = hitTestLocked(normalizedX: normalizedX, normalizedY: normalizedY),
+        if let hit = hitTestLocked(normalizedX: mapped.x, normalizedY: mapped.y),
            hit.index != selectedButtonIndex {
             selectedButtonIndex = hit.index
             vm.setSPRM(8, value: UInt16(hit.index << 10))
@@ -643,15 +1168,16 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     }
 
     public func mouseClicked(normalizedX: Double, normalizedY: Double) {
+        let mapped = overlay.mapScreenPointToCanvas(normalizedX: normalizedX, normalizedY: normalizedY)
         var emitted: [DiscNavigationAction] = []
         var handler: ((DiscNavigationAction) -> Void)?
         lock.lock()
-        if inMenu, !buttons.isEmpty, let hit = hitTestLocked(normalizedX: normalizedX, normalizedY: normalizedY) {
+        if inMenu, !buttons.isEmpty, let hit = hitTestLocked(normalizedX: mapped.x, normalizedY: mapped.y) {
             selectedButtonIndex = hit.index
             vm.setSPRM(8, value: UInt16(hit.index << 10))
             renderButtonOverlayLocked()
             let action = vm.execute(hit.command)
-            emitted.append(contentsOf: applyVMActionLocked(action))
+            emitted.append(contentsOf: applyVMActionLocked(action, depth: 0))
             handler = programChangeHandler
         }
         lock.unlock()
@@ -676,6 +1202,34 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         openTopMenu()
     }
 
+    /// Dynamically updates the active PCI button set and highlight based on VOBU playback time.
+    public func updatePresentationPTS(_ seconds: Double) {
+        guard seconds.isFinite, seconds >= 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard inMenu, menuButtonSets.count > 1 else { return }
+
+        let relTicks = UInt64((seconds * 90_000.0).rounded())
+        let targetPTM = UInt32(min(UInt64(UInt32.max), UInt64(menuStartPTM90kHz) &+ relTicks))
+
+        var chosenIndex = activeButtonSetIndex
+        if let exact = menuButtonSets.lastIndex(where: { set in
+            let start = set.effectiveStartPTM90kHz
+            let end = set.effectiveEndPTM90kHz
+            if end > start {
+                return targetPTM >= start && targetPTM < end
+            }
+            return targetPTM >= start
+        }) {
+            chosenIndex = exact
+        } else if let latest = menuButtonSets.lastIndex(where: { targetPTM >= $0.effectiveStartPTM90kHz }) {
+            chosenIndex = latest
+        }
+
+        guard chosenIndex >= 0, chosenIndex != activeButtonSetIndex else { return }
+        applyButtonSetLocked(index: chosenIndex)
+    }
+
     // MARK: - Disc Scanning & Overlay Rendering
 
     private func discoverDiscStructure() throws {
@@ -686,13 +1240,24 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
 
         let menuPattern = try! NSRegularExpression(pattern: "^(?:VIDEO_TS|VTS_([0-9]{2})_0)\\.VOB$", options: .caseInsensitive)
         let titlePattern = try! NSRegularExpression(pattern: "^VTS_([0-9]{2})_([1-9][0-9]*)\\.VOB$", options: .caseInsensitive)
+        let vtsIFOPattern = try! NSRegularExpression(pattern: "^VTS_([0-9]{2})_0\\.IFO$", options: .caseInsensitive)
 
         for file in files {
             let full = videoTSURL.appendingPathComponent(file).path
             guard let attrs = try? fm.attributesOfItem(atPath: full),
                   let fsize = (attrs[.size] as? NSNumber)?.int64Value, fsize > 0 else { continue }
             let range = NSRange(file.startIndex..., in: file)
-            if let m = menuPattern.firstMatch(in: file, range: range) {
+            if file.caseInsensitiveCompare("VIDEO_TS.IFO") == .orderedSame {
+                if fsize <= 16 << 20, let data = try? Data(contentsOf: URL(fileURLWithPath: full)) {
+                    titleEntries = DVDIFOParser.parseVMGI(data)
+                }
+            } else if let m = vtsIFOPattern.firstMatch(in: file, range: range),
+                      let r1 = Range(m.range(at: 1), in: file), let vts = Int(file[r1]) {
+                if fsize <= 16 << 20, let data = try? Data(contentsOf: URL(fileURLWithPath: full)),
+                   let parsed = DVDIFOParser.parseVTSI(data, vtsn: vts) {
+                    vtsIFOs[vts] = parsed
+                }
+            } else if let m = menuPattern.firstMatch(in: file, range: range) {
                 let order: Int
                 if m.range(at: 1).location != NSNotFound, let r = Range(m.range(at: 1), in: file), let vts = Int(file[r]) {
                     order = vts
@@ -735,28 +1300,61 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     }
 
     private func scanMenuButtons(from paths: [String]) {
+        var collected: [DVDNavButtonSet] = []
         for path in paths {
             guard let handle = FileHandle(forReadingAtPath: path) else { continue }
             defer { try? handle.close() }
             // Read up to 4 MiB of the menu VOB to locate PCI NAV packets.
             let chunk = (try? handle.read(upToCount: 4 << 20)) ?? Data()
-            let found = DVDNavPackParser.parseFirstButtonSet(in: chunk)
+            let found = DVDNavPackParser.parseButtonSets(in: chunk)
             if !found.isEmpty {
-                buttons = found
-                selectedButtonIndex = 1
-                return
+                collected.append(contentsOf: found)
+                break
             }
         }
+        menuButtonSets = collected
+        if let first = collected.first {
+            menuStartPTM90kHz = first.effectiveStartPTM90kHz
+            applyButtonSetLocked(index: 0)
+        } else {
+            activeButtonSetIndex = -1
+            buttons = []
+            selectedButtonIndex = 1
+        }
+    }
+
+    private func applyButtonSetLocked(index: Int) {
+        guard menuButtonSets.indices.contains(index) else { return }
+        activeButtonSetIndex = index
+        let set = menuButtonSets[index]
+        buttons = set.buttons
+        if set.forcedSelectedButton >= 1 && set.forcedSelectedButton <= buttons.count {
+            selectedButtonIndex = set.forcedSelectedButton
+        } else {
+            let sprmBtn = Int((vm.sprm(8) >> 10) & 0x3F)
+            if sprmBtn >= 1 && sprmBtn <= buttons.count {
+                selectedButtonIndex = sprmBtn
+            } else {
+                selectedButtonIndex = max(1, min(selectedButtonIndex, buttons.count))
+            }
+        }
+        vm.setSPRM(8, value: UInt16(selectedButtonIndex << 10))
+        renderButtonOverlayLocked()
     }
 
     @discardableResult
     private func openTopMenuLocked() -> Bool {
         guard !menuVOBs.isEmpty else { return false }
-        if buttons.isEmpty {
+        if menuButtonSets.isEmpty {
             scanMenuButtons(from: menuVOBs)
+        } else if activeButtonSetIndex != 0 {
+            applyButtonSetLocked(index: 0)
         }
         if let menuSrc = try? ConcatSource(paths: menuVOBs) {
+            cancelled = false
             activeSource = menuSrc
+            currentTarget = .menu
+            streamOffset = 0
             inMenu = true
             renderButtonOverlayLocked()
             return true
@@ -775,46 +1373,148 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         return buttons.first { px >= $0.x1 && px <= $0.x2 && py >= $0.y1 && py <= $0.y2 }
     }
 
-    private func applyVMActionLocked(_ action: DVDVMAction) -> [DiscNavigationAction] {
+    private func resolveInitialPGCNLocked(vts: Int, vtsTitle: Int) -> (pgcn: Int, pgn: Int) {
+        if let vtsIFO = vtsIFOs[vts] {
+            if let firstPTT = vtsIFO.pttSRPT[vtsTitle]?.first {
+                return (firstPTT.pgcn, firstPTT.pgn)
+            }
+            if let entryPGC = vtsIFO.pgcs.values.first(where: { $0.isEntryPGC && $0.entryTitleNumber == vtsTitle }) {
+                return (entryPGC.pgcn, 1)
+            }
+            if let matchingPGC = vtsIFO.pgcs.values.first(where: { $0.entryTitleNumber == vtsTitle }) {
+                return (matchingPGC.pgcn, 1)
+            }
+            if let firstPGCN = vtsIFO.pgcs.keys.sorted().first {
+                return (firstPGCN, 1)
+            }
+        }
+        return (1, 1)
+    }
+
+    private func makeTitleSourceLocked(vts: Int, pgcn: Int, startProgram: Int) -> ByteSource? {
+        guard let paths = titleVOBSets[vts] ?? titleVOBSets.values.first else { return nil }
+        if let pgc = vtsIFOs[vts]?.pgcs[pgcn], !pgc.cells.isEmpty {
+            let startCellIdx: Int
+            if startProgram >= 1, startProgram <= pgc.programMap.count {
+                startCellIdx = max(0, pgc.programMap[startProgram - 1] - 1)
+            } else {
+                startCellIdx = 0
+            }
+            let slicedCells = startCellIdx < pgc.cells.count
+                ? Array(pgc.cells[startCellIdx...])
+                : pgc.cells
+            if let sliced = try? DVDCellSlicedSource(paths: paths, cells: slicedCells) {
+                return sliced
+            }
+        }
+        return try? ConcatSource(paths: paths)
+    }
+
+    private func applyVMActionLocked(_ action: DVDVMAction, depth: Int) -> [DiscNavigationAction] {
+        guard depth < 8 else { return [] }
         lastAction = action
         switch action {
         case .jumpTitle(let title):
-            currentTitle = max(1, title)
-            let vts = titleVOBSets[currentTitle] != nil ? currentTitle : (titleVOBSets.keys.sorted().first ?? 1)
-            switchToTitleVTSLocked(vts)
-            return [.jumpTitle(currentTitle)]
+            let requested = max(1, title)
+            currentTitle = requested
+            let targetVTS: Int
+            let targetVTSTitle: Int
+            if let entry = titleEntries.first(where: { $0.titleNumber == requested }) {
+                targetVTS = entry.vtsn
+                targetVTSTitle = entry.vtsTitleNumber
+            } else {
+                targetVTS = titleVOBSets[requested] != nil ? requested : (titleVOBSets.keys.sorted().first ?? 1)
+                targetVTSTitle = 1
+            }
+            let (pgcn, pgn) = resolveInitialPGCNLocked(vts: targetVTS, vtsTitle: targetVTSTitle)
+            var out: [DiscNavigationAction] = [.jumpTitle(currentTitle)]
+            out.append(contentsOf: switchToProgramLocked(vts: targetVTS, vtsTitle: targetVTSTitle, pgcn: pgcn, startProgram: pgn, depth: depth))
+            return out
+
         case .jumpVTSTitle(let vts, let title):
-            currentTitle = max(1, title)
             let targetVTS = vts > 0 ? vts : currentVTS
-            switchToTitleVTSLocked(targetVTS)
-            return [.jumpTitle(currentTitle)]
+            let targetVTSTitle = max(1, title)
+            if let entry = titleEntries.first(where: { $0.vtsn == targetVTS && $0.vtsTitleNumber == targetVTSTitle }) {
+                currentTitle = entry.titleNumber
+            } else {
+                currentTitle = targetVTSTitle
+            }
+            let (pgcn, pgn) = resolveInitialPGCNLocked(vts: targetVTS, vtsTitle: targetVTSTitle)
+            var out: [DiscNavigationAction] = [.jumpTitle(currentTitle)]
+            out.append(contentsOf: switchToProgramLocked(vts: targetVTS, vtsTitle: targetVTSTitle, pgcn: pgcn, startProgram: pgn, depth: depth))
+            return out
+
         case .jumpMenu(_, _):
             return openTopMenuLocked() ? [.programChanged] : []
+
         case .linkPGCN(let pgcn):
-            currentPGCN = max(1, pgcn)
+            let targetPGCN = max(1, pgcn)
+            var out: [DiscNavigationAction] = [.programChanged]
+            out.append(contentsOf: switchToProgramLocked(vts: currentVTS, vtsTitle: currentVTSTitle, pgcn: targetPGCN, startProgram: 1, depth: depth))
+            return out
+
+        case .linkChapter(let chapter):
+            let chap = max(1, chapter)
+            if let pttList = vtsIFOs[currentVTS]?.pttSRPT[currentVTSTitle],
+               let ptt = pttList.first(where: { $0.chapter == chap }) {
+                var out: [DiscNavigationAction] = [.programChanged]
+                out.append(contentsOf: switchToProgramLocked(vts: currentVTS, vtsTitle: currentVTSTitle, pgcn: ptt.pgcn, startProgram: ptt.pgn, depth: depth))
+                return out
+            }
             return [.programChanged]
-        case .linkChapter:
-            return [.programChanged]
+
         case .setStreams(let audio, let subtitle):
             var out: [DiscNavigationAction] = []
             if let audio { out.append(.selectAudio(audio)) }
             if let subtitle { out.append(.selectSubtitle(subtitle >= 62 ? nil : subtitle)) }
             return out
+
         case .resume:
-            switchToTitleVTSLocked(currentVTS)
+            _ = switchToProgramLocked(vts: currentVTS, vtsTitle: currentVTSTitle, pgcn: currentPGCN, startProgram: currentProgram, depth: depth, runPreCommands: false)
             return [.programChanged]
+
         case .none:
             return []
         }
     }
 
-    private func switchToTitleVTSLocked(_ vts: Int) {
-        guard let paths = titleVOBSets[vts] ?? titleVOBSets.values.first,
-              let src = try? ConcatSource(paths: paths) else { return }
+    private func switchToProgramLocked(
+        vts: Int,
+        vtsTitle: Int,
+        pgcn: Int,
+        startProgram: Int,
+        depth: Int,
+        runPreCommands: Bool = true
+    ) -> [DiscNavigationAction] {
         currentVTS = vts
+        currentVTSTitle = vtsTitle
+        currentPGCN = pgcn
+        currentProgram = startProgram
+
+        var extraActions: [DiscNavigationAction] = []
+        if runPreCommands, let pgc = vtsIFOs[vts]?.pgcs[pgcn], !pgc.preCommands.isEmpty {
+            let preAction = vm.executeProgram(pgc.preCommands)
+            if preAction != .none {
+                switch preAction {
+                case .setStreams:
+                    extraActions.append(contentsOf: applyVMActionLocked(preAction, depth: depth + 1))
+                case .jumpTitle, .jumpVTSTitle, .jumpMenu, .linkPGCN, .linkChapter, .resume:
+                    return applyVMActionLocked(preAction, depth: depth + 1)
+                case .none:
+                    break
+                }
+            }
+        }
+
+        guard let src = makeTitleSourceLocked(vts: vts, pgcn: pgcn, startProgram: startProgram) else {
+            return extraActions
+        }
         activeSource = src
+        currentTarget = .title(vts: vts, vtsTitle: vtsTitle, pgcn: pgcn, startProgram: startProgram)
+        streamOffset = 0
         inMenu = false
         overlay.clear()
+        return extraActions
     }
 
     private func renderButtonOverlayLocked() {

@@ -36,8 +36,8 @@ struct ChinaServerTests {
         let keys = KeychainStore(service: "test.freefuse.china.server.\(UUID())")
         defer { try? keys.deleteEverything() }
 
-        let fnosCfg = SourceConfiguration.fnos(URL(string: "http://192.168.1.20:5666")!, username: "alice")
-        let zspaceCfg = SourceConfiguration.zspace(URL(string: "http://192.168.1.30:5055")!, username: "bob")
+        let fnosCfg = SourceConfiguration.fnos(URL(string: "http://192.168.1.20:5666")!, username: "alice", allowInsecureHTTP: true)
+        let zspaceCfg = SourceConfiguration.zspace(URL(string: "http://192.168.1.30:5055")!, username: "bob", allowInsecureHTTP: true)
         #expect(fnosCfg.kind == .fnos && fnosCfg.kind.isMediaServer)
         #expect(zspaceCfg.kind == .zspace && zspaceCfg.kind.isMediaServer)
 
@@ -90,11 +90,12 @@ struct ChinaServerTests {
         }
         defer { session.invalidateAndCancel() }
 
-        let client = FnOSClient(
+        let client = try FnOSClient(
             id: sourceID,
             serverURL: URL(string: "http://nas.local:5666")!,
             username: "alice",
             password: "pw",
+            allowInsecureHTTP: true,
             keychain: keys,
             session: session
         )
@@ -155,11 +156,12 @@ struct ChinaServerTests {
         }
         defer { session.invalidateAndCancel() }
 
-        let client = ZSpaceClient(
+        let client = try ZSpaceClient(
             id: sourceID,
             serverURL: URL(string: "http://zspace.local:5055")!,
             username: "bob",
             password: "pw",
+            allowInsecureHTTP: true,
             keychain: keys,
             session: session
         )
@@ -213,23 +215,28 @@ struct ChinaServerTests {
             }
             return (404, "{}")
         }
-        let fnos = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", keychain: keys, session: fnosSession)
+        let fnos = try FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", allowInsecureHTTP: true, keychain: keys, session: fnosSession)
         let lib = ServerLibraryInfo(id: "lib1", name: "Movies", kind: .movies)
 
         var collected: [ServerItem] = []
         var offset = 0
+        var lastAuthoritative = false
         while true {
             let page = try await fnos.itemsPage(in: lib, offset: offset, limit: 10)
             collected += page.items
-            if page.isComplete { break }
+            if page.isComplete {
+                lastAuthoritative = page.authoritativeComplete
+                break
+            }
             offset = try #require(page.nextOffset)
         }
         fnosSession.invalidateAndCancel()
         #expect(collected.map(\.id) == ["m1", "m2", "m3", "m4", "m5"])
+        #expect(lastAuthoritative == true)
 
         // Unknown envelope must throw decoding error instead of returning [].
         let badEnvelopeSession = ChinaServerStub.session { _ in (200, #"{"code":0,"data":{"unexpected":true}}"#) }
-        let fnosBadEnv = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", session: badEnvelopeSession)
+        let fnosBadEnv = try FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", allowInsecureHTTP: true, session: badEnvelopeSession)
         await #expect(throws: MediaSourceError.self) { _ = try await fnosBadEnv.itemsPage(in: lib, offset: 0, limit: 10) }
         badEnvelopeSession.invalidateAndCancel()
 
@@ -237,7 +244,7 @@ struct ChinaServerTests {
         let badRowSession = ChinaServerStub.session { _ in
             (200, #"{"code":0,"data":{"list":[{"id":"ok","title":"Valid"},{"broken":true}]}}"#)
         }
-        let zspaceBadRow = ZSpaceClient(serverURL: URL(string: "http://zspace.local:5055")!, username: "u", accessToken: "t", session: badRowSession)
+        let zspaceBadRow = try ZSpaceClient(serverURL: URL(string: "http://zspace.local:5055")!, username: "u", accessToken: "t", allowInsecureHTTP: true, session: badRowSession)
         await #expect(throws: MediaSourceError.self) { _ = try await zspaceBadRow.itemsPage(in: lib, offset: 0, limit: 10) }
         badRowSession.invalidateAndCancel()
     }
@@ -268,7 +275,7 @@ struct ChinaServerTests {
         }
         defer { session.invalidateAndCancel() }
 
-        let client = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", password: "pw", accessToken: "stale-tok", keychain: keys, session: session)
+        let client = try FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", password: "pw", accessToken: "stale-tok", allowInsecureHTTP: true, keychain: keys, session: session)
         try await withThrowingTaskGroup(of: [ServerLibraryInfo].self) { group in
             for _ in 0..<5 {
                 group.addTask { try await client.libraries() }
@@ -280,7 +287,7 @@ struct ChinaServerTests {
         #expect(loginCalls.get() == 1)
 
         // HTTP 200 business-auth error code also retries once and succeeds.
-        let bizClient = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", password: "pw", accessToken: "biz-stale", keychain: keys, session: session)
+        let bizClient = try FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", password: "pw", accessToken: "biz-stale", allowInsecureHTTP: true, keychain: keys, session: session)
         let libs = try await bizClient.libraries()
         #expect(libs.count == 1)
         #expect(loginCalls.get() == 2)
@@ -288,7 +295,7 @@ struct ChinaServerTests {
 
     @Test func missingPlayURLThrowsAndM3U8RoutesToHLS() async throws {
         let missingSession = ChinaServerStub.session { _ in (200, #"{"code":0,"data":{}}"#) }
-        let fnosMissing = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", session: missingSession)
+        let fnosMissing = try FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", allowInsecureHTTP: true, session: missingSession)
         let item = ServerItem(id: "m1", kind: .movie, title: "Test")
         await #expect(throws: MediaSourceError.self) { _ = try await fnosMissing.playable(for: item, version: nil) }
         missingSession.invalidateAndCancel()
@@ -296,7 +303,7 @@ struct ChinaServerTests {
         let hlsSession = ChinaServerStub.session { _ in
             (200, #"{"code":0,"data":{"url":"/zspace/api/movie/hls/master.m3u8"}}"#)
         }
-        let zspace = ZSpaceClient(serverURL: URL(string: "http://zspace.local:5055")!, username: "u", accessToken: "t", session: hlsSession)
+        let zspace = try ZSpaceClient(serverURL: URL(string: "http://zspace.local:5055")!, username: "u", accessToken: "t", allowInsecureHTTP: true, session: hlsSession)
         let playbackSession = try await zspace.negotiatePlayback(for: item, version: nil, options: .init())
         hlsSession.invalidateAndCancel()
         #expect(playbackSession.streamKind == .hls)
@@ -316,18 +323,201 @@ struct ChinaServerTests {
         let badFrag = SourceConfiguration.zspace(URL(string: "https://zspace.local:5055/#frag")!, username: "bob")
         await #expect(throws: MediaSourceError.self) { try await registry.add(badFrag, password: "pw") }
 
-        // Public plaintext HTTP rejected by client validation.
-        let publicHTTP = FnOSClient(serverURL: URL(string: "http://public.example.com:5666")!, username: "alice", password: "pw")
-        await #expect(throws: MediaSourceError.self) { try await publicHTTP.authenticate() }
+        // Plaintext HTTP rejected unless explicitly authorized AND private/loopback.
+        #expect(throws: MediaSourceError.self) {
+            _ = try FnOSClient(serverURL: URL(string: "http://public.example.com:5666")!, username: "alice", password: "pw", allowInsecureHTTP: true)
+        }
+        #expect(throws: MediaSourceError.self) {
+            _ = try FnOSClient(serverURL: URL(string: "http://192.168.1.20:5666")!, username: "alice", password: "pw")
+        }
+        #expect(throws: MediaSourceError.self) {
+            _ = try ZSpaceClient(serverURL: URL(string: "http://127.0.0.1:5055")!, username: "bob", password: "pw")
+        }
+        let unapprovedLocal = SourceConfiguration.fnos(URL(string: "http://192.168.1.20:5666")!, username: "alice")
+        await #expect(throws: MediaSourceError.self) { try await registry.add(unapprovedLocal, password: "pw") }
 
-        // Origin change clears old Keychain .session.
+        // Origin / account / password change via update or same-UUID add increments revision and clears .session.
         var cfg = SourceConfiguration.fnos(URL(string: "https://nas.local:5666")!, username: "alice")
         try await registry.add(cfg, password: "pw")
-        try keys.setSession(KeychainStore.ServerSession(token: "old-session", userID: "u1"), for: cfg.id)
+        let rev1 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
+        try keys.setSession(KeychainStore.ServerSession(token: "old-session", userID: "u1", origin: "https://nas.local:5666", username: "alice", configRevision: rev1), for: cfg.id)
         #expect(try keys.session(for: cfg.id)?.token == "old-session")
 
         cfg.url = URL(string: "https://nas.local:5667")!
         try await registry.update(cfg)
+        let rev2 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
+        #expect(rev2 > rev1)
         #expect(try keys.session(for: cfg.id) == nil)
+
+        // Same-UUID add with account change increments revision and clears .session.
+        try keys.setSession(KeychainStore.ServerSession(token: "rev2-session", userID: "u1", origin: "https://nas.local:5667", username: "alice", configRevision: rev2), for: cfg.id)
+        cfg.username = "bob"
+        try await registry.add(cfg, password: "pw2")
+        let rev3 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
+        #expect(rev3 > rev2)
+        #expect(try keys.session(for: cfg.id) == nil)
+    }
+
+    @Test func sessionBindingRejectsMismatchedOriginOrAccountAndStaleWriteback() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "test.freefuse.nas.binding.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        let sourceID = UUID()
+        // Stored session bound to different origin or username must NOT be loaded.
+        try keys.setSession(
+            KeychainStore.ServerSession(token: "wrong-origin-tok", userID: "u1", origin: "https://other.local:5666", username: "alice", configRevision: 1),
+            for: sourceID
+        )
+        let c1 = try FnOSClient(id: sourceID, serverURL: URL(string: "https://nas.local:5666")!, username: "alice", password: "pw", configRevision: 1, keychain: keys)
+        #expect(await c1.accessToken == nil)
+
+        try keys.setSession(
+            KeychainStore.ServerSession(token: "wrong-user-tok", userID: "u1", origin: "https://nas.local:5666", username: "mallory", configRevision: 1),
+            for: sourceID
+        )
+        let c2 = try ZSpaceClient(id: sourceID, serverURL: URL(string: "https://nas.local:5666")!, username: "alice", password: "pw", configRevision: 1, keychain: keys)
+        #expect(await c2.accessToken == nil)
+
+        // Stale client async login writeback is rejected after registry advances revision.
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        var cfg = SourceConfiguration.fnos(URL(string: "https://nas.local:5666")!, username: "alice")
+        try await registry.add(cfg, password: "pw1")
+        let rev1 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
+
+        let session = ChinaServerStub.session { req in
+            if req.url!.path == "/v/api/v1/login" {
+                return (200, #"{"code":0,"data":{"token":"stale-login-tok","uid":"u1"}}"#)
+            }
+            return (404, "{}")
+        }
+        defer { session.invalidateAndCancel() }
+        let staleClient = try FnOSClient(
+            id: cfg.id,
+            serverURL: URL(string: "https://nas.local:5666")!,
+            username: "alice",
+            password: "pw1",
+            configRevision: rev1,
+            keychain: keys,
+            session: session
+        )
+        // Advance revision via password update before staleClient writes back.
+        cfg.url = URL(string: "https://nas.local:5668")!
+        try await registry.update(cfg, password: "pw2")
+
+        await #expect(throws: MediaSourceError.self) {
+            try await staleClient.login()
+        }
+        #expect(try keys.session(for: cfg.id) == nil)
+    }
+
+    @Test func shortPageWithoutTotalOrHasMoreIsNonAuthoritativeAndStrictSublistsThrow() async throws {
+        let seenPages = Locked<[Int]>([])
+        let pagingSession = ChinaServerStub.session { req in
+            let bodyData: Data? = req.httpBody ?? req.httpBodyStream.map { stream in
+                stream.open(); defer { stream.close() }
+                var data = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buf, maxLength: buf.count)
+                    if n <= 0 { break }
+                    data.append(buf, count: n)
+                }
+                return data
+            }
+            let body = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let page = body["page"] as? Int ?? 1
+            seenPages.update { $0.append(page) }
+            switch page {
+            case 1:
+                // Short page (2 items < limit 10), NO total and NO has_more.
+                return (200, #"{"code":0,"data":{"list":[{"guid":"m1","title":"M1","type":"movie"},{"guid":"m2","title":"M2","type":"movie"}]}}"#)
+            case 2:
+                // Even shorter page (1 item), still NO total / NO has_more.
+                return (200, #"{"code":0,"data":{"list":[{"guid":"m3","title":"M3","type":"movie"}]}}"#)
+            default:
+                return (200, #"{"code":0,"data":{"list":[]}}"#)
+            }
+        }
+        let fnos = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: pagingSession)
+        let lib = ServerLibraryInfo(id: "lib1", name: "Movies", kind: .movies)
+        let p1 = try await fnos.itemsPage(in: lib, offset: 0, limit: 10)
+        #expect(!p1.isComplete && !p1.authoritativeComplete && p1.nextOffset == 1)
+        let p2 = try await fnos.itemsPage(in: lib, offset: p1.nextOffset!, limit: 10)
+        #expect(!p2.isComplete && !p2.authoritativeComplete && p2.nextOffset == 2)
+        let p3 = try await fnos.itemsPage(in: lib, offset: p2.nextOffset!, limit: 10)
+        #expect(p3.isComplete && !p3.authoritativeComplete && p3.items.isEmpty)
+        #expect(seenPages.get() == [1, 2, 3])
+        pagingSession.invalidateAndCancel()
+
+        // Malformed season, episode, and version rows must throw decoding errors instead of silently dropping.
+        let badSeasonSession = ChinaServerStub.session { _ in (200, #"{"code":0,"data":[{"guid":"s1","title":"S1"},{"bad":1}]}"#) }
+        let fnosBadSeason = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: badSeasonSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await fnosBadSeason.seasons(ofShow: "show1") }
+        badSeasonSession.invalidateAndCancel()
+
+        let badEpisodeSession = ChinaServerStub.session { _ in (200, #"{"code":0,"data":[{"id":"e1","title":"E1"},{"bad":1}]}"#) }
+        let zspaceBadEp = try ZSpaceClient(serverURL: URL(string: "https://zspace.local:5055")!, username: "u", accessToken: "t", session: badEpisodeSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await zspaceBadEp.episodes(ofShow: "show1", season: nil) }
+        badEpisodeSession.invalidateAndCancel()
+
+        let badVersionSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"guid":"m1","title":"M1","type":"movie","media_list":[{"guid":"v1"},{"no_id":true}]}}"#)
+        }
+        let fnosBadVer = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: badVersionSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await fnosBadVer.item(id: "m1") }
+        badVersionSession.invalidateAndCancel()
+    }
+
+    @Test func first403RefreshesLinkRefresherReloginsAndErrorsSanitizeSecrets() async throws {
+        let loginCount = Locked(0)
+        let session = ChinaServerStub.session { req in
+            let path = req.url!.path
+            if path == "/zspace/api/login" {
+                let n = loginCount.update { $0 += 1; return $0 }
+                return (200, #"{"code":0,"data":{"token":"tok-\#(n)","userId":"u1"}}"#)
+            }
+            if path == "/zspace/api/movie/libraries" {
+                if req.value(forHTTPHeaderField: "X-ZSpace-Token") == "expired-403" {
+                    return (403, #"{"code":403}"#)
+                }
+                return (200, #"{"code":0,"data":[{"id":"l1","name":"Movies","type":"movies"}]}"#)
+            }
+            if path == "/zspace/api/movie/play" {
+                let tok = req.value(forHTTPHeaderField: "X-ZSpace-Token") ?? ""
+                return (200, #"{"code":0,"data":{"url":"/zspace/api/movie/stream/\#(tok)"}}"#)
+            }
+            if path == "/zspace/api/movie/detail" {
+                return (500, #"{"error":"failed with Bearer super-secret-jwt and token=abc12345"}"#)
+            }
+            return (404, "{}")
+        }
+        defer { session.invalidateAndCancel() }
+
+        let client = try ZSpaceClient(serverURL: URL(string: "https://zspace.local:5055")!, username: "bob", password: "pw", accessToken: "expired-403", session: session)
+        // First 403 triggers fresh login and succeeds.
+        let libs = try await client.libraries()
+        #expect(libs.count == 1)
+        #expect(loginCount.get() == 1)
+
+        // linkRefresher invalidates old token, logs in again, and returns headers with new token.
+        let item = ServerItem(id: "m1", kind: .movie, title: "Movie")
+        let playable = try await client.playable(for: item, version: nil)
+        #expect(playable.headers["X-ZSpace-Token"] == "tok-1")
+        let refreshed = try await #require(playable.linkRefresher).refresh()
+        #expect(loginCount.get() == 2)
+        #expect(refreshed.headers["X-ZSpace-Token"] == "tok-2")
+        #expect(refreshed.url.lastPathComponent == "tok-2")
+
+        // HTTP error body must redact tokens/secrets.
+        do {
+            _ = try await client.item(id: "m1")
+            Issue.record("Expected HTTP 500 error")
+        } catch MediaSourceError.httpStatus(let code, let body) {
+            #expect(code == 500)
+            #expect(body?.contains("super-secret-jwt") == false)
+            #expect(body?.contains("abc12345") == false)
+            #expect(body?.contains("[REDACTED]") == true)
+        }
     }
 }

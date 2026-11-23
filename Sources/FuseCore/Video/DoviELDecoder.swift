@@ -23,6 +23,16 @@ final class DoviELDecoder {
         set { condition.lock(); _enabled = newValue; condition.broadcast(); condition.unlock() }
     }
 
+    var currentGeneration: Int {
+        condition.lock(); defer { condition.unlock() }
+        return generation
+    }
+
+    var cachedParameterSetCount: Int {
+        condition.lock(); defer { condition.unlock() }
+        return parameterSets.count
+    }
+
     init(blWidth: Int32, blHeight: Int32) {
         self.blWidthFallback = max(1, blWidth / 2)
         self.blHeightFallback = max(1, blHeight / 2)
@@ -36,13 +46,25 @@ final class DoviELDecoder {
         return Data(unit.dropFirst(2))
     }
 
+    /// Resets playback state on seek while preserving parsed VPS/SPS/PPS `parameterSets`
+    /// so EL decoding resumes immediately after seek without waiting for new parameter sets.
     func reset() {
-        invalidate()
         condition.lock()
+        generation += 1
+        let s = session
+        session = nil
+        buffers.removeAll()
+        pendingCount = 0
         disabled = false
+        condition.broadcast()
         condition.unlock()
+        if let s {
+            VTDecompressionSessionWaitForAsynchronousFrames(s)
+            VTDecompressionSessionInvalidate(s)
+        }
     }
 
+    /// Full teardown on stream switch, format change, or close; clears cached `parameterSets`.
     func invalidate() {
         condition.lock()
         generation += 1
@@ -73,22 +95,30 @@ final class DoviELDecoder {
         condition.unlock()
     }
 
-    func submit(elUnits: [Data], pts: Double, duration: Double) {
+    func submit(elUnits: [Data], pts: Double, duration: Double, generation externalGeneration: Int? = nil) {
         guard !elUnits.isEmpty else { return }
         condition.lock()
         let active = _enabled && !disabled
+        if let externalGeneration, externalGeneration > generation {
+            generation = externalGeneration
+            buffers.removeAll { $0.gen != generation }
+        }
         condition.unlock()
         guard active else { return }
 
         var changed = false
+        condition.lock()
         for unit in elUnits {
             if let key = VideoBitstream.parameterSetKey(unit, hevc: true), parameterSets[key] != unit {
                 parameterSets[key] = unit
                 changed = true
             }
         }
-        let requiredTypes = [32, 33, 34]
-        if changed && requiredTypes.allSatisfy({ t in parameterSets.keys.contains { $0 >> 16 == t } }) {
+        let hasAllPS = [32, 33, 34].allSatisfy { t in parameterSets.keys.contains { $0 >> 16 == t } }
+        let needsSession = session == nil || format == nil
+        condition.unlock()
+
+        if (changed || needsSession) && hasAllPS {
             if let next = makeFormatDescription() {
                 if let current = session, VTDecompressionSessionCanAcceptFormatDescription(current, formatDescription: next) {
                     format = next
@@ -131,7 +161,7 @@ final class DoviELDecoder {
               let sample else { return }
 
         condition.lock()
-        let gen = generation
+        let gen = externalGeneration ?? generation
         pendingCount += 1
         condition.unlock()
 
@@ -162,15 +192,18 @@ final class DoviELDecoder {
         }
     }
 
-    func takeMatching(pts: Double, tolerance: Double = 0.004, timeoutMs: Int = 12) -> CVPixelBuffer? {
+    /// Strict `(generation, pts)` pairing: only returns an EL buffer belonging to `expectedGeneration`
+    /// (defaulting to the decoder's current generation) within `tolerance` seconds of `pts`.
+    func takeMatching(pts: Double, generation expectedGeneration: Int? = nil, tolerance: Double = 0.004, timeoutMs: Int = 12) -> CVPixelBuffer? {
         condition.lock()
         defer { condition.unlock() }
         guard _enabled, !disabled else { return nil }
+        let targetGen = expectedGeneration ?? generation
         let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
         while true {
-            // Prune stale buffers well behind the current playback PTS or from old generations
-            buffers.removeAll { $0.gen != generation || $0.pts < pts - 0.5 }
-            if let idx = bestMatchIndex(for: pts, tolerance: tolerance) {
+            // Prune stale buffers well behind the current playback PTS or from older generations
+            buffers.removeAll { $0.gen < targetGen || ($0.gen == targetGen && $0.pts < pts - 0.5) }
+            if let idx = bestMatchIndex(for: pts, generation: targetGen, tolerance: tolerance) {
                 return buffers.remove(at: idx).buffer
             }
             if timeoutMs <= 0 || pendingCount == 0 || Date() >= deadline {
@@ -180,10 +213,18 @@ final class DoviELDecoder {
         }
     }
 
-    private func bestMatchIndex(for pts: Double, tolerance: Double) -> Int? {
+    func storeDecodedBufferForTesting(_ buffer: CVPixelBuffer, pts: Double, generation gen: Int) {
+        condition.lock()
+        buffers.append((pts: pts, gen: gen, buffer: buffer))
+        buffers.sort { $0.pts < $1.pts }
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func bestMatchIndex(for pts: Double, generation targetGen: Int, tolerance: Double) -> Int? {
         var bestIdx: Int?
         var bestDelta = Double.greatestFiniteMagnitude
-        for (idx, entry) in buffers.enumerated() where entry.gen == generation {
+        for (idx, entry) in buffers.enumerated() where entry.gen == targetGen {
             let delta = abs(entry.pts - pts)
             if delta <= tolerance && delta < bestDelta {
                 bestDelta = delta

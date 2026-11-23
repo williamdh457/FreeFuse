@@ -81,12 +81,17 @@ final class DolbyRPUParser {
             return nil
         }
 
-        // L1 (min_pq, max_pq, avg_pq), L2 & L8 trims
+        // L1 (min_pq, max_pq, avg_pq), L2 & L8 trims + L10 target display descriptors
+        struct L10Target {
+            let maxNits: Double
+            let minNits: Double
+            let primaries: ColorPrimaries
+        }
         var l1MinNits = minimum
         var l1AvgNits = 0.0
         var l1MaxNits: Double?
         var trims: [DoviTrimPass] = []
-        var l10Targets: [Int: Double] = [:]
+        var l10Targets: [Int: L10Target] = [:]
 
         func normalizeTrim(_ dict: [String: Any], _ key: String) -> Float {
             guard let n = dict[key] as? NSNumber else { return 0 }
@@ -97,12 +102,28 @@ final class DolbyRPUParser {
             return Float((v - 2048.0) / 2048.0)
         }
 
+        func parsePrimaries(_ value: Any?) -> ColorPrimaries {
+            if let num = value as? NSNumber {
+                return DoviTrimPass.primaries(fromDoviIndex: num.intValue)
+            }
+            if let str = (value as? String)?.uppercased() {
+                if str.contains("2020") { return .bt2020 }
+                if str.contains("709") { return .bt709 }
+                if str.contains("P3") { return .p3 }
+            }
+            return .unknown
+        }
+
         func collectExtBlocks(_ node: Any?) {
             if let dict = node as? [String: Any] {
                 if let l10 = dict["Level10"] as? [String: Any],
                    let idx = (l10["target_display_index"] as? NSNumber)?.intValue,
                    let pq = (l10["target_max_pq"] as? NSNumber)?.doubleValue, pq > 0 {
-                    l10Targets[idx] = ColorMath.pqEOTF(pq / 4095.0)
+                    let maxNits = ColorMath.pqEOTF(pq / 4095.0)
+                    let minPQ = (l10["target_min_pq"] as? NSNumber)?.doubleValue ?? 0
+                    let minNits = minPQ > 0 ? ColorMath.pqEOTF(minPQ / 4095.0) : 0
+                    let primaries = parsePrimaries(l10["target_primary_index"])
+                    l10Targets[idx] = L10Target(maxNits: maxNits, minNits: minNits, primaries: primaries)
                 }
                 for key in dict.keys.sorted() { collectExtBlocks(dict[key]) }
             } else if let arr = node as? [Any] {
@@ -127,6 +148,8 @@ final class DolbyRPUParser {
                     let targetNits = ColorMath.pqEOTF(targetPQ / 4095.0)
                     trims.append(DoviTrimPass(
                         targetPeakNits: targetNits,
+                        targetMinNits: 0,
+                        targetPrimaries: .unknown,
                         level: 2,
                         slope: normalizeTrim(l2, "trim_slope"),
                         offset: normalizeTrim(l2, "trim_offset"),
@@ -138,10 +161,15 @@ final class DolbyRPUParser {
                 }
                 if let l8 = dict["Level8"] as? [String: Any] {
                     let idx = (l8["target_display_index"] as? NSNumber)?.intValue ?? 0
+                    let l10 = l10Targets[idx]
                     let targetNits = (l8["target_max_pq"] as? NSNumber).map { ColorMath.pqEOTF($0.doubleValue / 4095.0) }
-                        ?? l10Targets[idx] ?? l8DefaultNits[idx] ?? 100.0
+                        ?? l10?.maxNits ?? l8DefaultNits[idx] ?? 100.0
+                    let targetMin = l10?.minNits ?? 0
+                    let targetPrimaries = l10?.primaries ?? DoviTrimPass.defaultL8Primaries(forDisplayIndex: idx)
                     trims.append(DoviTrimPass(
                         targetPeakNits: targetNits,
+                        targetMinNits: targetMin,
+                        targetPrimaries: targetPrimaries,
                         level: 8,
                         slope: normalizeTrim(l8, "trim_slope"),
                         offset: normalizeTrim(l8, "trim_offset"),

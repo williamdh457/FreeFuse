@@ -40,25 +40,34 @@ extension FreeFuseBackend {
         var summary = ScanSummary()
         for library in libraries {
             try Task.checkCancellation()
-            var items: [ServerItem] = []; var seen = Set<String>(); var offset = 0; var isComplete = false
+            var items: [ServerItem] = []; var seen = Set<String>(); var offset = 0
+            var isComplete = false
+            var authoritativeComplete = false
+            var sawPartialDuplicatePage = false
             while true {
                 let page = try await server.itemsPage(in: library, offset: offset, limit: 200)
                 if page.items.isEmpty {
                     guard page.isComplete else { throw BackendError.invalidResource }
                     isComplete = true
+                    authoritativeComplete = page.authoritativeComplete
                     break
                 }
                 let fresh = page.items.filter { seen.insert($0.id).inserted }
                 guard !fresh.isEmpty else { throw BackendError.invalidResource } // Server ignored pagination; don't confirm deletion.
+                if fresh.count < page.items.count {
+                    sawPartialDuplicatePage = true
+                }
                 items += fresh
                 if page.isComplete {
                     isComplete = true
+                    authoritativeComplete = page.authoritativeComplete
                     break
                 }
                 guard let next = page.nextOffset, next > offset else { throw BackendError.invalidResource }
                 offset = next
             }
             guard isComplete else { throw BackendError.invalidResource }
+            let canConfirmMissing = authoritativeComplete && !sawPartialDuplicatePage
             var expanded: [ServerItem] = []
             for item in items {
                 try Task.checkCancellation()
@@ -223,14 +232,16 @@ extension FreeFuseBackend {
                         try state.save(db)
                     }
                 }
-                for var file in try MediaFile.filter(Column("sourceID") == sourceID && Column("isMissing") == false).fetchAll(db) where !present.contains(file.id!) {
-                    file.isMissing = true; try file.update(db); result.missing += 1
+                if canConfirmMissing {
+                    for var file in try MediaFile.filter(Column("sourceID") == sourceID && Column("isMissing") == false).fetchAll(db) where !present.contains(file.id!) {
+                        file.isMissing = true; try file.update(db); result.missing += 1
+                    }
+                    // Drop this server's own items left empty by a merge (no files, no episodes with files).
+                    let prefix = "server:\(config.id):%"
+                    try db.execute(sql: "DELETE FROM episode WHERE seriesID IN (SELECT id FROM series WHERE matchKey LIKE ?) AND id NOT IN (SELECT episodeID FROM file_link WHERE episodeID IS NOT NULL)", arguments: [prefix])
+                    try db.execute(sql: "DELETE FROM series WHERE matchKey LIKE ? AND id NOT IN (SELECT seriesID FROM episode)", arguments: [prefix])
+                    try db.execute(sql: "DELETE FROM movie WHERE matchKey LIKE ? AND id NOT IN (SELECT l.movieID FROM file_link l JOIN media_file f ON f.id = l.mediaFileID WHERE l.movieID IS NOT NULL AND f.isMissing = 0)", arguments: [prefix])
                 }
-                // Drop this server's own items left empty by a merge (no files, no episodes with files).
-                let prefix = "server:\(config.id):%"
-                try db.execute(sql: "DELETE FROM episode WHERE seriesID IN (SELECT id FROM series WHERE matchKey LIKE ?) AND id NOT IN (SELECT episodeID FROM file_link WHERE episodeID IS NOT NULL)", arguments: [prefix])
-                try db.execute(sql: "DELETE FROM series WHERE matchKey LIKE ? AND id NOT IN (SELECT seriesID FROM episode)", arguments: [prefix])
-                try db.execute(sql: "DELETE FROM movie WHERE matchKey LIKE ? AND id NOT IN (SELECT l.movieID FROM file_link l JOIN media_file f ON f.id = l.mediaFileID WHERE l.movieID IS NOT NULL AND f.isMissing = 0)", arguments: [prefix])
                 result.filesFound = present.count
                 return result
             }

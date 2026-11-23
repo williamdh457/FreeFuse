@@ -58,12 +58,18 @@ public actor BackendPlaybackSession {
     private var saveTail: Task<Void, Error>?
     private var subtitleFile: URL?
     private var observers: [UUID: AsyncStream<BackendPlaybackSnapshot>.Continuation] = [:]
+    private var discInteractiveMenus: Bool
 
     init(backend: FreeFuseBackend, item: MediaItemRef?, fileID: Int64?, playable: PlayableItem, directBinding: ServerBinding? = nil,
-         negotiated: ServerPlaybackSession? = nil, serverContext: BackendServerPlaybackContext? = nil) {
+         negotiated: ServerPlaybackSession? = nil, serverContext: BackendServerPlaybackContext? = nil, discInteractiveMenus: Bool = false) {
         self.backend = backend; self.item = item; self.fileID = fileID; self.playable = playable; self.directBinding = directBinding
-        self.negotiated = negotiated; self.serverContext = serverContext
+        self.negotiated = negotiated; self.serverContext = serverContext; self.discInteractiveMenus = discInteractiveMenus
         timelineOffset = negotiated?.streamKind == .hls ? (negotiated?.requestedStartTime ?? 0) : 0
+    }
+
+    /// Updates whether interactive Blu-ray/DVD menus are enabled when the engine opens the media.
+    public func setDiscInteractiveMenus(_ enabled: Bool) {
+        discInteractiveMenus = enabled
     }
     deinit {
         loop?.cancel(); cancellation.cancel(); engine.close()
@@ -129,6 +135,7 @@ public actor BackendPlaybackSession {
 
     private func openEngine(autoplay: Bool = false) async throws {
         var request = playable.openRequest(); request.options.cancellationToken = cancellation
+        request.options.discInteractiveMenus = discInteractiveMenus
         var cache = backend.configuration.streamingCache
         if cache.directory == nil { cache.directory = backend.configuration.cacheDirectory.appendingPathComponent("streaming") }
         request.options.streamingCache = cache
@@ -362,7 +369,7 @@ public actor BackendPlaybackSession {
 
 extension FreeFuseBackend {
     public func playbackServer(connectionID: UUID, itemID: String, versionID: String? = nil,
-                               options: ServerPlaybackOptions = .init()) async throws -> BackendPlaybackSession {
+                               options: ServerPlaybackOptions = .init(), discInteractiveMenus: Bool = false) async throws -> BackendPlaybackSession {
         let server = try await server(connectionID: connectionID)
         let item = try await server.item(id: itemID)
         if let versionID, !item.versions.contains(where: { $0.id == versionID }) { throw BackendError.notFound }
@@ -372,7 +379,8 @@ extension FreeFuseBackend {
         let negotiated = try await server.negotiatePlayback(for: item, version: version, options: policy)
         return BackendPlaybackSession(backend: self, item: nil, fileID: nil, playable: negotiated.playable,
             directBinding: ServerBinding(connectionID: connectionID, itemID: itemID, versionID: versionID ?? negotiated.playable.mediaSourceID ?? ""),
-            negotiated: negotiated, serverContext: .init(server: server, item: item, version: version, options: policy))
+            negotiated: negotiated, serverContext: .init(server: server, item: item, version: version, options: policy),
+            discInteractiveMenus: discInteractiveMenus)
     }
 
     func enqueueReport(connection: UUID, event: PlaybackEvent, report: PlaybackReport) async throws {

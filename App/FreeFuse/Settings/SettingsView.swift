@@ -385,7 +385,7 @@ private struct PluginSettings: View {
 
     var body: some View {
         Form {
-            Section("JavaScript 插件（IINA 风格 · JavaScriptCore 沙盒）") {
+            Section("JavaScript 插件（独立进程沙盒 · FreeFusePluginHost）") {
                 HStack {
                     Button("全部重载") { manager.reloadAll(); statusText = "已重载全部插件" }
                     Button("安装插件…") { installPlugin() }
@@ -393,6 +393,9 @@ private struct PluginSettings: View {
                     Spacer()
                     if let statusText { Text(statusText).font(.caption).foregroundStyle(.secondary) }
                 }
+                Text("每个已启用插件运行在独立可强杀的 FreeFusePluginHost 子进程中（500 ms 超时 SIGKILL、DNS-Pinned HTTPS 隔离，截屏需独立授予 screenshot 权限）。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 if manager.plugins.isEmpty {
                     Text("未找到插件").foregroundStyle(.secondary)
                 } else {
@@ -403,11 +406,25 @@ private struct PluginSettings: View {
                                     HStack(spacing: 6) {
                                         Text(item.manifest.name).fontWeight(.semibold)
                                         Text("v\(item.manifest.version)").font(.caption).foregroundStyle(.secondary)
+                                        if item.enabled, let pid = item.helperPID {
+                                            Text("独立进程沙盒 · PID \(pid)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        } else {
+                                            Text("独立进程沙盒 · 未运行")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                     Text(item.manifest.description).font(.caption).foregroundStyle(.secondary)
-                                    if !item.manifest.permissions.isEmpty {
-                                        Text("申请权限：" + item.manifest.permissions.joined(separator: " · "))
+                                    let normalized = item.manifest.normalizedPermissions.sorted()
+                                    if !normalized.isEmpty {
+                                        Text("申请权限：" + normalized.map { "\(PluginManifest.permissionDisplayName($0)) (\($0))" }.joined(separator: " · "))
                                             .font(.caption2).foregroundStyle(.tertiary)
+                                    }
+                                    if normalized.contains("screenshot") {
+                                        Text("包含独立截屏权限（screenshot）：允许插件触发当前会话窗口截屏")
+                                            .font(.caption2).foregroundStyle(.orange)
                                     }
                                     if !item.approved {
                                         Text("需人工授权后方可启用（脚本更新或新增权限会自动撤销旧授权）")

@@ -117,16 +117,39 @@ final class ProcessingTests: XCTestCase {
         XCTAssertEqual(parsed.windows[0].bounds, SIMD4<Float>(0, 0, 1, 1))
         XCTAssertEqual(parsed.windows[1].bounds, SIMD4<Float>(0.5, 0, 1, 1))
 
-        // Safe empty/invalid validation guards
+        // Safe empty/invalid validation guards (cannot bypass validation via init(windows:))
         XCTAssertNil(HDR10PlusMetadata(validatingWindows: []))
-        let emptyMeta = HDR10PlusMetadata(windows: [])
-        XCTAssertEqual(emptyMeta.peak, 1000)
+        XCTAssertNil(HDR10PlusMetadata(windows: []))
+        XCTAssertNil(HDR10PlusMetadata(windows: [HDR10PlusWindow(windowIndex: 0, peak: 1000, kneeX: 0.5, kneeY: 0.5, anchors: [0.8, 0.2])]))
+        XCTAssertNil(HDR10PlusMetadata(windows: [HDR10PlusWindow(windowIndex: 0, peak: -10, kneeX: 0.5, kneeY: 0.5, anchors: [])]))
 
-        // Window 0 missing tone_mapping_flag should not drop valid window 1
+        // Explicit pixel vs normalized coordinate space distinction
+        var smallCoord = AVDynamicHDRPlus(); smallCoord.num_windows = 2
+        smallCoord.params.0.tone_mapping_flag = 1
+        smallCoord.params.0.maxscl = (AVRational(num: 1, den: 10), AVRational(num: 1, den: 10), AVRational(num: 1, den: 10))
+        smallCoord.params.0.knee_point_x = AVRational(num: 1, den: 4); smallCoord.params.0.knee_point_y = AVRational(num: 1, den: 2)
+        smallCoord.params.0.window_upper_left_corner_x = AVRational(num: 0, den: 1)
+        smallCoord.params.0.window_upper_left_corner_y = AVRational(num: 0, den: 1)
+        smallCoord.params.0.window_lower_right_corner_x = AVRational(num: 1, den: 1)
+        smallCoord.params.0.window_lower_right_corner_y = AVRational(num: 1, den: 1)
+        smallCoord.params.1 = smallCoord.params.0
+        smallCoord.params.1.window_upper_left_corner_x = AVRational(num: 0, den: 1)
+        smallCoord.params.1.window_upper_left_corner_y = AVRational(num: 0, den: 1)
+        smallCoord.params.1.window_lower_right_corner_x = AVRational(num: 1, den: 1)
+        smallCoord.params.1.window_lower_right_corner_y = AVRational(num: 1, den: 1)
+        let normParsed = try XCTUnwrap(HDR10PlusMetadata(smallCoord, frameSize: CGSize(width: 100, height: 100), coordinateSpace: .normalized))
+        let pixParsed = try XCTUnwrap(HDR10PlusMetadata(smallCoord, frameSize: CGSize(width: 100, height: 100), coordinateSpace: .pixel))
+        XCTAssertEqual(normParsed.window(at: 1)?.bounds.z ?? 0, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(pixParsed.window(at: 1)?.bounds.z ?? 0, 0.01, accuracy: 1e-5)
+
+        // Window 0 missing tone_mapping_flag should NOT promote window 1 to global window 0
         raw.params.0.tone_mapping_flag = 0
         let win1Only = try XCTUnwrap(HDR10PlusMetadata(raw, frameSize: CGSize(width: 1920, height: 1080)))
+        XCTAssertFalse(win1Only.hasGlobalCurve)
+        XCTAssertNil(win1Only.globalWindow)
         XCTAssertEqual(win1Only.windows.count, 1)
-        XCTAssertEqual(win1Only.windows[0].bounds, SIMD4<Float>(0.5, 0, 1, 1))
+        XCTAssertEqual(win1Only.windows[0].windowIndex, 1)
+        XCTAssertEqual(win1Only.window(at: 1)?.bounds, SIMD4<Float>(0.5, 0, 1, 1))
     }
 
     func testMissingParameterSetsFailWithoutCrashing() {

@@ -264,18 +264,29 @@ private final class RangeTransport: NSObject, URLSessionDataDelegate, @unchecked
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         func port(_ url: URL) -> Int { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80) }
         let origin = self.origin
+        let originScheme = origin.scheme?.lowercased() ?? ""
+        let nextScheme = request.url?.scheme?.lowercased() ?? ""
+        // Never allow HTTPS to downgrade to plaintext HTTP or any non-HTTPS scheme.
+        if originScheme == "https", nextScheme != "https" {
+            operation(task)?.fail(HTTPSourceError.status(response.statusCode))
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
         if allowCrossOrigin, let next = request.url, next.user == nil, next.password == nil,
-           ["http", "https"].contains(next.scheme?.lowercased() ?? "") {
-            // CDN hand-off: never forward bearer tokens / cookies to a different host.
+           ["http", "https"].contains(nextScheme) {
+            // CDN hand-off: never forward bearer tokens / cookies across different (scheme, host, port).
             var forwarded = request
-            if next.host?.lowercased() != origin.host?.lowercased() || port(next) != port(origin) {
-                forwarded.setValue(nil, forHTTPHeaderField: "Authorization"); forwarded.setValue(nil, forHTTPHeaderField: "Cookie")
+            if nextScheme != originScheme || next.host?.lowercased() != origin.host?.lowercased() || port(next) != port(origin) {
+                forwarded.setValue(nil, forHTTPHeaderField: "Authorization")
+                forwarded.setValue(nil, forHTTPHeaderField: "Cookie")
             }
-            completionHandler(forwarded); return
+            completionHandler(forwarded)
+            return
         }
         let allowed = request.url.map {
             $0.user == nil && $0.password == nil && $0.host?.lowercased() == origin.host?.lowercased()
-                && $0.scheme?.lowercased() == origin.scheme?.lowercased() && port($0) == port(origin)
+                && $0.scheme?.lowercased() == originScheme && port($0) == port(origin)
         } ?? false
         if !allowed { operation(task)?.fail(HTTPSourceError.status(response.statusCode)) }
         completionHandler(allowed ? request : nil)

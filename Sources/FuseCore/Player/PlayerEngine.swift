@@ -100,6 +100,19 @@ public final class PlayerEngine: @unchecked Sendable {
     private let controlKey = DispatchSpecificKey<Bool>()
     private let stateLock = NSLock()
     private var _state: PlayerState = .idle
+    private var _lastFrameFELApplied = false
+    /// True only when the most recently rendered Metal frame actually completed P7 FEL EL decode + NLQ reconstruction.
+    public var lastFrameFELApplied: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lastFrameFELApplied
+    }
+    public func setLastFrameFELApplied(_ applied: Bool) {
+        stateLock.lock()
+        _lastFrameFELApplied = applied
+        stateLock.unlock()
+    }
+    private var lastOpenRequest: OpenRequest?
     private var wantsPlay = true
     private var seekGeneration = 0
     private var bufferReloads = 0
@@ -157,6 +170,7 @@ public final class PlayerEngine: @unchecked Sendable {
 
     private func _open(_ req: OpenRequest) throws {
         close()
+        lastOpenRequest = req
         decoderPreference = req.hardwareDecoding ? req.decoderPreference : .software; fallbackReason = nil
         compressedAudioRejected = false
         audioRecoveryWindow = (ProcessInfo.processInfo.systemUptime, 0)
@@ -185,7 +199,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 let st = d.info.streams[Int(v)]
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || menu != nil || req.requiresVideoComposition || postProcessActive || renderSettings.requiresMetalComposition,
+                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || menu != nil || req.requiresVideoComposition || postProcessActive || renderSettings.requiresMetalComposition || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
                     interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
@@ -290,8 +304,8 @@ public final class PlayerEngine: @unchecked Sendable {
         videoDecoder?.stop(); audioDecoder?.stop(); passthrough?.stop(); passthrough = nil
         clock.pause(); audioOutput?.flush(serial: 0)
         presenter.attach(nil)
-        videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
-        stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; stateLock.unlock()
+        videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil; lastOpenRequest = nil
+        stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; _lastFrameFELApplied = false; stateLock.unlock()
         tracks = PlayerTracks()
         setState(.idle)
     }
@@ -564,7 +578,11 @@ public final class PlayerEngine: @unchecked Sendable {
         case .selectSubtitle(let streamIndex):
             try? attachSubtitle(streamIndex.map { .embedded($0) }, refresh: true)
         case .programChanged, .jumpTitle:
-            // Reset decoders, flush queues, and seek/re-sync demuxer on interactive program switch
+            if let menu = discMenu as? (any DiscMenuController & ByteSource) {
+                rebuildForDiscProgramSwitch(menu: menu)
+                return
+            }
+            // Fallback for non-ByteSource menu controllers
             let wasPlaying = wantsPlay
             clock.pause()
             seekGeneration += 1
@@ -582,12 +600,94 @@ public final class PlayerEngine: @unchecked Sendable {
         }
     }
 
+    private func rebuildForDiscProgramSwitch(menu: any DiscMenuController & ByteSource) {
+        let wasPlaying = wantsPlay
+        let req = lastOpenRequest
+        audioRecoveryEpoch += 1; audioRecoveryWork?.cancel(); audioRecoveryWork = nil; audioNeedsReconfiguration = false
+        seekGeneration += 1
+        let gen = seekGeneration
+        isSeeking = false; bufferReloads = 0
+        audioDemuxer?.stop(); audioDemuxer = nil; externalAudioURL = nil
+        subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil
+        secondarySubtitles.track?.close(); secondarySubtitles.track = nil; secondarySubtitleSource = nil
+        audioOutput?.detach()
+        systemVideo?.stop(); systemVideo = nil
+        demuxer?.stop()
+        videoDecoder?.stop(); audioDecoder?.stop(); passthrough?.stop(); passthrough = nil
+        clock.pause(); audioOutput?.flush(serial: 0)
+        presenter.attach(nil); presenter.reset()
+        videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
+        tracks = PlayerTracks()
+        setLastFrameFELApplied(false)
+        setState(.buffering)
+
+        // Prepare the retained disc menu source AFTER stopping the old demuxer so cancellation
+        // is cleared, the new PGC/Title/Menu slice is built, and stream offset resets to 0.
+        menu.prepareForProgramSwitch()
+
+        do {
+            var opts = req?.options ?? OpenOptions()
+            opts.source = menu
+            opts.discInteractiveMenus = true
+            if opts.formatHint == nil {
+                if menu is BlurayMenuSource { opts.formatHint = "mpegts" }
+                else if menu is DVDMenuSource { opts.formatHint = "mpeg" }
+            }
+            let d = try Demuxer(url: req?.url ?? "", options: opts)
+            demuxer = d; info = d.info
+            let activeMenu = d.discMenu ?? menu
+            stateLock.lock(); _discMenu = activeMenu; stateLock.unlock()
+            activeMenu.onProgramChange = { [weak self] action in
+                self?.control.async { [weak self] in
+                    self?.handleDiscProgramChange(action)
+                }
+            }
+            let ctx = d.ctx!
+            let v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+            var a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v >= 0 ? v : -1, nil, 0)
+            if let langs = req?.preferredAudioLanguages,
+               let lang = preferredAudio(d.info, langs) { a = Int32(lang) }
+            if v >= 0, !(d.info.streams[Int(v)].isAttachedPic) {
+                tracks.video = Int(v)
+                let st = d.info.streams[Int(v)]
+                let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
+                    output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
+                    needsComposition: true,
+                    interlaced: st.isInterlaced,
+                    rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
+                videoRouteReason = route.reason
+                let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req?.hardwareDecoding ?? true, preference: decoderPreference)
+                vd.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
+                videoDecoder = vd; presenter.attach(vd.output)
+            }
+            if a >= 0 { try startAudio(Int(a)) }
+            if let v = tracks.video {
+                let st = d.info.streams[v]
+                let rot = st.clockwiseRotation
+                let sz = (rot == 90 || rot == 270)
+                    ? CGSize(width: st.height, height: st.width)
+                    : CGSize(width: st.width, height: st.height)
+                subtitles.storageSize = sz
+                secondarySubtitles.storageSize = sz
+                danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
+            }
+            clock.setTime(0, running: false)
+            wantsPlay = wasPlaying
+            videoDecoder?.start(); systemVideo?.start()
+            audioDecoder?.start(); passthrough?.start()
+            d.start()
+            prerollThenStart(at: 0, generation: gen)
+        } catch {
+            fail(error)
+        }
+    }
+
     private func reconsiderVideoRoute() {
         guard let demuxer, let index = tracks.video else { return }
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || postProcessActive || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || discMenu != nil || renderSettings.requiresMetalComposition,
+            needsComposition: requiresComposition || postProcessActive || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || discMenu != nil || renderSettings.requiresMetalComposition || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
             interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
@@ -833,9 +933,13 @@ public final class PlayerEngine: @unchecked Sendable {
             s.hdr = presenter.current?.color.hdrLabel ?? st.color.hdrLabel
             if systemVideo != nil { s.hdrOutputStatus = "original-metadata-submitted; display-output-unverified" }
             else if st.color.dolbyVision?.profile == 7 {
-                s.hdrOutputStatus = (presenter.current?.elPixelBuffer != nil && renderSettings.dolbyVisionFEL)
-                    ? "Metal-DV-P7-FEL-12bit-reconstruction"
-                    : "Metal-DV-P7-MEL-or-RPU"
+                if !renderSettings.dolbyVisionEnabled {
+                    s.hdrOutputStatus = "Metal-DV-disabled"
+                } else if lastFrameFELApplied && renderSettings.dolbyVisionFEL {
+                    s.hdrOutputStatus = "Metal-DV-P7-FEL-reconstructed"
+                } else {
+                    s.hdrOutputStatus = "Metal-DV-P7-BL+RPU"
+                }
             }
             else if st.color.dolbyVision != nil { s.hdrOutputStatus = renderSettings.hdrEnabled ? "Metal-DV-reconstruction-and-tone-mapping" : "Metal-DV-reconstruction-to-SDR" }
             else { s.hdrOutputStatus = st.color.isHDR && !renderSettings.hdrEnabled ? "Metal-HDR-to-SDR" : "Metal-color-managed" }

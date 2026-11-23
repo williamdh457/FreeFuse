@@ -72,7 +72,9 @@ public final class Demuxer: @unchecked Sendable {
             let path = url.hasPrefix("file://") ? (URL(string: url)?.path ?? url) : url
             switch DiscDetector.detect(path) {
             case .bluray(let path)?:
-                if options.discInteractiveMenus, let menuSource = try? BlurayMenuSource(path: path), menuSource.hasInteractiveMenus {
+                if options.discInteractiveMenus,
+                   let menuSource = try? BlurayMenuSource(path: path, cancellationToken: options.cancellationToken),
+                   menuSource.hasInteractiveMenus {
                     options.source = menuSource; options.formatHint = "mpegts"
                     self.discMenu = menuSource
                 } else {
@@ -91,6 +93,15 @@ public final class Demuxer: @unchecked Sendable {
                 let source = try DiscImageSource(path: path, cancellation: options.cancellationToken)
                 options.source = source; options.formatHint = source.formatHint; discChapters = source.chapters
             case nil: break
+            }
+        }
+        // Recognise an already-open interactive disc menu source passed via options.source
+        // without re-opening the disc handle (used when rebuilding Demuxer on program switch).
+        if self.discMenu == nil, let menu = options.source as? DiscMenuController {
+            self.discMenu = menu
+            if options.formatHint == nil {
+                if menu is BlurayMenuSource { options.formatHint = "mpegts" }
+                else if menu is DVDMenuSource { options.formatHint = "mpeg" }
             }
         }
         var fmt: UnsafeMutablePointer<AVFormatContext>? = avformat_alloc_context()
@@ -196,10 +207,14 @@ public final class Demuxer: @unchecked Sendable {
     }
 
     public func stop() {
-        lock.lock(); stopFlag = true; interruptFlag = true; lock.broadcast(); lock.unlock()
-        input?.close()
-        directInput?.close()
-        nestedInput?.cancel()
+        lock.lock()
+        let alreadyStopped = stopFlag
+        stopFlag = true; interruptFlag = true; lock.broadcast(); lock.unlock()
+        if !alreadyStopped {
+            input?.close()
+            directInput?.close()
+            nestedInput?.cancel()
+        }
         lock.lock(); let activeQueues = Array(queues.values); lock.unlock()
         activeQueues.forEach { $0.abort() }
         while let t = thread, t.isExecuting { usleep(1000) }
@@ -220,7 +235,12 @@ public final class Demuxer: @unchecked Sendable {
         let bytes = qs.reduce(0) { $0 + $1.bytes }
         if bytes > maxBufferBytes { return true }
         // full when every audio/video queue has enough buffered (subtitle queues are sparse)
-        let av = queues.filter { info.streams[$0.key].type == .video || info.streams[$0.key].type == .audio }.map(\.value)
+        let streams = info.streams
+        let av = queues.filter {
+            guard streams.indices.contains($0.key) else { return false }
+            let t = streams[$0.key].type
+            return t == .video || t == .audio
+        }.map(\.value)
         return !av.isEmpty && av.allSatisfy { $0.bufferedSeconds >= maxBufferSeconds || $0.count > 2000 }
     }
 
@@ -277,13 +297,30 @@ public final class Demuxer: @unchecked Sendable {
     private var resyncStep = 0.5
     private var lastPacketPosition: Int64 = -1
 
+    private func refreshInfoIfNeeded() {
+        guard let ctx else { return }
+        let currentCount = Int(ctx.pointee.nb_streams)
+        guard currentCount != info.streams.count else { return }
+        let existingChapters = info.chapters
+        var updated = Demuxer.buildInfo(ctx, url: url)
+        if updated.chapters.isEmpty && !existingChapters.isEmpty {
+            updated.chapters = existingChapters
+        }
+        info = updated
+    }
+
     private func noteReadPosition(_ pkt: UnsafeMutablePointer<AVPacket>) {
         let index = Int(pkt.pointee.stream_index)
+        guard index >= 0 else { return }
+        if index >= info.streams.count {
+            refreshInfoIfNeeded()
+        }
+        guard index < info.streams.count, let ctx, index < Int(ctx.pointee.nb_streams) else { return }
         let type = info.streams[index].type
         guard type == .video || type == .audio else { return }
         let raw = pkt.pointee.pts != AV_NOPTS ? pkt.pointee.pts : pkt.pointee.dts
         guard raw != AV_NOPTS else { return }
-        let start = ctx!.pointee.start_time == AV_NOPTS ? 0 : Double(ctx!.pointee.start_time) / Double(AV_TIME_BASE)
+        let start = ctx.pointee.start_time == AV_NOPTS ? 0 : Double(ctx.pointee.start_time) / Double(AV_TIME_BASE)
         let time = Double(raw) * av_q2d(stream(index).pointee.time_base) - start
         if time > lastReadTime { lastReadTime = time; resyncStep = 0.5 }
         if pkt.pointee.pos > lastPacketPosition { lastPacketPosition = pkt.pointee.pos }
@@ -332,8 +369,9 @@ public final class Demuxer: @unchecked Sendable {
             let ts = Int64(max(0, value) * Double(AV_TIME_BASE)) + startTime
             if avformat_seek_file(ctx, -1, Int64.min, ts, ts, 0) < 0 { av_seek_frame(ctx, -1, ts, AVSEEK_FLAG_BACKWARD) }
         }
-        let video = qs.keys.first { info.streams[$0].type == .video }
-        let subtitles = Set(qs.keys.filter { info.streams[$0].type == .subtitle })
+        let streams = info.streams
+        let video = qs.keys.first { streams.indices.contains($0) && streams[$0].type == .video }
+        let subtitles = Set(qs.keys.filter { streams.indices.contains($0) && streams[$0].type == .subtitle })
         guard let video else { seek(target - 0.05); return [] }
 
         /// Reads until the first video packet (keyframe only when `requireKey`); earlier non-video packets are kept.
@@ -584,6 +622,17 @@ private final class DirectSequentialInput: @unchecked Sendable {
         stopped = true
         lock.unlock()
         source.cancel()
+    }
+
+    func reset() {
+        lock.lock()
+        position = 0
+        stopped = false
+        lastError = nil
+        lock.unlock()
+        if let avio {
+            avio_flush(avio)
+        }
     }
 
     private func avRead(_ buffer: UnsafeMutablePointer<UInt8>, _ size: Int) -> Int32 {

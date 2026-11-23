@@ -344,14 +344,14 @@ struct ShareForm: View {
                         throw FormError("使用明文 HTTP 连接前，请先开启“允许局域网明文 HTTP 连接”")
                     }
                     guard !username.isEmpty else { throw FormError("请填写用户名") }
-                    config = .fnos(u, username: username, name: displayName)
+                    config = .fnos(u, username: username, name: displayName, allowInsecureHTTP: allowInsecureHTTP)
                 case .zspace:
                     guard let u = normalizedURL() else { throw FormError("地址无效") }
                     if u.scheme?.lowercased() == "http" && !allowInsecureHTTP {
                         throw FormError("使用明文 HTTP 连接前，请先开启“允许局域网明文 HTTP 连接”")
                     }
                     guard !username.isEmpty else { throw FormError("请填写用户名") }
-                    config = .zspace(u, username: username, name: displayName)
+                    config = .zspace(u, username: username, name: displayName, allowInsecureHTTP: allowInsecureHTTP)
                 case .plex:
                     guard let u = normalizedURL() else { throw FormError("地址无效") }
                     config = .plex(u, name: displayName); pw = nil; tk = token.isEmpty ? nil : token

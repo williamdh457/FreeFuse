@@ -34,9 +34,13 @@ struct DoviHDR10ExtUniforms {
     float4 hdr10pWin1Bounds;
     float4 hdr10pWin1Knee;
     float4 hdr10pWin1Anchors[4];
+    float4 hdr10pWin1Ellipse;
+    float4 hdr10pWin1EllipseRot;
     float4 hdr10pWin2Bounds;
     float4 hdr10pWin2Knee;
     float4 hdr10pWin2Anchors[4];
+    float4 hdr10pWin2Ellipse;
+    float4 hdr10pWin2EllipseRot;
 };
 
 struct VSOut { float4 pos [[position]]; float2 uv; };
@@ -147,14 +151,25 @@ inline float tonemap_bezier(float nits, float srcPeak, float dstPeak, float4 kne
     return dstPeak * (ky + (1.0 - ky) * p[0]);
 }
 
-inline float window_blend(float2 uv, float4 b) {
+inline float window_blend(float2 uv, float4 b, float4 ellipse, float4 ellipseRot) {
     if (uv.x < b.x || uv.x > b.z || uv.y < b.y || uv.y > b.w) return 0.0;
     float edge = 0.02;
     float wx0 = (b.x <= 1e-4) ? 1.0 : smoothstep(b.x, b.x + edge, uv.x);
     float wx1 = (b.z >= 1.0 - 1e-4) ? 1.0 : smoothstep(b.z, b.z - edge, uv.x);
     float wy0 = (b.y <= 1e-4) ? 1.0 : smoothstep(b.y, b.y + edge, uv.y);
     float wy1 = (b.w >= 1.0 - 1e-4) ? 1.0 : smoothstep(b.w, b.w - edge, uv.y);
-    return wx0 * wx1 * wy0 * wy1;
+    float rectW = wx0 * wx1 * wy0 * wy1;
+    if (ellipse.z > 1e-5 && ellipse.w > 1e-5) {
+        float2 d = uv - ellipse.xy;
+        float rx = d.x * ellipseRot.x + d.y * ellipseRot.y;
+        float ry = -d.x * ellipseRot.y + d.y * ellipseRot.x;
+        float dist = length(float2(rx / ellipse.z, ry / ellipse.w));
+        if (dist >= 1.0) return 0.0;
+        float inner = clamp(ellipseRot.z, 0.0, 0.99);
+        float ellW = (dist <= inner) ? 1.0 : smoothstep(1.0, inner, dist);
+        return rectW * ellW;
+    }
+    return rectW;
 }
 
 inline float tonemap1(float nits, constant Uniforms &u) {
@@ -182,9 +197,9 @@ inline float2 tonemap1_ext_sat(float nits, constant Uniforms &u, constant DoviHD
     float blendMapped = m0;
     float blendSat = sat0;
 
-    if (ext.hdr10pMeta.x > 1.5 && kTonemap != 0) {
+    if (kTonemap != 0) {
         if (ext.hdr10pWin1Knee.x > 0.0) {
-            float w1 = window_blend(uv, ext.hdr10pWin1Bounds);
+            float w1 = window_blend(uv, ext.hdr10pWin1Bounds, ext.hdr10pWin1Ellipse, ext.hdr10pWin1EllipseRot);
             if (w1 > 0.0) {
                 float p1 = ext.hdr10pWinPeaks.y > 0.0 ? ext.hdr10pWinPeaks.y : u.p0.y;
                 float m1 = tonemap_bezier(nits, p1, u.p0.w, ext.hdr10pWin1Knee, ext.hdr10pWin1Anchors);
@@ -204,8 +219,8 @@ inline float2 tonemap1_ext_sat(float nits, constant Uniforms &u, constant DoviHD
                 }
             }
         }
-        if (ext.hdr10pMeta.x > 2.5 && ext.hdr10pWin2Knee.x > 0.0) {
-            float w2 = window_blend(uv, ext.hdr10pWin2Bounds);
+        if (ext.hdr10pWin2Knee.x > 0.0) {
+            float w2 = window_blend(uv, ext.hdr10pWin2Bounds, ext.hdr10pWin2Ellipse, ext.hdr10pWin2EllipseRot);
             if (w2 > 0.0) {
                 float p2 = ext.hdr10pWinPeaks.z > 0.0 ? ext.hdr10pWinPeaks.z : u.p0.y;
                 float m2 = tonemap_bezier(nits, p2, u.p0.w, ext.hdr10pWin2Knee, ext.hdr10pWin2Anchors);
@@ -237,7 +252,8 @@ constant float3x3 RGB2020_FROM_LMS = float3x3(float3(3.4366066943, -0.7913295556
 inline float3 pq_oetf3(float3 nits) { return float3(pq_oetf1(nits.x), pq_oetf1(nits.y), pq_oetf1(nits.z)); }
 
 inline float3 tonemap(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {   // rgb: linear BT.2020 nits
-    if ((u.p0.y <= u.p0.w && u.hdrKnee.w < 0.5) || kTonemap == 0) return min(rgb, u.p0.w);
+    bool hasHDR10Plus = (u.hdrKnee.w > 0.5) || (ext.hdr10pWin1Knee.x > 0.0) || (ext.hdr10pWin2Knee.x > 0.0);
+    if ((u.p0.y <= u.p0.w && !hasHDR10Plus) || kTonemap == 0) return min(rgb, u.p0.w);
     float3 lmsP = pq_oetf3(max(LMS_FROM_2020 * rgb, 0.0));
     float I = 0.5 * (lmsP.x + lmsP.y);
     float ct = dot(lmsP, float3(6610.0, -13613.0, 7003.0)) / 4096.0;
@@ -252,6 +268,13 @@ inline float3 tonemap(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUni
     return RGB2020_FROM_LMS * pq_eotf(lmsP2);
 }
 
+inline float pivoted_scurve(float v, float pivot) {
+    float p = clamp(pivot, 0.05, 0.95);
+    float u = (v < p) ? (0.5 * (v / p)) : (0.5 + 0.5 * ((v - p) / (1.0 - p)));
+    float s = u * u * (3.0 - 2.0 * u);
+    return (s < 0.5) ? (s * 2.0 * p) : (p + (s - 0.5) * 2.0 * (1.0 - p));
+}
+
 inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, float dstPeak) {
     if (ext.trim0.x < 0.5) return rgb;
     float3 lmsP = pq_oetf3(max(LMS_FROM_2020 * rgb, 0.0));
@@ -261,9 +284,15 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
     float gain = 1.0 + ext.trim0.y * 0.5;
     float lift = ext.trim0.z * 0.2;
     float gamma = clamp(1.0 - ext.trim0.w * 0.5, 0.25, 2.5);
-    float I2 = pow(saturate(I * gain + lift), gamma);
+    float l1MinPQ = ext.trim2.y;
+    float l1AvgPQ = ext.trim2.z;
+    float l1MaxPQ = max(ext.trim2.w, l1MinPQ + 1e-4);
+    float pivot = (l1AvgPQ > l1MinPQ + 1e-3 && l1AvgPQ < l1MaxPQ)
+        ? clamp((l1AvgPQ - l1MinPQ) / max(l1MaxPQ - l1MinPQ, 1e-4), 0.15, 0.85)
+        : 0.5;
+    float I2 = pow(saturate(l1MinPQ + max(I - l1MinPQ, 0.0) * gain + lift), gamma);
     if (abs(ext.trim1.w) > 1e-4) {
-        float s = I2 * I2 * (3.0 - 2.0 * I2);
+        float s = pivoted_scurve(I2, pivot);
         I2 = saturate(mix(I2, s, clamp(ext.trim1.w, -0.5, 0.5)));
     }
     float chromaScale = max(0.0, 1.0 + ext.trim1.x * 0.5) * max(0.0, 1.0 + ext.trim1.y * 0.5);
@@ -276,9 +305,9 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
     if (abs(msWeight) > 1e-4) {
         float3 rgbPQ = pq_oetf3(max(rgb, 0.0));
         float maxC = max(max(rgbPQ.r, rgbPQ.g), rgbPQ.b);
-        float maxC2 = pow(saturate(maxC * gain + lift), gamma);
+        float maxC2 = pow(saturate(l1MinPQ + max(maxC - l1MinPQ, 0.0) * gain + lift), gamma);
         if (abs(ext.trim1.w) > 1e-4) {
-            float s = maxC2 * maxC2 * (3.0 - 2.0 * maxC2);
+            float s = pivoted_scurve(maxC2, pivot);
             maxC2 = saturate(mix(maxC2, s, clamp(ext.trim1.w, -0.5, 0.5)));
         }
         float ratio = maxC > 1e-5 ? pq_eotf1(maxC2) / max(pq_eotf1(maxC), 1e-5) : 1.0;

@@ -139,7 +139,7 @@ final class NativeVTDecoder {
     private var parameterSets: [Int: Data] = [:]
     private let condition = NSCondition()
     private var pending: [UUID: Double] = [:]
-    private var ready: [VideoFrame] = []
+    private var ready: [(gen: Int, frame: VideoFrame)] = []
     private var failure: Error?
     private var generation = 0
     private var rpuParser = DolbyRPUParser()
@@ -195,15 +195,26 @@ final class NativeVTDecoder {
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata, value: kCFBooleanTrue)
     }
 
-    func invalidate() {
+    private func invalidateBaseSession() {
         condition.lock(); generation += 1; condition.unlock()
         if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
         session = nil
-        elDecoder?.invalidate()
         condition.lock(); pending.removeAll(); ready.removeAll(); condition.broadcast(); condition.unlock()
     }
 
-    func reset() throws { invalidate(); rpuParser.reset(); staticHDR.reset(); elDecoder?.reset(); failure = nil; try create() }
+    func invalidate() {
+        invalidateBaseSession()
+        elDecoder?.invalidate()
+    }
+
+    func reset() throws {
+        invalidateBaseSession()
+        rpuParser.reset()
+        staticHDR.reset()
+        elDecoder?.reset()
+        failure = nil
+        try create()
+    }
 
     func submit(_ packet: Packet, serial: Int) throws -> [VideoFrame] {
         var extraSize = 0
@@ -262,7 +273,8 @@ final class NativeVTDecoder {
                 if color.dolbyVision?.profile == 7, elDecoder?.enabled == true, dovi?.isFEL == true {
                     let elUnits = units.compactMap { DoviELDecoder.unwrapUNSPEC63($0) }
                     if !elUnits.isEmpty {
-                        elDecoder?.submit(elUnits: elUnits, pts: pts, duration: duration)
+                        condition.lock(); let elGen = generation; condition.unlock()
+                        elDecoder?.submit(elUnits: elUnits, pts: pts, duration: duration, generation: elGen)
                     }
                 }
                 if color.dolbyVision?.profile == 5 && dovi == nil { throw FFError(code: -1, context: "DV P5 frame has no valid RPU") }
@@ -296,8 +308,9 @@ final class NativeVTDecoder {
             if status == kVTVideoDecoderReferenceMissingErr { return }
             if status != noErr { self.failure = FFError(code: status, context: "native VT decode"); return }
             if let image {
-                self.ready.append(VideoFrame(pixelBuffer: image, pts: timestamp.isValid ? timestamp.seconds : pts,
-                    duration: duration, serial: serial, color: capturedColor, aspect: self.aspect, rotation: self.rotation, dovi: capturedDovi, hdr: capturedHDR))
+                let frame = VideoFrame(pixelBuffer: image, pts: timestamp.isValid ? timestamp.seconds : pts,
+                    duration: duration, serial: serial, color: capturedColor, aspect: self.aspect, rotation: self.rotation, dovi: capturedDovi, hdr: capturedHDR)
+                self.ready.append((gen: submissionGeneration, frame: frame))
             }
         }
         if result != noErr {
@@ -316,18 +329,19 @@ final class NativeVTDecoder {
     }
 
     private func takeReady(drain: Bool) -> [VideoFrame] {
-        var poppedFrames: [VideoFrame] = []
+        var poppedFrames: [(gen: Int, frame: VideoFrame)] = []
         condition.lock()
-        ready.sort { $0.pts < $1.pts }
+        ready.sort { $0.frame.pts < $1.frame.pts }
         while let first = ready.first, drain || ready.count > reorderDepth {
-            if !drain, pending.values.contains(where: { $0 < first.pts }) { break }
+            if !drain, pending.values.contains(where: { $0 < first.frame.pts }) { break }
             poppedFrames.append(ready.removeFirst())
         }
         condition.unlock()
 
-        return poppedFrames.map { popped in
+        return poppedFrames.map { entry in
+            let popped = entry.frame
             if elDecoder?.enabled == true, popped.nativeDovi?.isFEL == true,
-               let el = elDecoder?.takeMatching(pts: popped.pts, tolerance: 0.004, timeoutMs: drain ? 25 : 12),
+               let el = elDecoder?.takeMatching(pts: popped.pts, generation: entry.gen, tolerance: 0.004, timeoutMs: drain ? 25 : 12),
                let pb = popped.pixelBuffer {
                 return VideoFrame(pixelBuffer: pb, pts: popped.pts, duration: popped.duration, serial: popped.serial,
                                   color: popped.color, aspect: popped.sampleAspect, rotation: popped.rotation,

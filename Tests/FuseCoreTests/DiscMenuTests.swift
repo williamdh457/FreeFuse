@@ -1,6 +1,7 @@
 import CFFmpeg
 import CoreGraphics
 import Foundation
+import Metal
 import XCTest
 @testable import FuseCore
 
@@ -70,6 +71,65 @@ final class DiscMenuTests: XCTestCase {
         XCTAssertEqual(countLitPixels(clearedImg), 0)
     }
 
+    func testDiscMenuOverlayGPUSynchronizedRingAndTransform() throws {
+        let overlay = DiscMenuOverlay()
+        let w = 32, h = 32
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            rgba[i] = 200; rgba[i + 1] = 100; rgba[i + 2] = 50; rgba[i + 3] = 255
+        }
+
+        let ctx = MetalContext.shared
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: 64, height: 64, mipmapped: false)
+        td.usage = [.renderTarget, .shaderRead]
+        td.storageMode = .shared
+        let targetTex = try XCTUnwrap(ctx.device.makeTexture(descriptor: td))
+        let cfg = OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
+
+        // Rapidly submit 6 GPU command buffers across the 3-slot texture ring and verify completion tracking.
+        for step in 0..<6 {
+            rgba[0] = UInt8((step * 40) & 0xFF)
+            overlay.updateCanvas(width: w, height: h, rgba: Data(rgba))
+            let cb = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = targetTex
+            rp.colorAttachments[0].loadAction = .clear
+            rp.colorAttachments[0].storeAction = .store
+            let enc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rp))
+            let transform = DiscOverlayTransform(rotation: (step % 4) * 90, flipH: step % 2 == 1, flipV: false)
+            overlay.encodeOverlay(
+                encoder: enc,
+                commandBuffer: cb,
+                target: cfg,
+                viewport: CGSize(width: 64, height: 64),
+                videoRect: CGRect(x: 0, y: 0, width: 64, height: 64),
+                time: Double(step),
+                transform: transform
+            )
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+        XCTAssertEqual(overlay.gpuInFlightCount, 0)
+
+        // Verify coordinate mapping matches videoVertex UV transform for rotation & flip.
+        let t90 = DiscOverlayTransform(rotation: 90, flipH: false, flipV: false)
+        let p90 = t90.mapNormalizedPoint(x: 0.2, y: 0.8)
+        XCTAssertEqual(p90.x, 0.8, accuracy: 1e-6)
+        XCTAssertEqual(p90.y, 0.8, accuracy: 1e-6)
+
+        let t180 = DiscOverlayTransform(rotation: 180, flipH: false, flipV: false)
+        let p180 = t180.mapNormalizedPoint(x: 0.25, y: 0.1)
+        XCTAssertEqual(p180.x, 0.75, accuracy: 1e-6)
+        XCTAssertEqual(p180.y, 0.9, accuracy: 1e-6)
+
+        let t270FlipH = DiscOverlayTransform(rotation: 270, flipH: true, flipV: false)
+        let p270 = t270FlipH.mapNormalizedPoint(x: 0.2, y: 0.3)
+        // flipH: sx = 0.8, sy = 0.3 -> rot 270: (1 - sy, sx) = (0.7, 0.8)
+        XCTAssertEqual(p270.x, 0.7, accuracy: 1e-6)
+        XCTAssertEqual(p270.y, 0.8, accuracy: 1e-6)
+    }
+
     func testBlurayYCrCbPaletteToRGBA() {
         let white = BlurayMenuSource.ycrcbToPremultipliedRGBA(y: 235, cr: 128, cb: 128, alpha: 255, bt709: true)
         XCTAssertEqual(white.r, 255)
@@ -107,63 +167,24 @@ final class DiscMenuTests: XCTestCase {
     }
 
     func testDVDNavPackParserThreeButtons() {
-        var packet = [UInt8](repeating: 0, count: 1024)
-        // MPEG-2 PS private_stream_2 header: 0x000001BF, PES length 0x03D4 (980), substream ID 0x00 (PCI).
-        packet[0] = 0x00
-        packet[1] = 0x00
-        packet[2] = 0x01
-        packet[3] = 0xBF
-        packet[4] = 0x03
-        packet[5] = 0xD4
-        packet[6] = 0x00
-
-        let pciStart = 7
-        let hliStart = pciStart + 0x60
-        // hli_ss = 0x0001 (active highlight)
-        packet[hliStart] = 0x00
-        packet[hliStart + 1] = 0x01
-        // btn_ns = 3
-        packet[hliStart + 17] = 0x03
-
-        let btnitStart = pciStart + 0x8E
-
-        func encodeButton(
-            slot: Int,
-            x1: Int,
-            y1: Int,
-            x2: Int,
-            y2: Int,
-            up: Int,
-            down: Int,
-            left: Int,
-            right: Int,
-            cmd: [UInt8]
-        ) {
-            let off = btnitStart + slot * 18
-            packet[off] = UInt8((x1 >> 4) & 0x3F)
-            packet[off + 1] = UInt8(((x1 & 0x0F) << 4) | ((x2 >> 8) & 0x03))
-            packet[off + 2] = UInt8(x2 & 0xFF)
-            packet[off + 3] = UInt8((y1 >> 4) & 0x3F)
-            packet[off + 4] = UInt8(((y1 & 0x0F) << 4) | ((y2 >> 8) & 0x03))
-            packet[off + 5] = UInt8(y2 & 0xFF)
-            packet[off + 6] = UInt8(up & 0x3F)
-            packet[off + 7] = UInt8(down & 0x3F)
-            packet[off + 8] = UInt8(left & 0x3F)
-            packet[off + 9] = UInt8(right & 0x3F)
-            for i in 0..<8 {
-                packet[off + 10 + i] = cmd[i]
-            }
-        }
-
         let cmd1: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] // JumpTT 1
         let cmd2: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00] // JumpTT 2
         let cmd3: [UInt8] = [0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05] // LinkPGCN 5
 
-        encodeButton(slot: 0, x1: 100, y1: 120, x2: 300, y2: 160, up: 3, down: 2, left: 0, right: 0, cmd: cmd1)
-        encodeButton(slot: 1, x1: 100, y1: 180, x2: 300, y2: 220, up: 1, down: 3, left: 0, right: 0, cmd: cmd2)
-        encodeButton(slot: 2, x1: 100, y1: 240, x2: 300, y2: 280, up: 2, down: 1, left: 0, right: 0, cmd: cmd3)
+        let packet = buildPCIPacket(
+            vobuStartPTM: 90_000,
+            vobuEndPTM: 180_000,
+            hliStartPTM: 90_000,
+            hliEndPTM: 180_000,
+            forcedSelected: 0,
+            buttons: [
+                DVDButton(index: 1, x1: 100, y1: 120, x2: 300, y2: 160, up: 3, down: 2, left: 0, right: 0, command: cmd1),
+                DVDButton(index: 2, x1: 100, y1: 180, x2: 300, y2: 220, up: 1, down: 3, left: 0, right: 0, command: cmd2),
+                DVDButton(index: 3, x1: 100, y1: 240, x2: 300, y2: 280, up: 2, down: 1, left: 0, right: 0, command: cmd3)
+            ]
+        )
 
-        let buttons = DVDNavPackParser.parse(packet: Data(packet))
+        let buttons = DVDNavPackParser.parse(packet: packet)
         XCTAssertEqual(buttons.count, 3)
 
         XCTAssertEqual(buttons[0], DVDButton(index: 1, x1: 100, y1: 120, x2: 300, y2: 160, up: 3, down: 2, left: 0, right: 0, command: cmd1))
@@ -171,45 +192,319 @@ final class DiscMenuTests: XCTestCase {
         XCTAssertEqual(buttons[2], DVDButton(index: 3, x1: 100, y1: 240, x2: 300, y2: 280, up: 2, down: 1, left: 0, right: 0, command: cmd3))
     }
 
+    /// Tests standard `libdvdnav decoder.c` machine code for all 7 comparison operators (`cmp = (cmd[1] >> 4) & 0x07`),
+    /// SetGPRM, SetSystem (SetSTN / SetHL_BTN), Link, Jump, Call, Goto, and Break instructions.
     func testDVDVMInterpreterInstructions() {
         let vm = DVDVMInterpreter()
 
-        // 1. SetGPRM: GPRM[1] = 42 (opType=3, direct=1, assign=1 -> 0x71; dst=1; imm=0x002A)
-        let assignCmd: [UInt8] = [0x71, 0x00, 0x00, 0x01, 0x00, 0x2A, 0x00, 0x00]
-        XCTAssertEqual(vm.execute(assignCmd), .none)
+        // 1. SetGPRM: GPRM[1] = 42 (opType=3, direct=1, mov=1 -> 0x71; dst=1; imm=0x002A)
+        XCTAssertEqual(vm.execute([0x71, 0x00, 0x00, 0x01, 0x00, 0x2A, 0x00, 0x00]), .none)
         XCTAssertEqual(vm.gprm(1), 42)
 
-        // 2. SetGPRM: GPRM[1] += 8 (opType=3, direct=1, add=3 -> 0x73; dst=1; imm=0x0008)
-        let addCmd: [UInt8] = [0x73, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00]
-        XCTAssertEqual(vm.execute(addCmd), .none)
+        // 2. SetGPRM: GPRM[1] += 8 (0x73 -> add) => 50
+        XCTAssertEqual(vm.execute([0x73, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00]), .none)
         XCTAssertEqual(vm.gprm(1), 50)
 
-        // 3. Conditional JumpTT: if GPRM[1] == 99 -> JumpTT 2 (false -> .none)
-        // opType=1, jump=1, eq=2 -> 0x32; cmp_imm(0x80) | JumpTT(0x02) -> 0x82; reg1=1; title=2; rhs=99(0x0063)
-        let condJumpFalse: [UInt8] = [0x32, 0x82, 0x01, 0x00, 0x00, 0x02, 0x00, 0x63]
-        XCTAssertEqual(vm.execute(condJumpFalse), .none)
+        // 3. SetGPRM: GPRM[2] = 50, GPRM[3] = 99
+        XCTAssertEqual(vm.execute([0x71, 0x00, 0x00, 0x02, 0x00, 0x32, 0x00, 0x00]), .none)
+        XCTAssertEqual(vm.execute([0x71, 0x00, 0x00, 0x03, 0x00, 0x63, 0x00, 0x00]), .none)
 
-        // 4. Conditional JumpTT: if GPRM[1] == 50 -> JumpTT 2 (true -> .jumpTitle(2))
-        let condJumpTrue: [UInt8] = [0x32, 0x82, 0x01, 0x00, 0x00, 0x02, 0x00, 0x32]
-        XCTAssertEqual(vm.execute(condJumpTrue), .jumpTitle(2))
+        // 4. Conditional JumpTT (libdvdnav eval_if_version_2: cmd[0]=0x30, cmd[1]=(cmp<<4)|2, TT=cmd[5], r1=cmd[6], r2=cmd[7]):
+        //    - cmp=2 (==): GPRM[1] == GPRM[3] (50 == 99) -> false
+        XCTAssertEqual(vm.execute([0x30, 0x22, 0x00, 0x00, 0x00, 0x02, 0x01, 0x03]), .none)
+        //    - cmp=2 (==): GPRM[1] == GPRM[2] (50 == 50) -> true -> JumpTT 2
+        XCTAssertEqual(vm.execute([0x30, 0x22, 0x00, 0x00, 0x00, 0x02, 0x01, 0x02]), .jumpTitle(2))
+        //    - cmp=3 (!=): GPRM[1] != GPRM[3] (50 != 99) -> true -> JumpTT 4
+        XCTAssertEqual(vm.execute([0x30, 0x32, 0x00, 0x00, 0x00, 0x04, 0x01, 0x03]), .jumpTitle(4))
+        //    - cmp=4 (>=): GPRM[1] >= GPRM[2] (50 >= 50) -> true; GPRM[1] >= GPRM[3] -> false
+        XCTAssertEqual(vm.execute([0x30, 0x42, 0x00, 0x00, 0x00, 0x05, 0x01, 0x02]), .jumpTitle(5))
+        XCTAssertEqual(vm.execute([0x30, 0x42, 0x00, 0x00, 0x00, 0x05, 0x01, 0x03]), .none)
+        //    - cmp=5 (>): GPRM[3] > GPRM[1] (99 > 50) -> true; GPRM[1] > GPRM[2] (50 > 50) -> false
+        XCTAssertEqual(vm.execute([0x30, 0x52, 0x00, 0x00, 0x00, 0x06, 0x03, 0x01]), .jumpTitle(6))
+        XCTAssertEqual(vm.execute([0x30, 0x52, 0x00, 0x00, 0x00, 0x06, 0x01, 0x02]), .none)
+        //    - cmp=6 (<=): GPRM[1] <= GPRM[2] (50 <= 50) -> true; GPRM[3] <= GPRM[1] -> false
+        XCTAssertEqual(vm.execute([0x30, 0x62, 0x00, 0x00, 0x00, 0x07, 0x01, 0x02]), .jumpTitle(7))
+        XCTAssertEqual(vm.execute([0x30, 0x62, 0x00, 0x00, 0x00, 0x07, 0x03, 0x01]), .none)
+        //    - cmp=7 (<): GPRM[1] < GPRM[3] (50 < 99) -> true; GPRM[3] < GPRM[1] -> false
+        XCTAssertEqual(vm.execute([0x30, 0x72, 0x00, 0x00, 0x00, 0x08, 0x01, 0x03]), .jumpTitle(8))
+        XCTAssertEqual(vm.execute([0x30, 0x72, 0x00, 0x00, 0x00, 0x08, 0x03, 0x01]), .none)
+        //    - cmp=1 (&): (50 & 2) != 0 -> true; (50 & 1) != 0 -> false
+        vm.setGPRM(4, value: 0x0002)
+        vm.setGPRM(5, value: 0x0001)
+        XCTAssertEqual(vm.execute([0x30, 0x12, 0x00, 0x00, 0x00, 0x09, 0x01, 0x04]), .jumpTitle(9))
+        XCTAssertEqual(vm.execute([0x30, 0x12, 0x00, 0x00, 0x00, 0x09, 0x01, 0x05]), .none)
 
-        // 5. JumpVTS_TT: vts=2, title=3 (opType=1, jump=1 -> 0x30; subOp=3 -> 0x03)
-        let jumpVTSCmd: [UInt8] = [0x30, 0x03, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00]
-        XCTAssertEqual(vm.execute(jumpVTSCmd), .jumpVTSTitle(vts: 2, title: 3))
+        // 5. Conditional LinkPGCN (libdvdnav eval_if_version_1: cmd[0]=0x20, cmd[1]=0x80|(cmp<<4)|4, reg1=cmd[3], imm=cmd[4..5], pgcn=cmd[6..7]):
+        //    if (GPRM[1] == 50) LinkPGCN 7
+        XCTAssertEqual(vm.execute([0x20, 0xA4, 0x00, 0x01, 0x00, 0x32, 0x00, 0x07]), .linkPGCN(7))
+        //    if (GPRM[1] == 99) LinkPGCN 7 -> false
+        XCTAssertEqual(vm.execute([0x20, 0xA4, 0x00, 0x01, 0x00, 0x63, 0x00, 0x07]), .none)
 
-        // 6. JumpSS: domain=2 (VMGM/VTSM), id=1 (opType=1, jump=1 -> 0x30; subOp=6 -> 0x06)
-        let jumpSSCmd: [UInt8] = [0x30, 0x06, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00]
-        XCTAssertEqual(vm.execute(jumpSSCmd), .jumpMenu(domain: 2, id: 1))
+        // 6. Conditional SetGPRM (libdvdnav eval_if_version_3: cmd[0]=0x71, cmd[1]=0x80|(2<<4)=0xA0, reg1=cmd[2], dst=cmd[3], val=cmd[4..5], cmpImm=cmd[6..7]):
+        //    if (GPRM[1] == 50) GPRM[6] = 123
+        XCTAssertEqual(vm.execute([0x71, 0xA0, 0x01, 0x06, 0x00, 0x7B, 0x00, 0x32]), .none)
+        XCTAssertEqual(vm.gprm(6), 123)
+        //    if (GPRM[1] == 51) GPRM[6] = 999 -> false (stays 123)
+        XCTAssertEqual(vm.execute([0x71, 0xA0, 0x01, 0x06, 0x03, 0xE7, 0x00, 0x33]), .none)
+        XCTAssertEqual(vm.gprm(6), 123)
 
-        // 7. SetSTN: audio=2 (0x82), subtitle=5 (0x85) (opType=2, direct=1 -> 0x50; SetSTN=1 -> 0x01)
-        let setSTNCmd: [UInt8] = [0x50, 0x01, 0x00, 0x82, 0x85, 0x00, 0x00, 0x00]
-        XCTAssertEqual(vm.execute(setSTNCmd), .setStreams(audio: 2, subtitle: 5))
+        // 7. JumpVTS_TT: vts=2, title=3 (opType=1, jump=1 -> 0x30; subOp=3 -> 0x03)
+        XCTAssertEqual(vm.execute([0x30, 0x03, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00]), .jumpVTSTitle(vts: 2, title: 3))
+
+        // 8. JumpSS: domain=2 (VTSM), id=1 (opType=1, jump=1 -> 0x30; subOp=6 -> 0x06)
+        XCTAssertEqual(vm.execute([0x30, 0x06, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00]), .jumpMenu(domain: 2, id: 1))
+
+        // 9. SetSTN (libdvdnav standard: opType=2, direct=1, SetSTN=1 -> 0x51; audio=2 (0x82), subtitle=5 (0x85))
+        XCTAssertEqual(vm.execute([0x51, 0x00, 0x00, 0x82, 0x85, 0x00, 0x00, 0x00]), .setStreams(audio: 2, subtitle: 5))
         XCTAssertEqual(vm.sprm(1), 2)
         XCTAssertEqual(vm.sprm(2), 5)
 
-        // 8. LinkPGCN: PGCN=7 (opType=1, link=0 -> 0x20; LinkPGCN=4 -> 0x04; pgcn=7 in bytes 6..7)
-        let linkPGCNCmd: [UInt8] = [0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07]
-        XCTAssertEqual(vm.execute(linkPGCNCmd), .linkPGCN(7))
+        // 10. SetHL_BTN (libdvdnav standard: 0x56; button 3 -> (3 << 2) = 0x0C in cmd[4] -> SPRM[8] = 3072)
+        XCTAssertEqual(vm.execute([0x56, 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00]), .none)
+        XCTAssertEqual(vm.sprm(8), 3 * 1024)
+
+        // 11. Program with conditional Goto (opType=0, cmpDirect=1, cmp=2(==), subOp=1(Goto) -> cmd[1]=0xA1):
+        //     Line 1: if (GPRM[1] == 50) Goto 3
+        //     Line 2: JumpTT 9 (skipped)
+        //     Line 3: JumpTT 3 (taken)
+        let progAction = vm.executeProgram([
+            [0x00, 0xA1, 0x00, 0x01, 0x00, 0x32, 0x00, 0x03],
+            [0x30, 0x02, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00],
+            [0x30, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00]
+        ])
+        XCTAssertEqual(progAction, .jumpTitle(3))
+    }
+
+    func testDVDIFOParserVMGIAndVTSI() {
+        let vmgi = buildVMGIIFO(titles: [
+            (vtsn: 1, vtsTTN: 1, pttCount: 2),
+            (vtsn: 2, vtsTTN: 1, pttCount: 1),
+            (vtsn: 1, vtsTTN: 2, pttCount: 1)
+        ])
+        let parsedTitles = DVDIFOParser.parseVMGI(vmgi)
+        XCTAssertEqual(parsedTitles.count, 3)
+        XCTAssertEqual(parsedTitles[0], DVDTitleEntry(titleNumber: 1, vtsn: 1, vtsTitleNumber: 1, pttCount: 2, angles: 1))
+        XCTAssertEqual(parsedTitles[1], DVDTitleEntry(titleNumber: 2, vtsn: 2, vtsTitleNumber: 1, pttCount: 1, angles: 1))
+        XCTAssertEqual(parsedTitles[2], DVDTitleEntry(titleNumber: 3, vtsn: 1, vtsTitleNumber: 2, pttCount: 1, angles: 1))
+
+        let preCmd: [UInt8] = [0x71, 0x00, 0x00, 0x03, 0x00, 0x4D, 0x00, 0x00] // GPRM[3] = 77
+        let vtsi = buildVTSIIFO(
+            pttTables: [
+                [(pgcn: 1, pgn: 1), (pgcn: 1, pgn: 2)],
+                [(pgcn: 2, pgn: 1)]
+            ],
+            pgcs: [
+                (entryID: 0x81, programMap: [1, 2], cells: [(0, 9), (10, 19)], preCommands: [preCmd]),
+                (entryID: 0x82, programMap: [1], cells: [(20, 35)], preCommands: [])
+            ]
+        )
+        let parsedVTS = DVDIFOParser.parseVTSI(vtsi, vtsn: 1)
+        XCTAssertNotNil(parsedVTS)
+        XCTAssertEqual(parsedVTS?.pttSRPT[1]?.count, 2)
+        XCTAssertEqual(parsedVTS?.pttSRPT[2]?.first, DVDPTTEntry(chapter: 1, pgcn: 2, pgn: 1))
+        XCTAssertEqual(parsedVTS?.pgcs[1]?.cells, [
+            DVDCellSectorRange(firstSector: 0, lastSector: 9),
+            DVDCellSectorRange(firstSector: 10, lastSector: 19)
+        ])
+        XCTAssertEqual(parsedVTS?.pgcs[1]?.preCommands, [preCmd])
+        XCTAssertEqual(parsedVTS?.pgcs[2]?.cells, [DVDCellSectorRange(firstSector: 20, lastSector: 35)])
+    }
+
+    func testDVDNavPackDynamicVOBUButtonSetSwitch() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-dvd-vobu-\(UUID().uuidString)")
+        let videoTS = dir.appendingPathComponent("VIDEO_TS")
+        try FileManager.default.createDirectory(at: videoTS, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let set1 = buildPCIPacket(
+            vobuStartPTM: 90_000,
+            vobuEndPTM: 270_000,
+            hliStartPTM: 90_000,
+            hliEndPTM: 270_000,
+            forcedSelected: 1,
+            buttons: [
+                DVDButton(index: 1, x1: 50, y1: 50, x2: 200, y2: 100, up: 1, down: 1, left: 1, right: 1, command: [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00])
+            ]
+        )
+        let set2 = buildPCIPacket(
+            vobuStartPTM: 270_000,
+            vobuEndPTM: 540_000,
+            hliStartPTM: 270_000,
+            hliEndPTM: 540_000,
+            forcedSelected: 2,
+            buttons: [
+                DVDButton(index: 1, x1: 50, y1: 50, x2: 200, y2: 100, up: 2, down: 2, left: 0, right: 0, command: [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]),
+                DVDButton(index: 2, x1: 50, y1: 120, x2: 200, y2: 170, up: 1, down: 1, left: 0, right: 0, command: [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00])
+            ]
+        )
+
+        var menuVOB = Data()
+        menuVOB.append(set1)
+        menuVOB.append(set2)
+        try menuVOB.write(to: videoTS.appendingPathComponent("VIDEO_TS.VOB"))
+
+        let source = try DVDMenuSource(path: dir.path)
+        XCTAssertTrue(source.isInMenu)
+        XCTAssertEqual(source.menuStatusText, "DVD 菜单 (按钮 1/1)")
+
+        // Advance presentation PTS to 2.5s (relative 225,000 ticks -> PTM 315,000 in set2).
+        source.updatePresentationPTS(2.5)
+        XCTAssertEqual(source.menuStatusText, "DVD 菜单 (按钮 2/2)")
+        XCTAssertEqual(source.vm.sprm(8), 2 * 1024)
+    }
+
+    /// End-to-end synthetic multi-title DVD test using real `/opt/homebrew/bin/ffmpeg` MPEG-2 streams:
+    /// VIDEO_TS.IFO (TT_SRPT) + VTS_01_0.IFO (VTS_PTT_SRPT + VTS_PGCI with pre-command) +
+    /// VIDEO_TS.VOB (real MPEG-2 + valid 980-byte PCI NAV pack with JumpTT 1 / JumpTT 2) +
+    /// VTS_01_1.VOB (Title 1 cell + Title 2 cell) -> Demuxer opens menu -> renders button overlay ->
+    /// triggers JumpTT 1 -> prepareForProgramSwitch() -> rebuilds Demuxer -> demuxes & decodes Title 1 video frame!
+    func testSyntheticMultiTitleDVDEndToEndMenuToTitleDecode() throws {
+        let ffmpegPath = "/opt/homebrew/bin/ffmpeg"
+        guard FileManager.default.isExecutableFile(atPath: ffmpegPath) else {
+            throw XCTSkip("ffmpeg not found at \(ffmpegPath)")
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-e2e-dvd-\(UUID().uuidString)")
+        let videoTS = root.appendingPathComponent("VIDEO_TS")
+        try FileManager.default.createDirectory(at: videoTS, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let rawMenuPath = root.appendingPathComponent("menu_raw.mpg").path
+        let rawTitle1Path = root.appendingPathComponent("title1_raw.mpg").path
+        let rawTitle2Path = root.appendingPathComponent("title2_raw.mpg").path
+
+        // Generate 3 distinct real MPEG-2 Program Streams via ffmpeg:
+        // Menu: 720x480 blue, Title 1: 720x480 red, Title 2: 352x240 green.
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=720x480:r=25:d=0.4",
+            "-c:v", "mpeg2video", "-b:v", "1500k", "-f", "mpeg", rawMenuPath
+        ])
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=720x480:r=25:d=0.4",
+            "-c:v", "mpeg2video", "-b:v", "1500k", "-f", "mpeg", rawTitle1Path
+        ])
+        try runFFmpeg(ffmpegPath, args: [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=green:s=352x240:r=25:d=0.4",
+            "-c:v", "mpeg2video", "-b:v", "800k", "-f", "mpeg", rawTitle2Path
+        ])
+
+        // 1. Build VIDEO_TS.VOB: prepend a valid 2048-byte DVD NAV pack (containing 980-byte PCI with JumpTT 1 & JumpTT 2)
+        //    to the real MPEG-2 menu stream.
+        let jumpTT1: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
+        let jumpTT2: [UInt8] = [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]
+        let navPack = buildFullDVDNavSector(buttons: [
+            DVDButton(index: 1, x1: 120, y1: 140, x2: 360, y2: 200, up: 2, down: 2, left: 0, right: 0, command: jumpTT1),
+            DVDButton(index: 2, x1: 120, y1: 240, x2: 360, y2: 300, up: 1, down: 1, left: 0, right: 0, command: jumpTT2)
+        ])
+        let menuRaw = try Data(contentsOf: URL(fileURLWithPath: rawMenuPath))
+        var menuVOB = Data()
+        menuVOB.append(navPack)
+        menuVOB.append(menuRaw)
+        try menuVOB.write(to: videoTS.appendingPathComponent("VIDEO_TS.VOB"))
+
+        // 2. Build VTS_01_1.VOB containing Title 1 (PGC 1) followed by Title 2 (PGC 2), each sector-aligned to 2048 bytes.
+        let title1Padded = padToSector(try Data(contentsOf: URL(fileURLWithPath: rawTitle1Path)))
+        let title2Padded = padToSector(try Data(contentsOf: URL(fileURLWithPath: rawTitle2Path)))
+        let t1Sectors = UInt32(title1Padded.count / 2048)
+        let t2Sectors = UInt32(title2Padded.count / 2048)
+        XCTAssertGreaterThan(t1Sectors, 0)
+        XCTAssertGreaterThan(t2Sectors, 0)
+
+        var vts1VOB = Data()
+        vts1VOB.append(title1Padded)
+        vts1VOB.append(title2Padded)
+        try vts1VOB.write(to: videoTS.appendingPathComponent("VTS_01_1.VOB"))
+
+        // 3. Write valid VIDEO_TS.IFO (TT_SRPT: Title 1 -> VTS 1 TTN 1, Title 2 -> VTS 1 TTN 2)
+        //    and VTS_01_0.IFO (VTS_PTT_SRPT + VTS_PGCI with exact cell sector ranges + pre-command on PGC 1).
+        let vmgiData = buildVMGIIFO(titles: [
+            (vtsn: 1, vtsTTN: 1, pttCount: 1),
+            (vtsn: 1, vtsTTN: 2, pttCount: 1)
+        ])
+        try vmgiData.write(to: videoTS.appendingPathComponent("VIDEO_TS.IFO"))
+
+        let pgc1PreCmd: [UInt8] = [0x71, 0x00, 0x00, 0x03, 0x00, 0x4D, 0x00, 0x00] // GPRM[3] = 77
+        let vts1IFOData = buildVTSIIFO(
+            pttTables: [
+                [(pgcn: 1, pgn: 1)],
+                [(pgcn: 2, pgn: 1)]
+            ],
+            pgcs: [
+                (entryID: 0x81, programMap: [1], cells: [(0, t1Sectors - 1)], preCommands: [pgc1PreCmd]),
+                (entryID: 0x82, programMap: [1], cells: [(t1Sectors, t1Sectors + t2Sectors - 1)], preCommands: [])
+            ]
+        )
+        try vts1IFOData.write(to: videoTS.appendingPathComponent("VTS_01_0.IFO"))
+
+        // 4. Open menu via Demuxer with interactive menus enabled.
+        var openOpts = OpenOptions()
+        openOpts.discInteractiveMenus = true
+        let menuDemuxer = try Demuxer(url: root.path, options: openOpts)
+        let dvdMenu = try XCTUnwrap(menuDemuxer.discMenu as? DVDMenuSource)
+        XCTAssertTrue(dvdMenu.isInMenu)
+        XCTAssertFalse(dvdMenu.overlay.isEmpty)
+        XCTAssertEqual(dvdMenu.parsedTitles.count, 2)
+        XCTAssertFalse(menuDemuxer.info.videoStreams.isEmpty)
+
+        // Verify menu overlay renders lit button pixels onto a black frame.
+        let blackFrame = try makeBlackFrame(width: 720, height: 480)
+        let offscreen = OffscreenRenderer()
+        let menuComposite = try offscreen.render(blackFrame, size: CGSize(width: 720, height: 480)) { enc, cfg in
+            dvdMenu.overlay.encodeOverlay(
+                encoder: enc,
+                target: cfg,
+                viewport: CGSize(width: 720, height: 480),
+                videoRect: CGRect(x: 0, y: 0, width: 720, height: 480),
+                time: 0
+            )
+        }
+        XCTAssertGreaterThan(countLitPixels(menuComposite), 500)
+
+        // 5. Trigger Button 1 (JumpTT 1), prepareForProgramSwitch(), and rebuild Demuxer reusing dvdMenu.
+        var receivedActions: [DiscNavigationAction] = []
+        dvdMenu.onProgramChange = { action in receivedActions.append(action) }
+        dvdMenu.sendKey(.activate)
+
+        XCTAssertEqual(receivedActions, [.jumpTitle(1)])
+        XCTAssertFalse(dvdMenu.isInMenu)
+        XCTAssertTrue(dvdMenu.overlay.isEmpty)
+        XCTAssertEqual(dvdMenu.vm.gprm(3), 77)
+        XCTAssertEqual(dvdMenu.activeProgram.vts, 1)
+        XCTAssertEqual(dvdMenu.activeProgram.pgcn, 1)
+
+        menuDemuxer.stop()
+        dvdMenu.prepareForProgramSwitch()
+
+        var title1Opts = OpenOptions()
+        title1Opts.source = dvdMenu
+        let title1Demuxer = try Demuxer(url: root.path, options: title1Opts)
+        defer { title1Demuxer.stop() }
+        XCTAssertTrue(title1Demuxer.discMenu === dvdMenu)
+        let decoded1 = try decodeFirstVideoFrame(from: title1Demuxer)
+        XCTAssertEqual(decoded1.width, 720)
+        XCTAssertEqual(decoded1.height, 480)
+
+        // 6. Return to menu, select Button 2 (JumpTT 2 -> PGC 2 at 352x240), rebuild Demuxer, and decode Title 2!
+        title1Demuxer.stop()
+        dvdMenu.openTopMenu()
+        XCTAssertTrue(dvdMenu.isInMenu)
+        dvdMenu.sendKey(.down)
+        XCTAssertEqual(dvdMenu.menuStatusText, "DVD 菜单 (按钮 2/2)")
+        dvdMenu.sendKey(.activate)
+        XCTAssertFalse(dvdMenu.isInMenu)
+        XCTAssertEqual(dvdMenu.activeProgram.pgcn, 2)
+
+        dvdMenu.prepareForProgramSwitch()
+        var title2Opts = OpenOptions()
+        title2Opts.source = dvdMenu
+        let title2Demuxer = try Demuxer(url: root.path, options: title2Opts)
+        defer { title2Demuxer.stop() }
+        let decoded2 = try decodeFirstVideoFrame(from: title2Demuxer)
+        XCTAssertEqual(decoded2.width, 352)
+        XCTAssertEqual(decoded2.height, 240)
     }
 
     func testDVDNavPackParserBoundsToPESLength() {
@@ -292,7 +587,263 @@ final class DiscMenuTests: XCTestCase {
         XCTAssertNil(ci.lastError)
     }
 
-    // MARK: - Helpers
+    // MARK: - Synthetic DVD & Decode Helpers
+
+    private func runFFmpeg(_ path: String, args: [String]) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = args
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0, "ffmpeg failed with status \(proc.terminationStatus)")
+    }
+
+    private func padToSector(_ data: Data) -> Data {
+        let rem = data.count % 2048
+        if rem == 0 { return data }
+        var out = data
+        out.append(Data(count: 2048 - rem))
+        return out
+    }
+
+    private func writeBE16(_ buf: inout [UInt8], at offset: Int, _ val: Int) {
+        buf[offset] = UInt8((val >> 8) & 0xFF)
+        buf[offset + 1] = UInt8(val & 0xFF)
+    }
+
+    private func writeBE32(_ buf: inout [UInt8], at offset: Int, _ val: UInt32) {
+        buf[offset] = UInt8((val >> 24) & 0xFF)
+        buf[offset + 1] = UInt8((val >> 16) & 0xFF)
+        buf[offset + 2] = UInt8((val >> 8) & 0xFF)
+        buf[offset + 3] = UInt8(val & 0xFF)
+    }
+
+    private func buildPCIPacket(
+        vobuStartPTM: UInt32,
+        vobuEndPTM: UInt32,
+        hliStartPTM: UInt32,
+        hliEndPTM: UInt32,
+        forcedSelected: Int,
+        buttons: [DVDButton]
+    ) -> Data {
+        // 6-byte PES header + 1-byte substream ID (0x00) + 980-byte PCI payload = 987 bytes.
+        var packet = [UInt8](repeating: 0, count: 6 + 1 + 980)
+        packet[0] = 0x00; packet[1] = 0x00; packet[2] = 0x01; packet[3] = 0xBF
+        packet[4] = 0x03; packet[5] = 0xD5 // PES length = 981 (1 substream byte + 980 PCI bytes)
+        packet[6] = 0x00 // substream ID = PCI
+
+        let pciStart = 7
+        writeBE32(&packet, at: pciStart + 0x0C, vobuStartPTM)
+        writeBE32(&packet, at: pciStart + 0x10, vobuEndPTM)
+
+        let hliStart = pciStart + 0x60
+        packet[hliStart] = 0x00
+        packet[hliStart + 1] = 0x01 // hli_ss = active
+        writeBE32(&packet, at: hliStart + 2, hliStartPTM)
+        writeBE32(&packet, at: hliStart + 6, hliEndPTM)
+        packet[hliStart + 17] = UInt8(buttons.count & 0x3F)
+        packet[hliStart + 20] = UInt8(forcedSelected & 0x3F)
+
+        let btnitStart = pciStart + 0x8E
+        for (slot, btn) in buttons.prefix(36).enumerated() {
+            let off = btnitStart + slot * 18
+            packet[off] = UInt8((btn.x1 >> 4) & 0x3F)
+            packet[off + 1] = UInt8(((btn.x1 & 0x0F) << 4) | ((btn.x2 >> 8) & 0x03))
+            packet[off + 2] = UInt8(btn.x2 & 0xFF)
+            packet[off + 3] = UInt8((btn.y1 >> 4) & 0x3F)
+            packet[off + 4] = UInt8(((btn.y1 & 0x0F) << 4) | ((btn.y2 >> 8) & 0x03))
+            packet[off + 5] = UInt8(btn.y2 & 0xFF)
+            packet[off + 6] = UInt8(btn.up & 0x3F)
+            packet[off + 7] = UInt8(btn.down & 0x3F)
+            packet[off + 8] = UInt8(btn.left & 0x3F)
+            packet[off + 9] = UInt8(btn.right & 0x3F)
+            for i in 0..<min(8, btn.command.count) {
+                packet[off + 10 + i] = btn.command[i]
+            }
+        }
+        return Data(packet)
+    }
+
+    /// Builds a valid 2048-byte MPEG-2 PS DVD NAV pack sector (Pack header + System header + PCI + DSI).
+    private func buildFullDVDNavSector(buttons: [DVDButton]) -> Data {
+        var sector = [UInt8](repeating: 0, count: 2048)
+        // MPEG-2 Pack Header (14 bytes): 00 00 01 BA + SCR + mux_rate + stuffing=0
+        sector[0] = 0x00; sector[1] = 0x00; sector[2] = 0x01; sector[3] = 0xBA
+        sector[4] = 0x44; sector[5] = 0x00; sector[6] = 0x04; sector[7] = 0x00
+        sector[8] = 0x04; sector[9] = 0x01; sector[10] = 0x01; sector[11] = 0x89
+        sector[12] = 0xC3; sector[13] = 0xF8
+
+        // System Header (24 bytes): 00 00 01 BB, length 0x0012 (18)
+        sector[14] = 0x00; sector[15] = 0x00; sector[16] = 0x01; sector[17] = 0xBB
+        sector[18] = 0x00; sector[19] = 0x12
+        sector[20] = 0x80; sector[21] = 0xC4; sector[22] = 0xE1; sector[23] = 0x04
+        sector[24] = 0xE1; sector[25] = 0x7F; sector[26] = 0xB9; sector[27] = 0xE0
+        sector[28] = 0xE8; sector[29] = 0xB8; sector[30] = 0xC0; sector[31] = 0x20
+        sector[32] = 0xBD; sector[33] = 0xE0; sector[34] = 0x3A; sector[35] = 0xBF
+        sector[36] = 0xE0; sector[37] = 0x02
+
+        // PCI packet at offset 38 (987 bytes: 6 PES header + 1 substream + 980 PCI)
+        let pci = [UInt8](buildPCIPacket(
+            vobuStartPTM: 90_000,
+            vobuEndPTM: 180_000,
+            hliStartPTM: 90_000,
+            hliEndPTM: 180_000,
+            forcedSelected: 1,
+            buttons: buttons
+        ))
+        for i in 0..<pci.count {
+            sector[38 + i] = pci[i]
+        }
+
+        // DSI packet at offset 1025 (1023 bytes: 6 PES header + 1 substream 0x01 + 1016 DSI payload)
+        let dsiOff = 38 + pci.count // 1025
+        let dsiPesLen = 2048 - (dsiOff + 6) // 1017
+        sector[dsiOff] = 0x00; sector[dsiOff + 1] = 0x00; sector[dsiOff + 2] = 0x01; sector[dsiOff + 3] = 0xBF
+        writeBE16(&sector, at: dsiOff + 4, dsiPesLen)
+        sector[dsiOff + 6] = 0x01 // substream ID = DSI
+        return Data(sector)
+    }
+
+    private func buildVMGIIFO(titles: [(vtsn: Int, vtsTTN: Int, pttCount: Int)]) -> Data {
+        var bytes = [UInt8](repeating: 0, count: 4096)
+        let magic = Array("DVDVIDEO-VMG".utf8)
+        for i in 0..<magic.count { bytes[i] = magic[i] }
+        writeBE32(&bytes, at: 0xC4, 1) // tt_srpt at sector 1 (offset 2048)
+
+        let table = 2048
+        writeBE16(&bytes, at: table, titles.count)
+        let lastByte = 8 + titles.count * 12 - 1
+        writeBE32(&bytes, at: table + 4, UInt32(lastByte))
+        for (idx, t) in titles.enumerated() {
+            let off = table + 8 + idx * 12
+            bytes[off] = 0x3C // playback type
+            bytes[off + 1] = 1 // angles
+            writeBE16(&bytes, at: off + 2, t.pttCount)
+            bytes[off + 6] = UInt8(t.vtsn)
+            bytes[off + 7] = UInt8(t.vtsTTN)
+        }
+        return Data(bytes)
+    }
+
+    private func buildVTSIIFO(
+        pttTables: [[(pgcn: Int, pgn: Int)]],
+        pgcs: [(entryID: UInt8, programMap: [Int], cells: [(UInt32, UInt32)], preCommands: [[UInt8]])]
+    ) -> Data {
+        // Sector 0: VTSI header, Sector 1: VTS_PTT_SRPT, Sector 2..3: VTS_PGCI
+        var bytes = [UInt8](repeating: 0, count: 8192)
+        let magic = Array("DVDVIDEO-VTS".utf8)
+        for i in 0..<magic.count { bytes[i] = magic[i] }
+        writeBE32(&bytes, at: 0xC8, 1) // vts_ptt_srpt at sector 1
+        writeBE32(&bytes, at: 0xCC, 2) // vts_pgcit at sector 2
+
+        // VTS_PTT_SRPT at offset 2048
+        let pttTable = 2048
+        writeBE16(&bytes, at: pttTable, pttTables.count)
+        var pttCursor = 8 + pttTables.count * 4
+        for (i, chapters) in pttTables.enumerated() {
+            writeBE32(&bytes, at: pttTable + 8 + i * 4, UInt32(pttCursor))
+            for ch in chapters {
+                writeBE16(&bytes, at: pttTable + pttCursor, ch.pgcn)
+                writeBE16(&bytes, at: pttTable + pttCursor + 2, ch.pgn)
+                pttCursor += 4
+            }
+        }
+        writeBE32(&bytes, at: pttTable + 4, UInt32(max(7, pttCursor - 1)))
+
+        // VTS_PGCI at offset 4096
+        let pgciTable = 4096
+        writeBE16(&bytes, at: pgciTable, pgcs.count)
+        var pgcCursor = 8 + pgcs.count * 8
+        for (i, pgc) in pgcs.enumerated() {
+            let srpOff = pgciTable + 8 + i * 8
+            bytes[srpOff] = pgc.entryID
+            writeBE32(&bytes, at: srpOff + 4, UInt32(pgcCursor))
+
+            let base = pgciTable + pgcCursor
+            bytes[base + 2] = UInt8(pgc.programMap.count)
+            bytes[base + 3] = UInt8(pgc.cells.count)
+
+            var rel = 236
+            if !pgc.preCommands.isEmpty {
+                writeBE16(&bytes, at: base + 228, rel)
+                let cmdBase = base + rel
+                writeBE16(&bytes, at: cmdBase, pgc.preCommands.count)
+                writeBE16(&bytes, at: cmdBase + 2, 0)
+                writeBE16(&bytes, at: cmdBase + 4, 0)
+                writeBE16(&bytes, at: cmdBase + 6, 8 + pgc.preCommands.count * 8 - 1)
+                var cOff = cmdBase + 8
+                for cmd in pgc.preCommands {
+                    for b in 0..<8 { bytes[cOff + b] = cmd[b] }
+                    cOff += 8
+                }
+                rel += 8 + pgc.preCommands.count * 8
+            }
+
+            // Program map
+            writeBE16(&bytes, at: base + 230, rel)
+            for (pIdx, startCell) in pgc.programMap.enumerated() {
+                bytes[base + rel + pIdx] = UInt8(startCell)
+            }
+            rel += max(2, pgc.programMap.count)
+
+            // Cell playback table (24 bytes per cell)
+            writeBE16(&bytes, at: base + 232, rel)
+            for (cIdx, cell) in pgc.cells.enumerated() {
+                let cBase = base + rel + cIdx * 24
+                // Playback time: 00:00:01.00 @ 25fps (BCD)
+                bytes[cBase + 4] = 0x00; bytes[cBase + 5] = 0x00
+                bytes[cBase + 6] = 0x01; bytes[cBase + 7] = 0x40
+                writeBE32(&bytes, at: cBase + 8, cell.0)
+                writeBE32(&bytes, at: cBase + 20, cell.1)
+            }
+            rel += pgc.cells.count * 24
+            pgcCursor += rel
+        }
+        writeBE32(&bytes, at: pgciTable + 4, UInt32(max(7, pgcCursor - 1)))
+        return Data(bytes)
+    }
+
+    private func decodeFirstVideoFrame(from demuxer: Demuxer) throws -> (width: Int, height: Int) {
+        let videoStream = try XCTUnwrap(demuxer.info.videoStreams.first)
+        let st = demuxer.stream(videoStream.index)
+        let par = try XCTUnwrap(st.pointee.codecpar)
+        let codec = try XCTUnwrap(avcodec_find_decoder(par.pointee.codec_id))
+        var codecCtx: UnsafeMutablePointer<AVCodecContext>? = avcodec_alloc_context3(codec)
+        defer { avcodec_free_context(&codecCtx) }
+        guard let c = codecCtx else { throw FFError(code: -1, context: "avcodec_alloc_context3") }
+        XCTAssertGreaterThanOrEqual(avcodec_parameters_to_context(c, par), 0)
+        XCTAssertGreaterThanOrEqual(avcodec_open2(c, codec, nil), 0)
+
+        let q = demuxer.queue(for: videoStream.index)
+        demuxer.start()
+
+        let frame = Frame()
+        var decodedSize: (Int, Int)?
+        for _ in 0..<64 {
+            guard let item = q.get(timeout: 2.0) else { break }
+            switch item {
+            case .packet(let pkt, _):
+                if avcodec_send_packet(c, pkt.ptr) >= 0 {
+                    if avcodec_receive_frame(c, frame.ptr) == 0 {
+                        decodedSize = (Int(frame.ptr.pointee.width), Int(frame.ptr.pointee.height))
+                    }
+                }
+            case .eof:
+                break
+            case .flush:
+                continue
+            }
+            if decodedSize != nil { break }
+        }
+        if decodedSize == nil {
+            // Flush decoder in case stream is very short.
+            _ = avcodec_send_packet(c, nil)
+            if avcodec_receive_frame(c, frame.ptr) == 0 {
+                decodedSize = (Int(frame.ptr.pointee.width), Int(frame.ptr.pointee.height))
+            }
+        }
+        return try XCTUnwrap(decodedSize, "Failed to decode a video frame from rebuilt Demuxer")
+    }
 
     private func makeBlackFrame(width: Int, height: Int) throws -> VideoFrame {
         let f = Frame()
@@ -321,7 +872,6 @@ final class DiscMenuTests: XCTestCase {
         guard let data = img.dataProvider?.data as Data? else { return 0 }
         var count = 0
         for i in stride(from: 0, to: data.count - 3, by: 4) {
-            // Look for bright pixels in R/G/B (note CGImage byteOrder32Little has BGRA or XRGB layout).
             if data[i] > 80 || data[i + 1] > 80 || data[i + 2] > 80 {
                 count += 1
             }

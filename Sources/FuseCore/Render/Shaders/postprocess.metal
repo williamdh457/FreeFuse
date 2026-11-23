@@ -11,7 +11,11 @@ struct PostUniforms {
     float strength;
     float passIndex;
     float lumaScale;
-    float colorSpaceMode;
+    float isLinear;   // 1.0 = linear light (.rgba16Float, .bgra8Unorm_srgb), 0.0 = gamma-encoded (.bgra8Unorm)
+    float gamutMode;  // 0.0 = BT.709 / sRGB primaries, 1.0 = Display P3 primaries
+    float _pad0;
+    float _pad1;
+    float _pad2;
 };
 
 vertex VSOut postQuadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {
@@ -42,8 +46,25 @@ static inline float lumaP3(float3 rgb) {
     return dot(rgb, float3(0.228975, 0.691739, 0.079287));
 }
 
-static inline float computeLuma(float3 rgb, float colorSpaceMode) {
-    return (colorSpaceMode > 0.5) ? lumaP3(rgb) : luma709(rgb);
+static inline float computeLuma(float3 rgb, float gamutMode) {
+    return (gamutMode > 0.5) ? lumaP3(rgb) : luma709(rgb);
+}
+
+static inline float3 toPerceptualRGB(float3 rgb, float lumaScale, float isLinear) {
+    if (isLinear > 0.5) {
+        float scale = max(lumaScale, 1.0);
+        return pow(max(rgb / scale, float3(0.0)), float3(1.0 / 2.2));
+    }
+    return max(rgb, float3(0.0));
+}
+
+static inline float computePerceptualLuma(float3 rgb, constant PostUniforms &u) {
+    float l = computeLuma(max(rgb, float3(0.0)), u.gamutMode);
+    if (u.isLinear > 0.5) {
+        float scale = max(u.lumaScale, 1.0);
+        return pow(max(l / scale, 0.0), 1.0 / 2.2);
+    }
+    return l;
 }
 
 static inline float hash12(float2 p) {
@@ -83,13 +104,14 @@ fragment float4 debandFragment(
 
     float3 sum = float3(0.0);
     float maxDiff = 0.0;
-    float scale = max(u.lumaScale, 1.0);
-    float threshold = mix(0.012, 0.045, s) * scale;
+    float3 centerPerceptual = toPerceptualRGB(center, u.lumaScale, u.isLinear);
+    float threshold = mix(0.016, 0.06, s);
 
     for (int i = 0; i < 4; ++i) {
         float2 offset = dirs[i] * texel * radius;
         float3 sampleRGB = tex.sample(samp, clamp(in.uv + offset, float2(0.0), float2(1.0))).rgb;
-        float3 diff = abs(sampleRGB - center);
+        float3 samplePerceptual = toPerceptualRGB(sampleRGB, u.lumaScale, u.isLinear);
+        float3 diff = abs(samplePerceptual - centerPerceptual);
         maxDiff = max(maxDiff, max(diff.r, max(diff.g, diff.b)));
         sum += sampleRGB;
     }
@@ -98,8 +120,8 @@ fragment float4 debandFragment(
     float weight = 1.0 - smoothstep(threshold * 0.5, threshold, maxDiff);
     float3 result = mix(center, avg, weight * 0.75 * s);
 
-    if (u.colorSpaceMode <= 0.5) {
-        // Subtle triangular-PDF dither to break residual 8-bit quantization steps
+    if (u.isLinear <= 0.5) {
+        // Subtle triangular-PDF dither to break residual 8-bit quantization steps (encoded .bgra8Unorm only)
         float n1 = hash12(in.uv * dims + float2(17.0, 31.0));
         float n2 = hash12(in.uv * dims + float2(59.0, 83.0));
         float triNoise = (n1 - n2) * (s / 255.0);
@@ -130,9 +152,9 @@ fragment float4 anime4kFastFragment(
     float3 bc = tex.sample(samp, in.uv + float2(  0.0,  px.y)).rgb;
     float3 br = tex.sample(samp, in.uv + float2( px.x,  px.y)).rgb;
 
-    float lTL = computeLuma(tl, u.colorSpaceMode), lTC = computeLuma(tc, u.colorSpaceMode), lTR = computeLuma(tr, u.colorSpaceMode);
-    float lML = computeLuma(ml, u.colorSpaceMode), lMC = computeLuma(mc, u.colorSpaceMode), lMR = computeLuma(mr, u.colorSpaceMode);
-    float lBL = computeLuma(bl, u.colorSpaceMode), lBC = computeLuma(bc, u.colorSpaceMode), lBR = computeLuma(br, u.colorSpaceMode);
+    float lTL = computePerceptualLuma(tl, u), lTC = computePerceptualLuma(tc, u), lTR = computePerceptualLuma(tr, u);
+    float lML = computePerceptualLuma(ml, u), lMC = computePerceptualLuma(mc, u), lMR = computePerceptualLuma(mr, u);
+    float lBL = computePerceptualLuma(bl, u), lBC = computePerceptualLuma(bc, u), lBR = computePerceptualLuma(br, u);
 
     // Sobel gradient
     float gx = (lTR + 2.0 * lMR + lBR) - (lTL + 2.0 * lML + lBL);
@@ -144,8 +166,8 @@ fragment float4 anime4kFastFragment(
     float3 bwd = tex.sample(samp, clamp(in.uv - dir * px, float2(0.0), float2(1.0))).rgb;
 
     // Push toward the darker side along gradient for crisp line thinning & restoration
-    float lFwd = computeLuma(fwd, u.colorSpaceMode);
-    float lBwd = computeLuma(bwd, u.colorSpaceMode);
+    float lFwd = computePerceptualLuma(fwd, u);
+    float lBwd = computePerceptualLuma(bwd, u);
     float3 lineTarget = (lFwd < lBwd) ? fwd : bwd;
 
     float edgeWeight = clamp(grad * 1.5, 0.0, 1.0);
@@ -178,8 +200,8 @@ fragment float4 anime4kRefineFragment(
     float3 ml = tex.sample(samp, in.uv + float2(-px.x,   0.0)).rgb;
     float3 mr = tex.sample(samp, in.uv + float2( px.x,   0.0)).rgb;
 
-    float lTC = computeLuma(tc, u.colorSpaceMode), lBC = computeLuma(bc, u.colorSpaceMode);
-    float lML = computeLuma(ml, u.colorSpaceMode), lMR = computeLuma(mr, u.colorSpaceMode);
+    float lTC = computePerceptualLuma(tc, u), lBC = computePerceptualLuma(bc, u);
+    float lML = computePerceptualLuma(ml, u), lMR = computePerceptualLuma(mr, u);
 
     float2 grad = float2(lMR - lML, lBC - lTC);
     float gMag = length(grad);
@@ -232,10 +254,9 @@ fragment float4 casFragment(
     float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
     mxRGB = 0.5 * (mxRGB + mxRGB2);
 
-    // Luma-weighted contrast adaptation normalized by lumaScale for SDR [0,1] and EDR >1.0
-    float scale = max(u.lumaScale, 1.0);
-    float lMin = computeLuma(mnRGB, u.colorSpaceMode) / scale;
-    float lMax = max(computeLuma(mxRGB, u.colorSpaceMode) / scale, 1e-5);
+    // Luma-weighted contrast adaptation in working-space perceptual domain (SDR [0,1] and EDR >1.0)
+    float lMin = computePerceptualLuma(mnRGB, u);
+    float lMax = max(computePerceptualLuma(mxRGB, u), 1e-5);
     float amp = clamp(min(lMin, max(0.0, 2.0 - lMax)) / lMax, 0.0, 1.0);
     amp = sqrt(amp);
 

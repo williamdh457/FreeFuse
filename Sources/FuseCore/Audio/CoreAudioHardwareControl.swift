@@ -218,11 +218,21 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
 
     private let hal: CoreAudioHALBackend
     private let lock = NSLock()
-    private var savedDeviceID: AudioDeviceID?
-    private var savedSampleRate: Double?
-    private var appliedSampleRate: Double?
-    private var hogDeviceID: AudioDeviceID?
+    private var savedRatesByDevice: [AudioDeviceID: (original: Double, applied: Double)] = [:]
+    private var ownedHogDevices: Set<AudioDeviceID> = []
     private var defaultDeviceListenerToken: AnyObject?
+
+    internal var managedRateDeviceIDs: Set<AudioDeviceID> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(savedRatesByDevice.keys)
+    }
+
+    internal var managedHogDeviceIDs: Set<AudioDeviceID> {
+        lock.lock()
+        defer { lock.unlock() }
+        return ownedHogDevices
+    }
 
     public init(hal: CoreAudioHALBackend = SystemCoreAudioHAL()) {
         self.hal = hal
@@ -310,14 +320,9 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
             )
         }
 
-        if savedDeviceID == nil {
-            savedDeviceID = info.id
-            savedSampleRate = info.currentRate > 0 ? info.currentRate : nil
-        } else if savedDeviceID != info.id {
-            restoreLocked()
-            savedDeviceID = info.id
-            savedSampleRate = info.currentRate > 0 ? info.currentRate : nil
-        }
+        // Attempt to restore any previously managed devices other than the current default
+        // without clobbering entries that fail to restore.
+        restoreDevicesLocked(excluding: info.id)
 
         var hardwareRate = info.currentRate
         var matched = false
@@ -330,22 +335,38 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
             if info.currentRate > 0, abs(desiredRate - info.currentRate) <= 1.0 {
                 matched = true
                 hardwareRate = info.currentRate
-                appliedSampleRate = info.currentRate
-                notes.append("采样率已匹配")
-            } else if hal.setNominalSampleRate(desiredRate, on: info.id) {
-                if let actual = hal.nominalSampleRate(for: info.id) {
-                    hardwareRate = actual
-                    matched = abs(actual - desiredRate) <= 1.0
-                    if matched {
-                        appliedSampleRate = actual
+                if let existing = savedRatesByDevice[info.id] {
+                    if abs(info.currentRate - existing.original) <= 1.0 {
+                        savedRatesByDevice.removeValue(forKey: info.id)
+                    } else {
+                        savedRatesByDevice[info.id] = (original: existing.original, applied: info.currentRate)
                     }
-                    notes.append(matched ? "已切换设备采样率" : "设备未确认目标采样率")
-                } else {
-                    matched = false
-                    notes.append("读取设备采样率失败")
                 }
+                notes.append("采样率已匹配")
             } else {
-                notes.append("设置设备采样率失败")
+                let originalRate = savedRatesByDevice[info.id]?.original ?? (info.currentRate > 0 ? info.currentRate : nil)
+                if hal.setNominalSampleRate(desiredRate, on: info.id) {
+                    if let actual = hal.nominalSampleRate(for: info.id) {
+                        hardwareRate = actual
+                        matched = abs(actual - desiredRate) <= 1.0
+                        if let orig = originalRate {
+                            if abs(actual - orig) <= 1.0 {
+                                savedRatesByDevice.removeValue(forKey: info.id)
+                            } else {
+                                savedRatesByDevice[info.id] = (original: orig, applied: actual)
+                            }
+                        }
+                        notes.append(matched ? "已切换设备采样率" : "设备未确认目标采样率")
+                    } else {
+                        matched = false
+                        if let orig = originalRate {
+                            savedRatesByDevice[info.id] = (original: orig, applied: desiredRate)
+                        }
+                        notes.append("读取设备采样率失败")
+                    }
+                } else {
+                    notes.append("设置设备采样率失败")
+                }
             }
         } else {
             notes.append("设备不支持该采样率")
@@ -353,15 +374,11 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
 
         var exclusiveActive = false
         if exclusive {
-            if acquireHogMode(on: info.id) {
-                hogDeviceID = info.id
-                exclusiveActive = true
-                notes.append("已启用独占模式")
-            } else {
-                notes.append("独占模式不可用，已回退共享模式")
-            }
-        } else if hogDeviceID != nil {
-            releaseHogModeLocked()
+            let (acquired, hogNote) = acquireHogModeLocked(on: info.id)
+            exclusiveActive = acquired
+            notes.append(hogNote)
+        } else if ownedHogDevices.contains(info.id) {
+            releaseHogModeLocked(on: info.id)
         }
 
         return HiFiOutputStatus(
@@ -374,11 +391,11 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
         )
     }
 
-    /// Restores the original hardware sample rate and releases hog mode if acquired.
+    /// Restores the original hardware sample rate and releases hog mode on all managed devices.
     public func restore() {
         lock.lock()
         defer { lock.unlock() }
-        restoreLocked()
+        restoreDevicesLocked(excluding: nil)
     }
 
     // MARK: - Private HAL Helpers
@@ -386,77 +403,106 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
     private func handleDefaultOutputDeviceChanged() {
         lock.lock()
         let currentDefault = hal.defaultOutputDeviceID()
-        let needsCleanup = (savedDeviceID != nil && savedDeviceID != currentDefault)
-            || (hogDeviceID != nil && hogDeviceID != currentDefault)
-        if needsCleanup {
-            restoreLocked()
-        }
+        restoreDevicesLocked(excluding: currentDefault)
         let cb = onDefaultOutputDeviceChange
         lock.unlock()
         cb?()
     }
 
-    private func restoreLocked() {
-        releaseHogModeLocked()
-        var keepSavedRateState = false
-        if let devID = savedDeviceID, let origRate = savedSampleRate, origRate > 0 {
-            if let current = hal.nominalSampleRate(for: devID) {
-                let matchesApplied = appliedSampleRate.map { abs(current - $0) <= 1.0 } ?? true
-                if matchesApplied && abs(current - origRate) > 1.0 {
-                    if !hal.setNominalSampleRate(origRate, on: devID) {
-                        NSLog("CoreAudioHardwareControl: failed to restore sample rate %.1f on device %u", origRate, devID)
-                        keepSavedRateState = true
-                    }
-                }
-            }
+    private func restoreDevicesLocked(excluding excludedID: AudioDeviceID?) {
+        let hogDevices = Array(ownedHogDevices)
+        for devID in hogDevices where devID != excludedID {
+            releaseHogModeLocked(on: devID)
         }
-        if !keepSavedRateState {
-            savedDeviceID = nil
-            savedSampleRate = nil
-            appliedSampleRate = nil
+        let rateDevices = Array(savedRatesByDevice.keys)
+        for devID in rateDevices where devID != excludedID {
+            restoreSampleRateLocked(on: devID)
         }
     }
 
-    private func releaseHogModeLocked() {
-        guard let devID = hogDeviceID else { return }
+    private func restoreSampleRateLocked(on deviceID: AudioDeviceID) {
+        guard let record = savedRatesByDevice[deviceID], record.original > 0 else {
+            savedRatesByDevice.removeValue(forKey: deviceID)
+            return
+        }
+        guard let current = hal.nominalSampleRate(for: deviceID) else {
+            NSLog("CoreAudioHardwareControl: unable to read sample rate on device %u during restore; retaining saved record", deviceID)
+            return
+        }
+        if abs(current - record.original) <= 1.0 {
+            savedRatesByDevice.removeValue(forKey: deviceID)
+            return
+        }
+        if abs(current - record.applied) > 1.0 {
+            // External software changed the rate away from what we applied; do not clobber it.
+            savedRatesByDevice.removeValue(forKey: deviceID)
+            return
+        }
+        guard hal.setNominalSampleRate(record.original, on: deviceID) else {
+            NSLog("CoreAudioHardwareControl: failed to restore sample rate %.1f on device %u", record.original, deviceID)
+            return
+        }
+        guard let after = hal.nominalSampleRate(for: deviceID), abs(after - record.original) <= 1.0 else {
+            NSLog("CoreAudioHardwareControl: unconfirmed sample rate restore on device %u; retaining saved record", deviceID)
+            return
+        }
+        savedRatesByDevice.removeValue(forKey: deviceID)
+    }
+
+    private func releaseHogModeLocked(on deviceID: AudioDeviceID) {
+        guard ownedHogDevices.contains(deviceID) else { return }
         let selfPID = getpid()
-        guard let owner = hal.hogOwnerPID(on: devID) else {
-            NSLog("CoreAudioHardwareControl: unable to read hog owner on device %u during release", devID)
+        guard let owner = hal.hogOwnerPID(on: deviceID) else {
+            NSLog("CoreAudioHardwareControl: unable to read hog owner on device %u during release; retaining lease", deviceID)
             return
         }
         guard owner == selfPID else {
-            hogDeviceID = nil
+            ownedHogDevices.remove(deviceID)
             return
         }
-        guard hal.setHogOwnerPID(-1, on: devID) else {
-            NSLog("CoreAudioHardwareControl: failed to write -1 to release hog mode on device %u", devID)
+        guard hal.setHogOwnerPID(-1, on: deviceID) else {
+            NSLog("CoreAudioHardwareControl: failed to write -1 to release hog mode on device %u; retaining lease", deviceID)
             return
         }
-        let after = hal.hogOwnerPID(on: devID)
-        if after == selfPID {
-            NSLog("CoreAudioHardwareControl: hog mode still owned by pid %d after release on device %u", selfPID, devID)
+        guard let after = hal.hogOwnerPID(on: deviceID), after != selfPID else {
+            NSLog("CoreAudioHardwareControl: hog release unconfirmed on device %u; retaining lease", deviceID)
             return
         }
-        hogDeviceID = nil
+        ownedHogDevices.remove(deviceID)
     }
 
-    private func acquireHogMode(on deviceID: AudioDeviceID) -> Bool {
+    private func acquireHogModeLocked(on deviceID: AudioDeviceID) -> (active: Bool, note: String) {
         let selfPID = getpid()
+        if ownedHogDevices.contains(deviceID) {
+            guard let owner = hal.hogOwnerPID(on: deviceID) else {
+                return (false, "独占模式状态读取失败，已回退共享模式")
+            }
+            if owner == selfPID {
+                return (true, "已启用独占模式")
+            }
+            ownedHogDevices.remove(deviceID)
+        }
+
         guard let currentOwner = hal.hogOwnerPID(on: deviceID) else {
-            return false
+            return (false, "独占模式不可用，已回退共享模式")
         }
         if currentOwner == selfPID {
-            return true
+            // Already held by same PID prior to this instance's lease: do not hijack or later release it.
+            return (false, "设备已由进程内其他模块独占，未接管")
         }
         if currentOwner != -1 {
-            return false
+            return (false, "独占模式不可用，已回退共享模式")
         }
         guard hal.isHogModeSettable(on: deviceID) else {
-            return false
+            return (false, "独占模式不可用，已回退共享模式")
         }
         guard hal.setHogOwnerPID(selfPID, on: deviceID) else {
-            return false
+            return (false, "独占模式不可用，已回退共享模式")
         }
-        return hal.hogOwnerPID(on: deviceID) == selfPID
+        guard hal.hogOwnerPID(on: deviceID) == selfPID else {
+            return (false, "独占模式不可用，已回退共享模式")
+        }
+        ownedHogDevices.insert(deviceID)
+        return (true, "已启用独占模式")
     }
 }
