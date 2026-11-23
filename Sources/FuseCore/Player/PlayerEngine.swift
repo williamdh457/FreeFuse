@@ -115,6 +115,7 @@ public final class PlayerEngine: @unchecked Sendable {
     private var lastOpenRequest: OpenRequest?
     private var wantsPlay = true
     private var seekGeneration = 0
+    private var lastDiscProgramGeneration: UInt64 = 0
     private var bufferReloads = 0
     private var decoderPreference: DecoderPreference = .automatic
     private var fallbackReason: String?
@@ -184,6 +185,7 @@ public final class PlayerEngine: @unchecked Sendable {
             let d = try Demuxer(url: req.url, options: opts)
             demuxer = d; info = d.info
             let menu = d.discMenu
+            lastDiscProgramGeneration = menu?.programGeneration ?? 0
             stateLock.lock(); _discMenu = menu; stateLock.unlock()
             menu?.onProgramChange = { [weak self] action in
                 self?.control.async { [weak self] in
@@ -293,6 +295,7 @@ public final class PlayerEngine: @unchecked Sendable {
     private func _close() {
         audioRecoveryEpoch += 1; audioRecoveryWork?.cancel(); audioRecoveryWork = nil; audioNeedsReconfiguration = false
         seekGeneration += 1
+        lastDiscProgramGeneration = 0
         isSeeking = false; bufferReloads = 0
         audioDemuxer?.stop(); audioDemuxer = nil; externalAudioURL = nil
         subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil
@@ -571,13 +574,56 @@ public final class PlayerEngine: @unchecked Sendable {
         }
     }
 
+    private func resolveDiscAudioStreamIndex(_ raw: Int) -> Int? {
+        guard raw >= 0, raw != 0xfff, let info = demuxer?.info, !info.audioStreams.isEmpty else { return nil }
+        if discMenu is BlurayMenuSource {
+            if raw >= 1, raw <= info.audioStreams.count {
+                return info.audioStreams[raw - 1].index
+            }
+        } else if raw < info.audioStreams.count {
+            return info.audioStreams[raw].index
+        }
+        if info.audioStreams.contains(where: { $0.index == raw }) {
+            return raw
+        }
+        return nil
+    }
+
+    private func resolveDiscSubtitleStreamIndex(_ raw: Int) -> Int? {
+        guard raw >= 0, raw != 0xfff, let info = demuxer?.info, !info.subtitleStreams.isEmpty else { return nil }
+        if discMenu is BlurayMenuSource {
+            if raw >= 1, raw <= info.subtitleStreams.count {
+                return info.subtitleStreams[raw - 1].index
+            }
+        } else if raw < info.subtitleStreams.count {
+            return info.subtitleStreams[raw].index
+        }
+        if info.subtitleStreams.contains(where: { $0.index == raw }) {
+            return raw
+        }
+        return nil
+    }
+
     private func handleDiscProgramChange(_ action: DiscNavigationAction) {
         switch action {
-        case .selectAudio(let streamIndex):
-            _selectAudio(streamIndex)
-        case .selectSubtitle(let streamIndex):
-            try? attachSubtitle(streamIndex.map { .embedded($0) }, refresh: true)
-        case .programChanged, .jumpTitle:
+        case .selectAudio(let rawIndex):
+            if let resolved = resolveDiscAudioStreamIndex(rawIndex) {
+                _selectAudio(resolved)
+            }
+        case .selectSubtitle(let rawIndex):
+            guard let rawIndex, rawIndex != 0xfff else {
+                try? attachSubtitle(nil, refresh: true)
+                return
+            }
+            if let resolved = resolveDiscSubtitleStreamIndex(rawIndex) {
+                try? attachSubtitle(.embedded(resolved), refresh: true)
+            }
+        case .programChanged(let generation), .jumpTitle(_, let generation):
+            // Ignore stale or duplicate program-switch notifications, as well as events already superseded
+            // by a newer generation staged on the disc menu controller.
+            guard generation > lastDiscProgramGeneration else { return }
+            if let menu = discMenu, generation < menu.programGeneration { return }
+            lastDiscProgramGeneration = generation
             if let menu = discMenu as? (any DiscMenuController & ByteSource) {
                 rebuildForDiscProgramSwitch(menu: menu)
                 return
@@ -616,13 +662,14 @@ public final class PlayerEngine: @unchecked Sendable {
         videoDecoder?.stop(); audioDecoder?.stop(); passthrough?.stop(); passthrough = nil
         clock.pause(); audioOutput?.flush(serial: 0)
         presenter.attach(nil); presenter.reset()
+        // Release every owner of the old Demuxer so its AVIO is fully closed before mutating activeSource.
         videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
         tracks = PlayerTracks()
         setLastFrameFELApplied(false)
         setState(.buffering)
 
-        // Prepare the retained disc menu source AFTER stopping the old demuxer so cancellation
-        // is cleared, the new PGC/Title/Menu slice is built, and stream offset resets to 0.
+        // Prepare the retained disc menu source AFTER stopping and releasing the old demuxer so
+        // cancellation is cleared, activeSource switches to the new PGC/Title/Menu, and offset resets to 0.
         menu.prepareForProgramSwitch()
 
         do {
@@ -634,52 +681,95 @@ public final class PlayerEngine: @unchecked Sendable {
                 else if menu is DVDMenuSource { opts.formatHint = "mpeg" }
             }
             let d = try Demuxer(url: req?.url ?? "", options: opts)
-            demuxer = d; info = d.info
-            let activeMenu = d.discMenu ?? menu
-            stateLock.lock(); _discMenu = activeMenu; stateLock.unlock()
-            activeMenu.onProgramChange = { [weak self] action in
-                self?.control.async { [weak self] in
-                    self?.handleDiscProgramChange(action)
+            try startRebuiltDiscDemuxer(d, activeMenu: d.discMenu ?? menu, req: req, wasPlaying: wasPlaying, generation: gen)
+        } catch {
+            // If probing or rebuilding the switched interactive program fails, fall back to standard
+            // non-menu main-feature playback (DVDSource / BluraySource) instead of getting stuck in .failed.
+            audioOutput?.detach()
+            systemVideo?.stop(); systemVideo = nil
+            demuxer?.stop()
+            videoDecoder?.stop(); audioDecoder?.stop(); passthrough?.stop(); passthrough = nil
+            presenter.attach(nil); presenter.reset()
+            videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
+            tracks = PlayerTracks()
+            menu.cancel()
+            stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; stateLock.unlock()
+            fallbackReason = "disc-menu-switch-fallback: \(error)"
+            guard let req, !req.url.isEmpty else {
+                fail(error)
+                return
+            }
+            do {
+                var fallbackOpts = req.options
+                fallbackOpts.source = nil
+                fallbackOpts.discInteractiveMenus = false
+                fallbackOpts.formatHint = nil
+                let fallbackDemuxer = try Demuxer(url: req.url, options: fallbackOpts)
+                try startRebuiltDiscDemuxer(fallbackDemuxer, activeMenu: nil, req: req, wasPlaying: wasPlaying, generation: gen)
+            } catch let fallbackError {
+                fail(fallbackError)
+            }
+        }
+    }
+
+    private func startRebuiltDiscDemuxer(
+        _ d: Demuxer,
+        activeMenu: DiscMenuController?,
+        req: OpenRequest?,
+        wasPlaying: Bool,
+        generation gen: Int
+    ) throws {
+        demuxer = d; info = d.info
+        stateLock.lock(); _discMenu = activeMenu; stateLock.unlock()
+        activeMenu?.onProgramChange = { [weak self] action in
+            self?.control.async { [weak self] in
+                self?.handleDiscProgramChange(action)
+            }
+        }
+        let ctx = d.ctx!
+        let v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        var a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v >= 0 ? v : -1, nil, 0)
+        if let langs = req?.preferredAudioLanguages,
+           let lang = preferredAudio(d.info, langs) { a = Int32(lang) }
+        if v >= 0, !(d.info.streams[Int(v)].isAttachedPic) {
+            tracks.video = Int(v)
+            let st = d.info.streams[Int(v)]
+            let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
+                output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
+                needsComposition: activeMenu != nil || requiresComposition || postProcessActive || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || renderSettings.requiresMetalComposition || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+                interlaced: st.isInterlaced,
+                rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
+            videoRouteReason = route.reason
+            if route.path == .system {
+                do { systemVideo = try SystemVideoRenderer(demuxer: d, streamIndex: Int(v), clock: clock) }
+                catch {
+                    fallbackReason = "system video initialization rejected: \(error)"
+                    videoRouteReason = "system-rejected-use-metal"
                 }
             }
-            let ctx = d.ctx!
-            let v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
-            var a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v >= 0 ? v : -1, nil, 0)
-            if let langs = req?.preferredAudioLanguages,
-               let lang = preferredAudio(d.info, langs) { a = Int32(lang) }
-            if v >= 0, !(d.info.streams[Int(v)].isAttachedPic) {
-                tracks.video = Int(v)
-                let st = d.info.streams[Int(v)]
-                let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
-                    output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: true,
-                    interlaced: st.isInterlaced,
-                    rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
-                videoRouteReason = route.reason
+            if systemVideo == nil {
                 let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req?.hardwareDecoding ?? true, preference: decoderPreference)
                 vd.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
                 videoDecoder = vd; presenter.attach(vd.output)
             }
-            if a >= 0 { try startAudio(Int(a)) }
-            if let v = tracks.video {
-                let st = d.info.streams[v]
-                let rot = st.clockwiseRotation
-                let sz = (rot == 90 || rot == 270)
-                    ? CGSize(width: st.height, height: st.width)
-                    : CGSize(width: st.width, height: st.height)
-                subtitles.storageSize = sz
-                secondarySubtitles.storageSize = sz
-                danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
-            }
-            clock.setTime(0, running: false)
-            wantsPlay = wasPlaying
-            videoDecoder?.start(); systemVideo?.start()
-            audioDecoder?.start(); passthrough?.start()
-            d.start()
-            prerollThenStart(at: 0, generation: gen)
-        } catch {
-            fail(error)
         }
+        if a >= 0 { try startAudio(Int(a)) }
+        if let v = tracks.video {
+            let st = d.info.streams[v]
+            let rot = st.clockwiseRotation
+            let sz = (rot == 90 || rot == 270)
+                ? CGSize(width: st.height, height: st.width)
+                : CGSize(width: st.width, height: st.height)
+            subtitles.storageSize = sz
+            secondarySubtitles.storageSize = sz
+            danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
+        }
+        clock.setTime(0, running: false)
+        wantsPlay = wasPlaying
+        videoDecoder?.start(); systemVideo?.start()
+        audioDecoder?.start(); passthrough?.start()
+        d.start()
+        prerollThenStart(at: 0, generation: gen)
     }
 
     private func reconsiderVideoRoute() {

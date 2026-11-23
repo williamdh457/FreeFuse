@@ -70,6 +70,26 @@ struct AudioTags: Sendable {
         return tags.cover == nil ? tags.withFolderCover(url) : tags
     }
 
+    /// Full stream-info probe fallback when lightweight header read could not determine the preferred audio sample rate.
+    static func probePreferredAudioSampleRate(_ url: URL) -> Int32 {
+        var ctx: UnsafeMutablePointer<AVFormatContext>?
+        guard avformat_open_input(&ctx, url.path, nil, nil) == 0, let fmt = ctx else { return 0 }
+        defer { avformat_close_input(&ctx) }
+        _ = avformat_find_stream_info(fmt, nil)
+        let bestVideo = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
+        let bestAudio = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, bestVideo >= 0 ? bestVideo : -1, nil, 0)
+        if bestAudio >= 0, let st = fmt.pointee.streams[Int(bestAudio)] {
+            return st.pointee.codecpar.pointee.sample_rate
+        }
+        for i in 0..<Int(fmt.pointee.nb_streams) {
+            guard let par = fmt.pointee.streams[i]?.pointee.codecpar.pointee,
+                  par.codec_type == AVMEDIA_TYPE_AUDIO,
+                  par.sample_rate > 0 else { continue }
+            return par.sample_rate
+        }
+        return 0
+    }
+
     private static func dictionary(_ dict: OpaquePointer?) -> [String: String] {
         var out: [String: String] = [:]
         var entry: UnsafeMutablePointer<AVDictionaryEntry>?
@@ -216,10 +236,17 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             let saved = tags.duration >= 600 ? QuickProgressStore.shared.position(for: url) ?? 0 : 0
             let prePrefs = Preferences.load()
             self.lastHiFiPrefs = (prePrefs.hifiAutoSampleRate, prePrefs.hifiExclusiveMode)
-            // Confirm selected audio track sample rate before starting CoreAudio output.
-            if prePrefs.hifiAutoSampleRate, tags.sampleRate > 0 {
+            // Determine preferred audio track sample rate via AVFormatContext and match HAL BEFORE starting playback.
+            var preStartSampleRate = tags.sampleRate
+            if prePrefs.hifiAutoSampleRate, preStartSampleRate <= 0 {
+                preStartSampleRate = await Task.detached(priority: .userInitiated) {
+                    AudioTags.probePreferredAudioSampleRate(url)
+                }.value
+                guard token == self.token else { return }
+            }
+            if prePrefs.hifiAutoSampleRate, preStartSampleRate > 0 {
                 self.hifiStatus = self.hardwareControl.matchSampleRate(
-                    Double(tags.sampleRate),
+                    Double(preStartSampleRate),
                     exclusive: prePrefs.hifiExclusiveMode
                 )
             } else {
@@ -236,15 +263,17 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 let selectedIdx = s.engine.tracks.audio
                 let streamRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
                     ?? s.engine.info?.audioStreams.first?.sampleRate
-                let actualRate = streamRate.map { Int($0) } ?? Int(tags.sampleRate)
+                let actualRate = streamRate.map { Int($0) } ?? Int(preStartSampleRate)
+                let prefsChanged = (prefs.hifiAutoSampleRate != prePrefs.hifiAutoSampleRate)
+                    || (prefs.hifiExclusiveMode != prePrefs.hifiExclusiveMode)
                 if prefs.hifiAutoSampleRate, actualRate > 0 {
-                    if actualRate != Int(tags.sampleRate) || self.hifiStatus == nil {
+                    if actualRate != Int(preStartSampleRate) || prefsChanged || self.hifiStatus == nil {
                         self.hifiStatus = self.hardwareControl.matchSampleRate(
                             Double(actualRate),
                             exclusive: prefs.hifiExclusiveMode
                         )
                     }
-                } else {
+                } else if !prefs.hifiAutoSampleRate {
                     self.hardwareControl.restore()
                     self.hifiStatus = nil
                 }

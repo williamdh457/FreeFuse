@@ -59,6 +59,7 @@ final class PluginRuntime: @unchecked Sendable {
     private var _isTornDown = false
     private var _childPID: Int32?
     private var process: Process?
+    private var processExitFlag: PluginProcessExitFlag?
     private var stdinPipe: Pipe?
     private var stdoutPipe: Pipe?
     private var stderrPipe: Pipe?
@@ -123,7 +124,8 @@ final class PluginRuntime: @unchecked Sendable {
 
     func start(
         initialSnapshot: PluginPlayerSnapshot,
-        sessionID: String? = nil,
+        sessionID: UUID? = nil,
+        playbackEpoch: UUID? = nil,
         windowID: Int? = nil,
         completion: @escaping @MainActor @Sendable (Result<[PluginMenuItem], Error>) -> Void
     ) {
@@ -163,6 +165,7 @@ final class PluginRuntime: @unchecked Sendable {
 
             let capturedInstanceID = self.instanceID
             let capturedPluginID = self.manifest.id
+            let exitFlag = PluginProcessExitFlag()
 
             outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
@@ -176,6 +179,7 @@ final class PluginRuntime: @unchecked Sendable {
             }
 
             proc.terminationHandler = { [weak self] terminatedProc in
+                exitFlag.markExited()
                 guard let self else { return }
                 let wasTornDown = self.isTornDown
                 let status = terminatedProc.terminationStatus
@@ -203,6 +207,7 @@ final class PluginRuntime: @unchecked Sendable {
             do {
                 try proc.run()
             } catch {
+                exitFlag.markExited()
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 try? inPipe.fileHandleForWriting.close()
                 try? outPipe.fileHandleForReading.close()
@@ -219,11 +224,12 @@ final class PluginRuntime: @unchecked Sendable {
             if self._isTornDown {
                 self.stateLock.unlock()
                 outPipe.fileHandleForReading.readabilityHandler = nil
-                Self.terminateAndForceKill(proc, pid: pid, on: self.watchdogQueue)
+                PluginProcessTermination.terminateAndForceKill(proc, pid: pid, exitFlag: exitFlag, on: self.watchdogQueue)
                 Task { @MainActor in completion(.success([])) }
                 return
             }
             self.process = proc
+            self.processExitFlag = exitFlag
             self._childPID = pid
             self.stdinPipe = inPipe
             self.stdoutPipe = outPipe
@@ -245,6 +251,7 @@ final class PluginRuntime: @unchecked Sendable {
                 approvedPermissions: Array(self.approvedPermissions),
                 initialSnapshot: initialSnapshot.ipcSnapshot,
                 initialSessionID: sessionID,
+                initialPlaybackEpoch: playbackEpoch ?? initialSnapshot.playbackEpoch,
                 initialWindowID: windowID,
                 initialPreferences: self.initialPreferences
             ))
@@ -254,7 +261,8 @@ final class PluginRuntime: @unchecked Sendable {
 
     func updateSnapshot(
         _ snapshot: PluginPlayerSnapshot,
-        sessionID: String? = nil,
+        sessionID: UUID? = nil,
+        playbackEpoch: UUID? = nil,
         windowID: Int? = nil
     ) {
         guard !isTornDown else { return }
@@ -262,6 +270,7 @@ final class PluginRuntime: @unchecked Sendable {
             guard let self, !self.isTornDown else { return }
             self.sendRequestOnIOQueue(.updateSnapshot(.init(
                 sessionID: sessionID,
+                playbackEpoch: playbackEpoch ?? snapshot.playbackEpoch,
                 windowID: windowID,
                 snapshot: snapshot.ipcSnapshot
             )))
@@ -271,7 +280,8 @@ final class PluginRuntime: @unchecked Sendable {
     func dispatchEvent(
         _ name: String,
         payload: [String: PluginSendableValue],
-        sessionID: String? = nil,
+        sessionID: UUID? = nil,
+        playbackEpoch: UUID? = nil,
         windowID: Int? = nil
     ) {
         guard !isTornDown else { return }
@@ -284,6 +294,7 @@ final class PluginRuntime: @unchecked Sendable {
                 seq: seq,
                 name: name,
                 sessionID: sessionID,
+                playbackEpoch: playbackEpoch,
                 windowID: windowID,
                 payload: payload.mapValues(\.ipcValue)
             )))
@@ -292,7 +303,8 @@ final class PluginRuntime: @unchecked Sendable {
 
     func invokeMenuItem(
         id: String,
-        sessionID: String? = nil,
+        sessionID: UUID? = nil,
+        playbackEpoch: UUID? = nil,
         windowID: Int? = nil
     ) {
         guard !isTornDown else { return }
@@ -305,6 +317,7 @@ final class PluginRuntime: @unchecked Sendable {
                 seq: seq,
                 itemID: id,
                 sessionID: sessionID,
+                playbackEpoch: playbackEpoch,
                 windowID: windowID
             )))
         }
@@ -312,7 +325,7 @@ final class PluginRuntime: @unchecked Sendable {
 
     /// 非阻塞立即停用：撤销宿主能力、关闭管道、`terminate()` 并在 50ms 后 `SIGKILL` 强杀。
     func teardown() {
-        let (proc, pid, inP, outP, errP, pendingWatchdogs, pendingStart) = detachResourcesForTeardown()
+        let (proc, pid, exitFlag, inP, outP, errP, pendingWatchdogs, pendingStart) = detachResourcesForTeardown()
         for work in pendingWatchdogs { work.cancel() }
         outP?.fileHandleForReading.readabilityHandler = nil
         try? inP?.fileHandleForWriting.close()
@@ -322,22 +335,22 @@ final class PluginRuntime: @unchecked Sendable {
         if let pendingStart {
             Task { @MainActor in pendingStart(.success([])) }
         }
-        if let proc, let pid {
-            Self.terminateAndForceKill(proc, pid: pid, on: watchdogQueue)
+        if let proc, let pid, let exitFlag {
+            PluginProcessTermination.terminateAndForceKill(proc, pid: pid, exitFlag: exitFlag, on: watchdogQueue)
         }
     }
 
     /// 因超时或异步回路强杀子进程。
     func forceKill(reason: PluginRuntimeError) {
-        let (proc, pid, inP, outP, errP, pendingWatchdogs, pendingStart) = detachResourcesForTeardown()
+        let (proc, pid, exitFlag, inP, outP, errP, pendingWatchdogs, pendingStart) = detachResourcesForTeardown()
         for work in pendingWatchdogs { work.cancel() }
         outP?.fileHandleForReading.readabilityHandler = nil
         try? inP?.fileHandleForWriting.close()
         try? outP?.fileHandleForReading.close()
         try? errP?.fileHandleForReading.close()
 
-        if let proc, let pid {
-            Self.terminateAndForceKill(proc, pid: pid, on: watchdogQueue)
+        if let proc, let pid, let exitFlag {
+            PluginProcessTermination.terminateAndForceKill(proc, pid: pid, exitFlag: exitFlag, on: watchdogQueue)
         }
 
         if let pendingStart {
@@ -346,18 +359,6 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     // MARK: - Process Termination & Watchdog
-
-    private static func terminateAndForceKill(_ proc: Process, pid: Int32, on queue: DispatchQueue) {
-        guard pid > 0 else { return }
-        if proc.isRunning {
-            proc.terminate()
-        }
-        queue.asyncAfter(deadline: .now() + .milliseconds(PluginIPCLimits.sigkillGraceMs)) {
-            if proc.isRunning || Darwin.kill(pid, 0) == 0 {
-                _ = Darwin.kill(pid, SIGKILL)
-            }
-        }
-    }
 
     private func armWatchdog(key: String, operation: String) {
         let work = DispatchWorkItem { [weak self] in
@@ -416,6 +417,7 @@ final class PluginRuntime: @unchecked Sendable {
     private func detachResourcesForTeardown() -> (
         Process?,
         Int32?,
+        PluginProcessExitFlag?,
         Pipe?,
         Pipe?,
         Pipe?,
@@ -427,6 +429,7 @@ final class PluginRuntime: @unchecked Sendable {
         _isTornDown = true
         let proc = process
         let pid = _childPID
+        let exitFlag = processExitFlag
         let inP = stdinPipe
         let outP = stdoutPipe
         let errP = stderrPipe
@@ -434,13 +437,14 @@ final class PluginRuntime: @unchecked Sendable {
         let pendingStart = startCompletion
 
         process = nil
+        processExitFlag = nil
         _childPID = nil
         stdinPipe = nil
         stdoutPipe = nil
         stderrPipe = nil
         watchdogs.removeAll()
         startCompletion = nil
-        return (proc, pid, inP, outP, errP, items, pendingStart)
+        return (proc, pid, exitFlag, inP, outP, errP, items, pendingStart)
     }
 
     private func cleanupAfterExit() {
@@ -454,6 +458,7 @@ final class PluginRuntime: @unchecked Sendable {
         stdinPipe = nil
         stderrPipe = nil
         process = nil
+        processExitFlag = nil
         _childPID = nil
         stateLock.unlock()
 

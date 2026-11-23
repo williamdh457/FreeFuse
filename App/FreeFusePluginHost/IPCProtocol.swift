@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// 插件 IPC 常量限制（宿主与 `FreeFusePluginHost` 共享）。
@@ -6,12 +7,124 @@ enum PluginIPCLimits {
     static let maxRequestBodyBytes = 64 * 1024
     static let maxResponseBodyBytes = 1024 * 1024
     static let maxConcurrentRequests = 4
+    static let maxConcurrentDNSLookups = 4
     static let maxRedirectHops = 3
     static let requestTimeoutSeconds: TimeInterval = 15
     static let executionBudgetMs = 500
     static let sigkillGraceMs = 50
     static let maxStdinLineBytes = 2 * 1024 * 1024
     static let maxStdoutLineBytes = 256 * 1024
+
+    // Helper 端 IPC 发送前令牌桶限流，防止单次回调海量创建宿主主线程任务
+    static let controlIPCMaxBurst = 20
+    static let controlIPCRefillPerSecond: Double = 20
+    static let logIPCMaxBurst = 30
+    static let logIPCRefillPerSecond: Double = 30
+    static let preferenceIPCMaxBurst = 20
+    static let preferenceIPCRefillPerSecond: Double = 20
+    static let ipcThrottleNoticeIntervalNs: UInt64 = 1_000_000_000
+}
+
+/// 轻量令牌桶限流器（用于 Helper 端 IPC 发送前配额控制）。
+struct PluginIPCTokenBucket: Sendable {
+    let capacity: Double
+    let refillPerSecond: Double
+    private var tokens: Double
+    private var lastRefillNs: UInt64
+
+    init(
+        capacity: Int,
+        refillPerSecond: Double,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) {
+        self.capacity = max(1, Double(capacity))
+        self.refillPerSecond = max(0, refillPerSecond)
+        self.tokens = self.capacity
+        self.lastRefillNs = nowNs
+    }
+
+    mutating func consume(
+        cost: Double = 1.0,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        if nowNs > lastRefillNs {
+            let elapsedSec = Double(nowNs - lastRefillNs) / 1_000_000_000.0
+            tokens = min(capacity, tokens + elapsedSec * refillPerSecond)
+            lastRefillNs = nowNs
+        }
+        guard tokens >= cost else {
+            return false
+        }
+        tokens -= cost
+        return true
+    }
+}
+
+/// 播放代次校验结果（宿主消费插件控制命令前必须通过）。
+enum PluginControlEpochDecision: Equatable, Sendable {
+    case allow
+    case rejectMissingEpoch
+    case rejectSessionNotFound
+    case rejectStaleEpoch(expected: UUID, actual: UUID)
+}
+
+/// 播放代次门控逻辑（供 `PluginManager` 与沙盒测试共享）。
+enum PluginPlaybackSessionGate {
+    static func validate(
+        commandEpoch: UUID?,
+        activeSessionEpoch: UUID?
+    ) -> PluginControlEpochDecision {
+        guard let commandEpoch else {
+            return .rejectMissingEpoch
+        }
+        guard let activeSessionEpoch else {
+            return .rejectSessionNotFound
+        }
+        guard activeSessionEpoch == commandEpoch else {
+            return .rejectStaleEpoch(expected: activeSessionEpoch, actual: commandEpoch)
+        }
+        return .allow
+    }
+}
+
+/// 线程安全的子进程退出标记：由 `Process.terminationHandler` 置位，消除延迟 `SIGKILL` 时的 PID 复用风险。
+final class PluginProcessExitFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _hasExited = false
+
+    var hasExited: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _hasExited
+    }
+
+    func markExited() {
+        lock.lock()
+        _hasExited = true
+        lock.unlock()
+    }
+}
+
+/// 安全的子进程终止与延迟强杀：只检查 `!exitFlag.hasExited && proc.isRunning`，绝不使用 `kill(pid, 0)`。
+enum PluginProcessTermination {
+    static func terminateAndForceKill(
+        _ proc: Process,
+        pid: Int32,
+        exitFlag: PluginProcessExitFlag,
+        on queue: DispatchQueue,
+        graceMs: Int = PluginIPCLimits.sigkillGraceMs,
+        killHandler: @escaping @Sendable (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) }
+    ) {
+        guard pid > 0, !exitFlag.hasExited else { return }
+        if proc.isRunning {
+            proc.terminate()
+        }
+        queue.asyncAfter(deadline: .now() + .milliseconds(graceMs)) {
+            if !exitFlag.hasExited && proc.isRunning {
+                _ = killHandler(pid, SIGKILL)
+            }
+        }
+    }
 }
 
 /// 可在宿主与独立 Helper 进程间编解码的轻量 JSON 值类型。
@@ -151,6 +264,7 @@ struct PluginIPCPlayerSnapshot: Codable, Sendable, Equatable {
     var rate: Double = 1
     var volume: Double = 1
     var title: String = ""
+    var playbackEpoch: UUID? = nil
     var audioTracks: [AudioTrack] = []
     var subtitleTracks: [SubtitleTrack] = []
 }
@@ -171,13 +285,15 @@ enum PluginHostRequest: Codable, Sendable {
         let scriptBase64: String
         let approvedPermissions: [String]
         let initialSnapshot: PluginIPCPlayerSnapshot
-        let initialSessionID: String?
+        let initialSessionID: UUID?
+        let initialPlaybackEpoch: UUID?
         let initialWindowID: Int?
         let initialPreferences: [String: PluginIPCValue]
     }
 
     struct SnapshotPayload: Codable, Sendable {
-        let sessionID: String?
+        let sessionID: UUID?
+        let playbackEpoch: UUID?
         let windowID: Int?
         let snapshot: PluginIPCPlayerSnapshot
     }
@@ -185,7 +301,8 @@ enum PluginHostRequest: Codable, Sendable {
     struct EventPayload: Codable, Sendable {
         let seq: Int
         let name: String
-        let sessionID: String?
+        let sessionID: UUID?
+        let playbackEpoch: UUID?
         let windowID: Int?
         let payload: [String: PluginIPCValue]
     }
@@ -193,7 +310,8 @@ enum PluginHostRequest: Codable, Sendable {
     struct MenuInvokePayload: Codable, Sendable {
         let seq: Int
         let itemID: String
-        let sessionID: String?
+        let sessionID: UUID?
+        let playbackEpoch: UUID?
         let windowID: Int?
     }
 
@@ -254,7 +372,8 @@ enum PluginControlAction: Codable, Sendable, Equatable {
 enum PluginHostEvent: Codable, Sendable {
     struct ControlPayload: Codable, Sendable {
         let instanceID: String
-        let sessionID: String?
+        let sessionID: UUID?
+        let playbackEpoch: UUID?
         let windowID: Int?
         let action: PluginControlAction
     }

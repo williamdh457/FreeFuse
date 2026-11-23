@@ -602,4 +602,125 @@ final class BackendTests: XCTestCase {
         XCTAssertEqual(afterBadEpisode.missingFiles, 0)
         XCTAssertEqual(afterBadEpisode.totalFiles, 4)
     }
+
+    func testNASTruncatedSublistAntiDeletionEndToEndWithRealGRDB() async throws {
+        enum SublistMode: Sendable {
+            case initialComplete
+            case truncatedDeclaredTotal
+            case truncatedMissingTotal
+        }
+        final class TruncatedSublistStub: URLProtocol, @unchecked Sendable {
+            static let lock = NSLock()
+            static var mode: SublistMode = .initialComplete
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let mode = Self.lock.withLock { Self.mode }
+                let json: String
+                switch url.path {
+                case "/v/api/v1/mediadb/list":
+                    json = #"{"code":0,"data":[{"guid":"lib-main","name":"NAS影库","type":"mixed"}]}"#
+                case "/v/api/v1/item/list":
+                    // Top-level listing is always complete and authoritative (total == 3).
+                    json = #"{"code":0,"data":{"total":3,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"media_list":[{"guid":"v2","width":3840,"height":2160}]},{"guid":"s1","title":"Three Body","type":"tv","year":2023}]}}"#
+                case "/v/api/v1/season/list":
+                    json = #"{"code":0,"data":{"total":1,"list":[{"guid":"sea1","title":"Season 1","type":"season","season_number":1}]}}"#
+                case "/v/api/v1/episode/list":
+                    switch mode {
+                    case .initialComplete:
+                        json = #"{"code":0,"data":{"total":2,"list":[{"guid":"ep1","title":"Episode 1","type":"episode","season_number":1,"episode_number":1,"media_list":[{"guid":"ev1"}]},{"guid":"ep2","title":"Episode 2","type":"episode","season_number":1,"episode_number":2,"media_list":[{"guid":"ev2"}]}]}}"#
+                    case .truncatedDeclaredTotal:
+                        // Valid format, but truncated: declares total=2 while only returning ep1.
+                        json = #"{"code":0,"data":{"total":2,"list":[{"guid":"ep1","title":"Episode 1","type":"episode","season_number":1,"episode_number":1,"media_list":[{"guid":"ev1"}]}]}}"#
+                    case .truncatedMissingTotal:
+                        // Valid format, omits total/count and silently drops ep2.
+                        json = #"{"code":0,"data":[{"guid":"ep1","title":"Episode 1","type":"episode","season_number":1,"episode_number":1,"media_list":[{"guid":"ev1"}]}]}"#
+                    }
+                default:
+                    let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "dev.freefuse.backend.nas.sublist." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [TruncatedSublistStub.self]
+        let urlSession = URLSession(configuration: sessionCfg)
+        defer { urlSession.invalidateAndCancel() }
+
+        let sourceID = UUID()
+        let fnosClient = try FnOSClient(
+            id: sourceID,
+            displayName: "飞牛 NAS",
+            serverURL: URL(string: "https://nas.local:5666")!,
+            username: "alice",
+            accessToken: "valid-token",
+            keychain: keys,
+            session: urlSession
+        )
+        let registry = SourceRegistry(
+            fileURL: dir.appendingPathComponent("sources.json"),
+            keychain: keys,
+            factory: { _, _ in fnosClient }
+        )
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+
+        var config = SourceConfiguration(id: sourceID, kind: .fnos, displayName: "飞牛 NAS", url: URL(string: "https://nas.local:5666")!, username: "alice")
+        config.indexing = SourceIndexingOptions(libraryMode: true, preCacheArtwork: false)
+        try await backend.addSource(config)
+
+        func snapshotDB() async throws -> (movies: Int, series: Int, episodes: Int, missingFiles: Int, totalFiles: Int) {
+            try await backend.database.reader.read { db in
+                let movies = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM movie") ?? 0
+                let series = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM series") ?? 0
+                let episodes = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM episode") ?? 0
+                let missingFiles = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM media_file WHERE isMissing = 1") ?? 0
+                let totalFiles = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM media_file") ?? 0
+                return (movies, series, episodes, missingFiles, totalFiles)
+            }
+        }
+
+        // Initial complete sync: 2 movies + 1 series (2 episodes) = 4 files.
+        TruncatedSublistStub.lock.withLock { TruncatedSublistStub.mode = .initialComplete }
+        let initial = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(initial.added, 4)
+        XCTAssertEqual(initial.missing, 0)
+
+        // Scenario 1: Top-level complete, episode sublist valid JSON but truncated (1 of declared 2).
+        TruncatedSublistStub.lock.withLock { TruncatedSublistStub.mode = .truncatedDeclaredTotal }
+        let sync1 = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(sync1.missing, 0)
+        let after1 = try await snapshotDB()
+        XCTAssertEqual(after1.movies, 2)
+        XCTAssertEqual(after1.series, 1)
+        XCTAssertEqual(after1.episodes, 2)
+        XCTAssertEqual(after1.missingFiles, 0)
+        XCTAssertEqual(after1.totalFiles, 4)
+
+        // Scenario 2: Top-level complete, episode sublist valid JSON but missing total/count and missing ep2.
+        TruncatedSublistStub.lock.withLock { TruncatedSublistStub.mode = .truncatedMissingTotal }
+        let sync2 = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(sync2.missing, 0)
+        let after2 = try await snapshotDB()
+        XCTAssertEqual(after2.movies, 2)
+        XCTAssertEqual(after2.series, 1)
+        XCTAssertEqual(after2.episodes, 2)
+        XCTAssertEqual(after2.missingFiles, 0)
+        XCTAssertEqual(after2.totalFiles, 4)
+    }
 }

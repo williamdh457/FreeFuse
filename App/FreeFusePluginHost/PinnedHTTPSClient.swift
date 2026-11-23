@@ -50,8 +50,12 @@ final class PinnedHTTPSClient: @unchecked Sendable {
     private let dnsQueue = DispatchQueue(label: "freefuse.pluginhost.https.dns", qos: .userInitiated, attributes: .concurrent)
     private let networkQueue = DispatchQueue(label: "freefuse.pluginhost.https.net", qos: .userInitiated)
     private let verifyQueue = DispatchQueue(label: "freefuse.pluginhost.https.tls-verify", qos: .userInitiated)
+    /// 独立于 HTTP 并发槽的 DNS 在途解析配额：仅在同步 `getaddrinfo` 工作块真正退出时释放，
+    /// 绝不因 HTTP 请求超时而提前释放，避免慢/卡死 DNS 导致线程与 DNS 槽泄漏。
+    private let dnsSemaphore: DispatchSemaphore
 
     let maxConcurrentRequests: Int
+    let maxConcurrentDNSLookups: Int
     let maxRequestBodyBytes: Int
     let maxResponseBodyBytes: Int
     let maxRedirectHops: Int
@@ -62,16 +66,21 @@ final class PinnedHTTPSClient: @unchecked Sendable {
     var testPinnedHostOverrides: [String: ResolvedAddress] = [:]
     /// 仅测试构建可用：为自签测试证书注入额外信任锚（仍执行 `SecPolicyCreateSSL(true, originalHost)` 主机名校验）。
     var testAnchorCertificates: [SecCertificate] = []
+    /// 仅测试构建可用：模拟慢速/阻塞的同步 DNS 解析，以验证独立 `dnsSemaphore` 在 HTTP 超时后不泄漏配额。
+    var testDNSResolverOverride: (@Sendable (String) -> Result<ResolvedAddress, SSRFRejection>)?
     #endif
 
     init(
         maxConcurrentRequests: Int = PluginIPCLimits.maxConcurrentRequests,
+        maxConcurrentDNSLookups: Int = PluginIPCLimits.maxConcurrentDNSLookups,
         maxRequestBodyBytes: Int = PluginIPCLimits.maxRequestBodyBytes,
         maxResponseBodyBytes: Int = PluginIPCLimits.maxResponseBodyBytes,
         maxRedirectHops: Int = PluginIPCLimits.maxRedirectHops,
         requestTimeoutSeconds: TimeInterval = PluginIPCLimits.requestTimeoutSeconds
     ) {
         self.maxConcurrentRequests = maxConcurrentRequests
+        self.maxConcurrentDNSLookups = max(1, maxConcurrentDNSLookups)
+        self.dnsSemaphore = DispatchSemaphore(value: max(1, maxConcurrentDNSLookups))
         self.maxRequestBodyBytes = maxRequestBodyBytes
         self.maxResponseBodyBytes = maxResponseBodyBytes
         self.maxRedirectHops = maxRedirectHops
@@ -188,12 +197,33 @@ final class PinnedHTTPSClient: @unchecked Sendable {
 
         let cleanHost = Self.stripBrackets(rawHost).lowercased()
 
+        // 独立获取 DNS 在途解析配额（<=4）；若当前已有 4 个在途 getaddrinfo（含已超时的慢解析），立即拒绝
+        guard dnsSemaphore.wait(timeout: .now()) == .success else {
+            finishRequest(
+                id: requestID,
+                response: Response(
+                    ok: false,
+                    status: 0,
+                    body: "",
+                    error: "DNS 解析并发已达上限（最多 \(maxConcurrentDNSLookups) 个在途解析）"
+                )
+            )
+            return
+        }
+
+        let dnsSem = self.dnsSemaphore
         dnsQueue.async { [weak self] in
+            defer {
+                // 仅在同步 getaddrinfo 工作块真正退出时释放 DNS 配额，绝不因 HTTP 超时提前释放
+                dnsSem.signal()
+            }
             guard let self, self.isRequestActive(requestID) else { return }
 
             let resolution: Result<ResolvedAddress, SSRFRejection>
             #if FREEFUSE_PLUGIN_HOST_TESTING
-            if let override = self.testPinnedHostOverrides[cleanHost] {
+            if let resolver = self.testDNSResolverOverride {
+                resolution = resolver(cleanHost)
+            } else if let override = self.testPinnedHostOverrides[cleanHost] {
                 resolution = .success(override)
             } else {
                 resolution = Self.resolveAndValidateHost(cleanHost)
@@ -201,6 +231,9 @@ final class PinnedHTTPSClient: @unchecked Sendable {
             #else
             resolution = Self.resolveAndValidateHost(cleanHost)
             #endif
+
+            // 若在阻塞的 DNS 解析期间请求已超时或取消，直接退出（不建立连接）
+            guard self.isRequestActive(requestID) else { return }
 
             switch resolution {
             case .failure(let reason):

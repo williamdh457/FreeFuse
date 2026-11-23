@@ -258,17 +258,20 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         // pre-passes (outside the drawable pass)
         let up = enhancer.shouldUpscale(upscale, source: displaySize, target: rect.size)
         let upTex = up ? enhancer.upscale(frame, renderer: renderer, cfg: cfg, caps: caps, target: rect.size, cb: cb, keep: &keep) : nil
+        let upFELApplied = (upTex != nil) ? renderer.lastEncodeFELApplied : false
         isUpscaling = upTex != nil
         let letterboxed = rect.width < ds.width - 2 || rect.height < ds.height - 2
         let ambTex = (ambient != .off && letterboxed) ? enhancer.ambientSource(frame, renderer: renderer, cfg: cfg, caps: caps, cb: cb, keep: &keep) : nil
 
         var postTex: MTLTexture?
+        var postPreFELApplied = false
         if postProcess.isActive {
             let postInput: MTLTexture?
             var prePassSucceeded = false
             if let upTex {
                 postInput = upTex
                 prePassSucceeded = true
+                postPreFELApplied = upFELApplied
             } else {
                 let pw = max(1, min(Int(rect.width.rounded()), 4096))
                 let ph = max(1, min(Int(rect.height.rounded()), 4096))
@@ -284,10 +287,11 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                     prp.colorAttachments[0].storeAction = .store
                     if let penc = cb.makeRenderCommandEncoder(descriptor: prp) {
                         do {
-                            let preKeep = try renderer.encode(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
-                            if !preKeep.isEmpty {
-                                keep += preKeep
+                            let result = try renderer.encodeStatus(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
+                            if result.didEncode {
+                                keep += result.keep
                                 prePassSucceeded = true
+                                postPreFELApplied = renderer.lastEncodeFELApplied
                             }
                         } catch {
                             NSLog("post-src render error \(error)")
@@ -317,14 +321,27 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return false }
         if let amb = ambTex { enhancer.drawTexture(amb, encoder: enc, format: cfg.pixelFormat, rect: SIMD4(-1, -1, 1, 1), gain: ambient.intensity) }
         var drewPost = false
+        var mainFELApplied = false
         if let postTex {
             drewPost = shaderPipeline.renderToDrawable(texture: postTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect))
+            if drewPost {
+                mainFELApplied = postPreFELApplied
+            }
         }
         if !drewPost {
             if let upTex {
                 enhancer.drawTexture(upTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect), gain: 1)
+                mainFELApplied = upFELApplied
             } else {
-                do { keep += try renderer.encode(frame, encoder: enc, target: cfg, display: caps, rect: ndc(rect)) } catch { NSLog("render error \(error)") }
+                do {
+                    let result = try renderer.encodeStatus(frame, encoder: enc, target: cfg, display: caps, rect: ndc(rect))
+                    if result.didEncode {
+                        keep += result.keep
+                        mainFELApplied = renderer.lastEncodeFELApplied
+                    }
+                } catch {
+                    NSLog("render error \(error)")
+                }
             }
         }
         for o in overlays {
@@ -335,10 +352,12 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             }
         }
         enc.endEncoding()
-        engine?.setLastFrameFELApplied(renderer.lastFrameFELApplied)
-        cb.addCompletedHandler { [weak self] completed in
+        let targetEngine = engine
+        let appliedFEL = mainFELApplied
+        cb.addCompletedHandler { [weak self, weak targetEngine] completed in
             _ = keep
             let milliseconds = max(0, completed.gpuEndTime - completed.gpuStartTime) * 1000
+            targetEngine?.setLastFrameFELApplied(completed.status == .completed ? appliedFEL : false)
             DispatchQueue.main.async { self?.lastRenderGPUMilliseconds = milliseconds }
         }
         needsRedraw = false

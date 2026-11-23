@@ -33,10 +33,28 @@ private final class PluginHostProcess: @unchecked Sendable {
     private var lastException: String?
 
     private var playerSnapshot = PluginIPCPlayerSnapshot()
-    private var activeSessionID: String?
+    private var activeSessionID: UUID?
+    private var activePlaybackEpoch: UUID?
     private var activeWindowID: Int?
     private var eventRecursionDepth = 0
     private var lastSeekUptimeNs: UInt64 = 0
+
+    // 由 writeLock 保护的 Helper 端发送前令牌桶限流（防止单次回调刷屏淹没宿主主线程）
+    private var controlBucket = PluginIPCTokenBucket(
+        capacity: PluginIPCLimits.controlIPCMaxBurst,
+        refillPerSecond: PluginIPCLimits.controlIPCRefillPerSecond
+    )
+    private var logBucket = PluginIPCTokenBucket(
+        capacity: PluginIPCLimits.logIPCMaxBurst,
+        refillPerSecond: PluginIPCLimits.logIPCRefillPerSecond
+    )
+    private var preferenceBucket = PluginIPCTokenBucket(
+        capacity: PluginIPCLimits.preferenceIPCMaxBurst,
+        refillPerSecond: PluginIPCLimits.preferenceIPCRefillPerSecond
+    )
+    private var lastControlThrottleNoticeNs: UInt64 = 0
+    private var lastLogThrottleNoticeNs: UInt64 = 0
+    private var lastPreferenceThrottleNoticeNs: UInt64 = 0
 
     private var httpClient: PinnedHTTPSClient?
     private var sigtermSource: DispatchSourceSignal?
@@ -108,18 +126,31 @@ private final class PluginHostProcess: @unchecked Sendable {
 
     private func applyResourceLimits() {
         // 禁止写文件与 core dump
-        var zeroLimit = rlimit(rlim_cur: 0, rlim_max: 0)
-        _ = setrlimit(RLIMIT_FSIZE, &zeroLimit)
-        _ = setrlimit(RLIMIT_CORE, &zeroLimit)
+        applySingleLimit(RLIMIT_FSIZE, name: "RLIMIT_FSIZE", limit: rlimit(rlim_cur: 0, rlim_max: 0))
+        applySingleLimit(RLIMIT_CORE, name: "RLIMIT_CORE", limit: rlimit(rlim_cur: 0, rlim_max: 0))
 
         // 限制文件描述符上限（保留 stdin/stdout/stderr + 少量 NWConnection socket）
-        var nofileLimit = rlimit(rlim_cur: 128, rlim_max: 128)
-        _ = setrlimit(RLIMIT_NOFILE, &nofileLimit)
+        applySingleLimit(RLIMIT_NOFILE, name: "RLIMIT_NOFILE", limit: rlimit(rlim_cur: 128, rlim_max: 128))
 
-        // 限制常驻内存软/硬上限（256 MiB；macOS 上 JSC 需要大虚拟地址空间用于 Gigacage，故不使用过小的 RLIMIT_AS）
-        let rssBytes: rlim_t = 256 * 1024 * 1024
-        var rssLimit = rlimit(rlim_cur: rssBytes, rlim_max: rssBytes)
-        _ = setrlimit(RLIMIT_RSS, &rssLimit)
+        // 限制单进程累计 CPU 时间上限（macOS 上 RLIMIT_RSS 等价于 RLIMIT_AS，XNU 因 JSC Gigacage 虚拟地址空间会返回 EINVAL）
+        applySingleLimit(RLIMIT_CPU, name: "RLIMIT_CPU", limit: rlimit(rlim_cur: 300, rlim_max: 300))
+    }
+
+    private func applySingleLimit(_ resource: Int32, name: String, limit: rlimit) {
+        var current = rlimit()
+        var target = limit
+        if getrlimit(resource, &current) == 0 {
+            target.rlim_max = min(target.rlim_max, current.rlim_max)
+            target.rlim_cur = min(target.rlim_cur, target.rlim_max)
+        }
+        if setrlimit(resource, &target) != 0 {
+            let errCode = errno
+            let errText = String(cString: strerror(errCode))
+            let message = "setrlimit(\(name)) 失败：errno=\(errCode) (\(errText))"
+            fputs("[FreeFusePluginHost] \(message)\n", stderr)
+            fflush(stderr)
+            send(.log(.init(level: "error", message: message)))
+        }
     }
 
     // MARK: - Request Dispatch
@@ -138,6 +169,9 @@ private final class PluginHostProcess: @unchecked Sendable {
                 self.playerSnapshot = payload.snapshot
                 if let sid = payload.sessionID {
                     self.activeSessionID = sid
+                }
+                if let epoch = payload.playbackEpoch ?? payload.snapshot.playbackEpoch {
+                    self.activePlaybackEpoch = epoch
                 }
                 if let wid = payload.windowID {
                     self.activeWindowID = wid
@@ -198,6 +232,7 @@ private final class PluginHostProcess: @unchecked Sendable {
         approvedPermissions = Set(payload.approvedPermissions)
         playerSnapshot = payload.initialSnapshot
         activeSessionID = payload.initialSessionID
+        activePlaybackEpoch = payload.initialPlaybackEpoch ?? payload.initialSnapshot.playbackEpoch
         activeWindowID = payload.initialWindowID
         preferencesCache = payload.initialPreferences
 
@@ -260,11 +295,14 @@ private final class PluginHostProcess: @unchecked Sendable {
         }
 
         let prevSession = activeSessionID
+        let prevEpoch = activePlaybackEpoch
         let prevWindow = activeWindowID
         if let sid = payload.sessionID { activeSessionID = sid }
+        if let epoch = payload.playbackEpoch { activePlaybackEpoch = epoch }
         if let wid = payload.windowID { activeWindowID = wid }
         defer {
             activeSessionID = prevSession
+            activePlaybackEpoch = prevEpoch
             activeWindowID = prevWindow
         }
 
@@ -288,11 +326,14 @@ private final class PluginHostProcess: @unchecked Sendable {
         }
 
         let prevSession = activeSessionID
+        let prevEpoch = activePlaybackEpoch
         let prevWindow = activeWindowID
         if let sid = payload.sessionID { activeSessionID = sid }
+        if let epoch = payload.playbackEpoch { activePlaybackEpoch = epoch }
         if let wid = payload.windowID { activeWindowID = wid }
         defer {
             activeSessionID = prevSession
+            activePlaybackEpoch = prevEpoch
             activeWindowID = prevWindow
         }
 
@@ -599,6 +640,7 @@ private final class PluginHostProcess: @unchecked Sendable {
             self.nextTimerID += 1
             let delay = ms.isFinite ? max(0, ms) / 1000.0 : 0
             let capturedSession = self.activeSessionID
+            let capturedEpoch = self.activePlaybackEpoch
             let capturedWindow = self.activeWindowID
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isShutDown else { return }
@@ -606,11 +648,14 @@ private final class PluginHostProcess: @unchecked Sendable {
                 let op = "setTimeout:\(id)"
                 self.send(.timerBusy(operation: op))
                 let prevSession = self.activeSessionID
+                let prevEpoch = self.activePlaybackEpoch
                 let prevWindow = self.activeWindowID
-                if let capturedSession { self.activeSessionID = capturedSession }
-                if let capturedWindow { self.activeWindowID = capturedWindow }
+                self.activeSessionID = capturedSession
+                self.activePlaybackEpoch = capturedEpoch
+                self.activeWindowID = capturedWindow
                 _ = fn.call(withArguments: [])
                 self.activeSessionID = prevSession
+                self.activePlaybackEpoch = prevEpoch
                 self.activeWindowID = prevWindow
                 self.send(.timerIdle(operation: op))
             }
@@ -634,6 +679,7 @@ private final class PluginHostProcess: @unchecked Sendable {
             self.nextTimerID += 1
             let interval = ms.isFinite ? max(0.01, ms / 1000.0) : 0.01
             let capturedSession = self.activeSessionID
+            let capturedEpoch = self.activePlaybackEpoch
             let capturedWindow = self.activeWindowID
             let timer = DispatchSource.makeTimerSource(queue: self.jsQueue)
             timer.schedule(deadline: .now() + interval, repeating: interval)
@@ -645,11 +691,14 @@ private final class PluginHostProcess: @unchecked Sendable {
                 let op = "setInterval:\(id)"
                 self.send(.timerBusy(operation: op))
                 let prevSession = self.activeSessionID
+                let prevEpoch = self.activePlaybackEpoch
                 let prevWindow = self.activeWindowID
-                if let capturedSession { self.activeSessionID = capturedSession }
-                if let capturedWindow { self.activeWindowID = capturedWindow }
+                self.activeSessionID = capturedSession
+                self.activePlaybackEpoch = capturedEpoch
+                self.activeWindowID = capturedWindow
                 _ = fn.call(withArguments: [])
                 self.activeSessionID = prevSession
+                self.activePlaybackEpoch = prevEpoch
                 self.activeWindowID = prevWindow
                 self.send(.timerIdle(operation: op))
             }
@@ -691,6 +740,7 @@ private final class PluginHostProcess: @unchecked Sendable {
         }
 
         let capturedSession = activeSessionID
+        let capturedEpoch = activePlaybackEpoch
         let capturedWindow = activeWindowID
 
         client.perform(method: method, urlString: urlString, body: body) { [weak self] response in
@@ -711,11 +761,14 @@ private final class PluginHostProcess: @unchecked Sendable {
                 let op = "httpCallback:\(callbackID)"
                 self.send(.timerBusy(operation: op))
                 let prevSession = self.activeSessionID
+                let prevEpoch = self.activePlaybackEpoch
                 let prevWindow = self.activeWindowID
-                if let capturedSession { self.activeSessionID = capturedSession }
-                if let capturedWindow { self.activeWindowID = capturedWindow }
+                self.activeSessionID = capturedSession
+                self.activePlaybackEpoch = capturedEpoch
+                self.activeWindowID = capturedWindow
                 _ = cb.call(withArguments: [dict])
                 self.activeSessionID = prevSession
+                self.activePlaybackEpoch = prevEpoch
                 self.activeWindowID = prevWindow
                 self.send(.timerIdle(operation: op))
             }
@@ -752,16 +805,52 @@ private final class PluginHostProcess: @unchecked Sendable {
         send(.control(.init(
             instanceID: instanceID,
             sessionID: activeSessionID,
+            playbackEpoch: activePlaybackEpoch,
             windowID: activeWindowID,
             action: action
         )))
     }
 
     private func send(_ event: PluginHostEvent) {
-        guard var data = try? encoder.encode(event) else { return }
-        data.append(0x0A)
         writeLock.lock()
         defer { writeLock.unlock() }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        switch event {
+        case .control:
+            guard controlBucket.consume(nowNs: now) else {
+                if lastControlThrottleNoticeNs == 0 || now &- lastControlThrottleNoticeNs >= PluginIPCLimits.ipcThrottleNoticeIntervalNs {
+                    lastControlThrottleNoticeNs = now
+                    writeLocked(.log(.init(level: "warn", message: "控制命令发送过快，Helper 端已限流丢弃多余请求")))
+                }
+                return
+            }
+        case .log:
+            guard logBucket.consume(nowNs: now) else {
+                if lastLogThrottleNoticeNs == 0 || now &- lastLogThrottleNoticeNs >= PluginIPCLimits.ipcThrottleNoticeIntervalNs {
+                    lastLogThrottleNoticeNs = now
+                    writeLocked(.log(.init(level: "warn", message: "日志输出过快，Helper 端已限流丢弃多余日志")))
+                }
+                return
+            }
+        case .setPreference:
+            guard preferenceBucket.consume(nowNs: now) else {
+                if lastPreferenceThrottleNoticeNs == 0 || now &- lastPreferenceThrottleNoticeNs >= PluginIPCLimits.ipcThrottleNoticeIntervalNs {
+                    lastPreferenceThrottleNoticeNs = now
+                    writeLocked(.log(.init(level: "warn", message: "偏好写入过快，Helper 端已限流丢弃多余请求")))
+                }
+                return
+            }
+        case .initialized, .ack, .menuUpdated, .timerBusy, .timerIdle:
+            break
+        }
+
+        writeLocked(event)
+    }
+
+    private func writeLocked(_ event: PluginHostEvent) {
+        guard var data = try? encoder.encode(event) else { return }
+        data.append(0x0A)
         data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             var remaining = rawBuf.count

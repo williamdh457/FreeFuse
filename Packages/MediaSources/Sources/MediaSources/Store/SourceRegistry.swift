@@ -171,9 +171,8 @@ public actor SourceRegistry {
         try validate(config)
         var stored = config
         if let existing = configuration(id: config.id) {
-            let changed = password != nil || token != nil
-                || Self.originChanged(existing.url, config.url)
-                || existing.username != config.username
+            let bindingChanged = Self.originChanged(existing.url, config.url) || existing.username != config.username
+            let changed = password != nil || token != nil || bindingChanged
             if changed {
                 let nextRev = max(existing.configRevision ?? 0, config.configRevision ?? 0, (try? keychain.configRevision(for: config.id)) ?? 0) + 1
                 stored.configRevision = nextRev
@@ -182,8 +181,13 @@ public actor SourceRegistry {
             } else {
                 stored.configRevision = max(existing.configRevision ?? 1, config.configRevision ?? 1)
             }
+            if bindingChanged {
+                if password == nil { try keychain.delete(.password, for: config.id) }
+                if token == nil { try keychain.delete(.plexToken, for: config.id) }
+            }
         } else {
-            let initialRev = max(1, config.configRevision ?? 1, (try? keychain.configRevision(for: config.id)) ?? 0)
+            let storedRev = (try? keychain.configRevision(for: config.id)) ?? 0
+            let initialRev = max(1, config.configRevision ?? 1, storedRev > 0 ? storedRev + 1 : 1)
             stored.configRevision = initialRev
             try keychain.setConfigRevision(initialRev, for: config.id)
         }
@@ -203,9 +207,8 @@ public actor SourceRegistry {
         }
         var stored = config
         let existing = configurations[i]
-        let changed = password != nil || token != nil
-            || Self.originChanged(existing.url, config.url)
-            || existing.username != config.username
+        let bindingChanged = Self.originChanged(existing.url, config.url) || existing.username != config.username
+        let changed = password != nil || token != nil || bindingChanged
         if changed {
             let nextRev = max(existing.configRevision ?? 0, config.configRevision ?? 0, (try? keychain.configRevision(for: config.id)) ?? 0) + 1
             stored.configRevision = nextRev
@@ -214,6 +217,10 @@ public actor SourceRegistry {
         } else {
             stored.configRevision = max(existing.configRevision ?? 1, config.configRevision ?? 1)
         }
+        if bindingChanged {
+            if password == nil { try keychain.delete(.password, for: config.id) }
+            if token == nil { try keychain.delete(.plexToken, for: config.id) }
+        }
         if let password { try keychain.setPassword(password, for: config.id) }
         if let token { try keychain.setString(token, .plexToken, for: config.id) }
         configurations[i] = stored
@@ -221,12 +228,19 @@ public actor SourceRegistry {
         try save()
     }
 
-    /// Remove the config and every Keychain item for it.
+    /// Remove the config and every secret Keychain item for it, while preserving an incremented
+    /// `configRevision` tombstone so any in-flight login cannot write back a stale `.session`.
     public func remove(id: UUID) async throws {
         if let smb = live[id] as? SMBSource { try? await smb.unmount() }
+        let existingRev = configuration(id: id)?.configRevision ?? 0
+        let storedRev = (try? keychain.configRevision(for: id)) ?? 0
+        let tombstoneRev = max(existingRev, storedRev) + 1
         configurations.removeAll { $0.id == id }
         live[id] = nil
-        try keychain.deleteAll(for: id)
+        for key in KeychainStore.Key.allCases where key != .configRevision {
+            try keychain.delete(key, for: id)
+        }
+        try keychain.setConfigRevision(tombstoneRev, for: id)
         try save()
     }
 

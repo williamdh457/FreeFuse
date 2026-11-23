@@ -348,6 +348,8 @@ struct ChinaServerTests {
         let rev2 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
         #expect(rev2 > rev1)
         #expect(try keys.session(for: cfg.id) == nil)
+        // Origin change without supplying a new password must clear the old password from Keychain.
+        #expect(try keys.password(for: cfg.id) == nil)
 
         // Same-UUID add with account change increments revision and clears .session.
         try keys.setSession(KeychainStore.ServerSession(token: "rev2-session", userID: "u1", origin: "https://nas.local:5667", username: "alice", configRevision: rev2), for: cfg.id)
@@ -356,6 +358,12 @@ struct ChinaServerTests {
         let rev3 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
         #expect(rev3 > rev2)
         #expect(try keys.session(for: cfg.id) == nil)
+        #expect(try keys.password(for: cfg.id) == "pw2")
+
+        // Username change via update without new password also clears old password from Keychain.
+        cfg.username = "charlie"
+        try await registry.update(cfg)
+        #expect(try keys.password(for: cfg.id) == nil)
     }
 
     @Test func sessionBindingRejectsMismatchedOriginOrAccountAndStaleWriteback() async throws {
@@ -519,5 +527,99 @@ struct ChinaServerTests {
             #expect(body?.contains("abc12345") == false)
             #expect(body?.contains("[REDACTED]") == true)
         }
+    }
+
+    @Test func removePreservesTombstoneRevisionAndRejectsStaleWriteback() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "test.freefuse.nas.tombstone.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let cfg = SourceConfiguration.fnos(URL(string: "https://nas.local:5666")!, username: "alice")
+        try await registry.add(cfg, password: "pw1")
+        let rev1 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
+
+        let session = ChinaServerStub.session { req in
+            if req.url!.path == "/v/api/v1/login" {
+                return (200, #"{"code":0,"data":{"token":"stale-after-remove","uid":"u1"}}"#)
+            }
+            return (404, "{}")
+        }
+        defer { session.invalidateAndCancel() }
+
+        let inFlightClient = try FnOSClient(
+            id: cfg.id,
+            serverURL: URL(string: "https://nas.local:5666")!,
+            username: "alice",
+            password: "pw1",
+            configRevision: rev1,
+            keychain: keys,
+            session: session
+        )
+
+        // Remove source: secrets are deleted, configRevision tombstone advances past rev1.
+        try await registry.remove(id: cfg.id)
+        #expect(try keys.password(for: cfg.id) == nil)
+        #expect(try keys.session(for: cfg.id) == nil)
+        let tombstoneRev = try #require(try keys.configRevision(for: cfg.id))
+        #expect(tombstoneRev > rev1)
+
+        // In-flight stale client login must be rejected and must NOT write back .session.
+        await #expect(throws: MediaSourceError.self) {
+            try await inFlightClient.login()
+        }
+        #expect(try keys.session(for: cfg.id) == nil)
+
+        // Even if configRevision was wiped externally, setSessionIfCurrent rejects expectedRevision > 0.
+        try keys.delete(.configRevision, for: cfg.id)
+        let accepted = try keys.setSessionIfCurrent(
+            KeychainStore.ServerSession(token: "ghost", userID: "u1", origin: "https://nas.local:5666", username: "alice", configRevision: rev1),
+            expectedRevision: rev1,
+            for: cfg.id
+        )
+        #expect(accepted == false)
+        #expect(try keys.session(for: cfg.id) == nil)
+    }
+
+    @Test func sublistCompletenessAndErrorSanitizationDetails() async throws {
+        // 1) Missing total/count -> authoritativeComplete == false.
+        let missingTotalSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":[{"guid":"ep1","title":"EP1","type":"episode","season_number":1,"episode_number":1}]}"#)
+        }
+        let fnos1 = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: missingTotalSession)
+        let r1 = try await fnos1.episodesResult(ofShow: "show1", season: nil)
+        #expect(r1.items.count == 1 && r1.authoritativeComplete == false)
+        missingTotalSession.invalidateAndCancel()
+
+        // 2) Declared total > returned rows -> authoritativeComplete == false.
+        let truncatedSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"total":3,"list":[{"id":"ep1","title":"EP1","type":"episode","seasonNumber":1,"episodeNumber":1}]}}"#)
+        }
+        let zs1 = try ZSpaceClient(serverURL: URL(string: "https://zspace.local:5055")!, username: "u", accessToken: "t", session: truncatedSession)
+        let r2 = try await zs1.episodesResult(ofShow: "show1", season: nil)
+        #expect(r2.items.count == 1 && r2.authoritativeComplete == false)
+        truncatedSession.invalidateAndCancel()
+
+        // 3) Declared total == returned rows and has_more != true -> authoritativeComplete == true.
+        let completeSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"total":2,"list":[{"guid":"ep1","title":"EP1","type":"episode","season_number":1,"episode_number":1},{"guid":"ep2","title":"EP2","type":"episode","season_number":1,"episode_number":2}]}}"#)
+        }
+        let fnos2 = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: completeSession)
+        let r3 = try await fnos2.episodesResult(ofShow: "show1", season: nil)
+        #expect(r3.items.count == 2 && r3.authoritativeComplete == true)
+        completeSession.invalidateAndCancel()
+
+        // 4) Error sanitization covers JSON quoted fields, URL userinfo/query, and Basic auth.
+        let jsonErr = NASServerValidation.sanitizeErrorMessage(#"{"access_token":"tok_abc","cookie":"sid=1; uid=2","password":"pw 123"}"#, maxLength: 300)
+        #expect(!jsonErr.contains("tok_abc"))
+        #expect(!jsonErr.contains("sid=1"))
+        #expect(!jsonErr.contains("pw 123"))
+
+        let urlErr = NASServerValidation.sanitizeErrorMessage("failed https://alice:topsecret@nas.local/play?token=t999&signature=s888 Authorization: Basic dXNlcjpwYXNz", maxLength: 300)
+        #expect(!urlErr.contains("topsecret"))
+        #expect(!urlErr.contains("t999"))
+        #expect(!urlErr.contains("s888"))
+        #expect(!urlErr.contains("dXNlcjpwYXNz"))
     }
 }

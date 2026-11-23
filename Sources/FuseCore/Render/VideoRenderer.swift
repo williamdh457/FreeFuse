@@ -107,8 +107,10 @@ public final class VideoRenderer: @unchecked Sendable {
     private var swsCtx: UnsafeMutablePointer<SwsContext>?
     private var swsFrame: Frame?
     public var settings = RenderSettings()
-    /// True only when the most recently encoded frame actually completed EL decode, texture upload, and valid NLQ composition.
-    public private(set) var lastFrameFELApplied: Bool = false
+    /// True only when the most recently encoded call actually completed EL decode, texture upload, and valid NLQ composition.
+    public private(set) var lastEncodeFELApplied: Bool = false
+    /// Backward-compatible alias for `lastEncodeFELApplied`.
+    public var lastFrameFELApplied: Bool { lastEncodeFELApplied }
 
     public init() {
         CVMetalTextureCacheCreate(nil, nil, ctx.device, nil, &textureCache)
@@ -197,8 +199,15 @@ public final class VideoRenderer: @unchecked Sendable {
     /// Returns textures that must stay alive until the command buffer completes.
     public func encode(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
                        display: DisplayCapabilities, rect: SIMD4<Float>) throws -> [Any] {
-        lastFrameFELApplied = false
-        guard let (textures, baseKeep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return [] }
+        try encodeStatus(frame, encoder: enc, target: target, display: display, rect: rect).keep
+    }
+
+    /// Encodes the frame into `pass` (already begun) covering `rect` (NDC x0,y0,x1,y1),
+    /// returning both retained resources and whether a draw was actually encoded.
+    public func encodeStatus(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
+                             display: DisplayCapabilities, rect: SIMD4<Float>) throws -> (keep: [Any], didEncode: Bool) {
+        lastEncodeFELApplied = false
+        guard let (textures, baseKeep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return ([], false) }
         var keep = baseKeep
         let c = frame.color
         let isHDR = c.isHDR && settings.hdrEnabled
@@ -272,7 +281,8 @@ public final class VideoRenderer: @unchecked Sendable {
                 Float(w2?.overlapProcessOption ?? 0),
                 w0?.colorSaturationWeight ?? 1.0
             )
-            ext.hdr10pWinPeaks = SIMD4(Float(w0?.peak ?? 0), Float(w1?.peak ?? 0), Float(w2?.peak ?? 0), 0)
+            let frameAspect: Float = (frame.width > 0 && frame.height > 0) ? Float(frame.width) / Float(frame.height) : 1.0
+            ext.hdr10pWinPeaks = SIMD4(Float(w0?.peak ?? 0), Float(w1?.peak ?? 0), Float(w2?.peak ?? 0), frameAspect)
             if let w1 {
                 ext.hdr10pWin1Bounds = w1.bounds
                 ext.hdr10pWin1Knee = SIMD4(Float(w1.kneeX), Float(w1.kneeY), Float(w1.anchors.count), w1.colorSaturationWeight)
@@ -340,8 +350,8 @@ public final class VideoRenderer: @unchecked Sendable {
         }
         enc.setFragmentBytes(&ext, length: MemoryLayout<DoviHDR10ExtUniforms>.stride, index: 2)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        lastFrameFELApplied = felApplied
-        return keep
+        lastEncodeFELApplied = felApplied
+        return (keep, true)
     }
 
     // MARK: textures

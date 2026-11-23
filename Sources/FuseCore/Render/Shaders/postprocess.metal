@@ -12,7 +12,7 @@ struct PostUniforms {
     float passIndex;
     float lumaScale;
     float isLinear;   // 1.0 = linear light (.rgba16Float, .bgra8Unorm_srgb), 0.0 = gamma-encoded (.bgra8Unorm)
-    float gamutMode;  // 0.0 = BT.709 / sRGB primaries, 1.0 = Display P3 primaries
+    float gamutMode;  // 0.0 = BT.709 / sRGB primaries, 1.0 = Display P3 primaries, 2.0 = BT.2020 primaries
     float _pad0;
     float _pad1;
     float _pad2;
@@ -46,8 +46,14 @@ static inline float lumaP3(float3 rgb) {
     return dot(rgb, float3(0.228975, 0.691739, 0.079287));
 }
 
+static inline float luma2020(float3 rgb) {
+    return dot(rgb, float3(0.2627, 0.6780, 0.0593));
+}
+
 static inline float computeLuma(float3 rgb, float gamutMode) {
-    return (gamutMode > 0.5) ? lumaP3(rgb) : luma709(rgb);
+    if (gamutMode > 1.5) return luma2020(rgb);
+    if (gamutMode > 0.5) return lumaP3(rgb);
+    return luma709(rgb);
 }
 
 static inline float3 toPerceptualRGB(float3 rgb, float lumaScale, float isLinear) {

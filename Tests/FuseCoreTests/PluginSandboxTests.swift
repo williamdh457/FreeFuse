@@ -30,6 +30,7 @@ final class PluginSandboxTests: XCTestCase {
         }
         compiledHelperURL = nil
         compiledHTTPSHarnessURL = nil
+        compiledIPCGuardHarnessURL = nil
         buildTempDir = nil
         super.tearDown()
     }
@@ -137,6 +138,74 @@ final class PluginSandboxTests: XCTestCase {
             }
             _ = group.wait(timeout: .now() + 10)
             print(String(data: try encoder.encode(results), encoding: .utf8)!)
+        case "dns-quota":
+            let shortClient = PinnedHTTPSClient(
+                maxConcurrentRequests: 4,
+                maxConcurrentDNSLookups: 4,
+                requestTimeoutSeconds: 0.15
+            )
+            shortClient.testAnchorCertificates = [cert]
+            let releaseDNS = DispatchSemaphore(value: 0)
+            let gateLock = NSLock()
+            var shouldBlock = true
+            shortClient.testDNSResolverOverride = { _ in
+                gateLock.lock()
+                let block = shouldBlock
+                gateLock.unlock()
+                if block {
+                    _ = releaseDNS.wait(timeout: .now() + 3)
+                }
+                return .success(.ipv4("127.0.0.1"))
+            }
+
+            let timeoutGroup = DispatchGroup()
+            let lock = NSLock()
+            var timedOutCount = 0
+            for i in 0..<4 {
+                timeoutGroup.enter()
+                shortClient.perform(method: "GET", urlString: "https://\\(host):\\(port)/ok?i=\\(i)", body: nil) { resp in
+                    lock.lock()
+                    if !resp.ok && (resp.error?.contains("超时") == true) {
+                        timedOutCount += 1
+                    }
+                    lock.unlock()
+                    timeoutGroup.leave()
+                }
+            }
+            _ = timeoutGroup.wait(timeout: .now() + 5)
+
+            // 此时 4 个 HTTP 请求均已超时释放 activeRequests，但 4 个同步 DNS 块仍在阻塞中
+            let fifthSem = DispatchSemaphore(value: 0)
+            var fifthResult = HarnessResult(ok: false, status: 0, bodyLength: 0, error: "no response")
+            shortClient.perform(method: "GET", urlString: "https://\\(host):\\(port)/ok?i=5", body: nil) { resp in
+                fifthResult = HarnessResult(ok: resp.ok, status: resp.status, bodyLength: resp.body.utf8.count, error: resp.error)
+                fifthSem.signal()
+            }
+            _ = fifthSem.wait(timeout: .now() + 3)
+
+            // 放行前 4 个阻塞的 DNS 工作块，等待其退出并释放 dnsSemaphore
+            gateLock.lock()
+            shouldBlock = false
+            gateLock.unlock()
+            for _ in 0..<4 { releaseDNS.signal() }
+            Thread.sleep(forTimeInterval: 0.15)
+
+            // 释放后第 6 个请求应能成功获取 DNS 槽并完成请求
+            let sixthSem = DispatchSemaphore(value: 0)
+            var sixthResult = HarnessResult(ok: false, status: 0, bodyLength: 0, error: "no response")
+            shortClient.perform(method: "GET", urlString: "https://\\(host):\\(port)/ok?i=6", body: nil) { resp in
+                sixthResult = HarnessResult(ok: resp.ok, status: resp.status, bodyLength: resp.body.utf8.count, error: resp.error)
+                sixthSem.signal()
+            }
+            _ = sixthSem.wait(timeout: .now() + 5)
+
+            struct DNSQuotaReport: Codable {
+                let timedOutCount: Int
+                let fifth: HarnessResult
+                let sixth: HarnessResult
+            }
+            let report = DNSQuotaReport(timedOutCount: timedOutCount, fifth: fifthResult, sixth: sixthResult)
+            print(String(data: try encoder.encode(report), encoding: .utf8)!)
         default:
             exit(4)
         }
@@ -233,14 +302,24 @@ final class PluginSandboxTests: XCTestCase {
         let startNs = DispatchTime.now().uptimeNanoseconds
         try inPipe.fileHandleForWriting.write(contentsOf: line)
 
-        // 模拟宿主 500ms 看门狗：terminate() + 50ms SIGKILL
+        // 模拟宿主 500ms 看门狗：terminationHandler 置 hasExited + terminate() + 50ms 仅检查 !hasExited && isRunning
+        let exitLock = NSLock()
+        var hasExited = false
+        proc.terminationHandler = { _ in
+            exitLock.lock()
+            hasExited = true
+            exitLock.unlock()
+        }
         let watchdogQueue = DispatchQueue(label: "test.watchdog")
         watchdogQueue.asyncAfter(deadline: .now() + .milliseconds(500)) {
             if proc.isRunning {
                 proc.terminate()
             }
             watchdogQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
-                if proc.isRunning || Darwin.kill(pid, 0) == 0 {
+                exitLock.lock()
+                let exited = hasExited
+                exitLock.unlock()
+                if !exited && proc.isRunning {
                     _ = Darwin.kill(pid, SIGKILL)
                 }
             }
@@ -377,7 +456,477 @@ final class PluginSandboxTests: XCTestCase {
         )
     }
 
+    // MARK: - 5. PlaybackEpoch Rejects Stale Movie Control Commands (Same-Window Switch)
+
+    func testPlaybackEpochRejectsStaleMovieControlCommand() throws {
+        let helperURL = try ensureProductionHelperBinary()
+        let gateHarnessURL = try ensureIPCGuardHarnessBinary()
+
+        let sessionID = UUID()
+        let epochMovieA = UUID()
+        let epochMovieB = UUID()
+        let instanceID = UUID().uuidString
+
+        let script = """
+        ff.event.on("fileLoaded", function(info) {
+          if (info && info.movie === "A") {
+            setTimeout(function() {
+              ff.core.seek(42);
+            }, 90);
+          } else if (info && info.movie === "B") {
+            ff.core.setRate(1.5);
+          }
+        });
+        """
+
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.environment = [:]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let lock = NSLock()
+        var controlPayloads: [[String: Any]] = []
+        var buffer = Data()
+        let sem = DispatchSemaphore(value: 0)
+        var signaled = false
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            lock.lock()
+            buffer.append(chunk)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<nl)
+                buffer.removeSubrange(0...nl)
+                if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                   let ctrlWrap = obj["control"] as? [String: Any],
+                   let payload = ctrlWrap["_0"] as? [String: Any] {
+                    controlPayloads.append(payload)
+                    if controlPayloads.count >= 2 && !signaled {
+                        signaled = true
+                        sem.signal()
+                    }
+                }
+            }
+            lock.unlock()
+        }
+
+        try proc.run()
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            if proc.isRunning {
+                proc.terminate()
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+        }
+
+        func sendJSON(_ obj: [String: Any]) throws {
+            var line = try JSONSerialization.data(withJSONObject: obj)
+            line.append(0x0A)
+            try inPipe.fileHandleForWriting.write(contentsOf: line)
+        }
+
+        // 1. 初始化并加载影片 A（sessionID + epochMovieA）
+        try sendJSON([
+            "initialize": [
+                "_0": [
+                    "pluginID": "epoch-test",
+                    "instanceID": instanceID,
+                    "entryName": "main.js",
+                    "scriptBase64": Data(script.utf8).base64EncodedString(),
+                    "approvedPermissions": ["playback.read", "playback.control"],
+                    "initialSnapshot": [
+                        "isPlaying": true,
+                        "position": 0,
+                        "duration": 100,
+                        "rate": 1,
+                        "volume": 1,
+                        "title": "Movie A",
+                        "playbackEpoch": epochMovieA.uuidString,
+                        "audioTracks": [],
+                        "subtitleTracks": []
+                    ],
+                    "initialSessionID": sessionID.uuidString,
+                    "initialPlaybackEpoch": epochMovieA.uuidString,
+                    "initialWindowID": 101,
+                    "initialPreferences": [:]
+                ]
+            ]
+        ])
+
+        try sendJSON([
+            "dispatchEvent": [
+                "_0": [
+                    "seq": 1,
+                    "name": "fileLoaded",
+                    "sessionID": sessionID.uuidString,
+                    "playbackEpoch": epochMovieA.uuidString,
+                    "windowID": 101,
+                    "payload": ["movie": "A"]
+                ]
+            ]
+        ])
+
+        // 2. 同窗口立即切换至影片 B（同一 sessionID，新 playbackEpoch = epochMovieB）
+        Thread.sleep(forTimeInterval: 0.02)
+        try sendJSON([
+            "updateSnapshot": [
+                "_0": [
+                    "sessionID": sessionID.uuidString,
+                    "playbackEpoch": epochMovieB.uuidString,
+                    "windowID": 101,
+                    "snapshot": [
+                        "isPlaying": true,
+                        "position": 0,
+                        "duration": 200,
+                        "rate": 1,
+                        "volume": 1,
+                        "title": "Movie B",
+                        "playbackEpoch": epochMovieB.uuidString,
+                        "audioTracks": [],
+                        "subtitleTracks": []
+                    ]
+                ]
+            ]
+        ])
+
+        // 3. 触发影片 B 的 fileLoaded（应产生携带 epochMovieB 的 setRate(1.5)）
+        try sendJSON([
+            "dispatchEvent": [
+                "_0": [
+                    "seq": 2,
+                    "name": "fileLoaded",
+                    "sessionID": sessionID.uuidString,
+                    "playbackEpoch": epochMovieB.uuidString,
+                    "windowID": 101,
+                    "payload": ["movie": "B"]
+                ]
+            ]
+        ])
+
+        _ = sem.wait(timeout: .now() + 4)
+
+        lock.lock()
+        let captured = controlPayloads
+        lock.unlock()
+
+        XCTAssertEqual(captured.count, 2, "应收到影片 B 的 setRate 与影片 A 延迟定时器发出的 seek，实际：\(captured)")
+
+        let seekCmd = captured.first { ($0["action"] as? [String: Any])?["seek"] != nil }
+        let rateCmd = captured.first { ($0["action"] as? [String: Any])?["setRate"] != nil }
+        XCTAssertNotNil(seekCmd, "影片 A 的延迟定时器应发出 seek 命令")
+        XCTAssertNotNil(rateCmd, "影片 B 应发出 setRate 命令")
+
+        // 验证 Helper 回传的 playbackEpoch 严格保留了各自触发时的代次
+        let seekEpoch = seekCmd?["playbackEpoch"] as? String
+        let rateEpoch = rateCmd?["playbackEpoch"] as? String
+        XCTAssertEqual(seekEpoch, epochMovieA.uuidString, "旧影片 A 定时器命令必须携带旧代次 epochMovieA")
+        XCTAssertEqual(rateEpoch, epochMovieB.uuidString, "新影片 B 命令必须携带新代次 epochMovieB")
+
+        // 通过共享生产门控 PluginPlaybackSessionGate 校验：当前活跃代次为 epochMovieB
+        let staleOut = try runHarness(gateHarnessURL, args: ["epoch", seekEpoch ?? "nil", epochMovieB.uuidString])
+        let staleDecision = String(data: staleOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(staleDecision, "rejectStaleEpoch", "旧影片 A 的控制命令在换片后必须被宿主拒绝且不执行")
+
+        let freshOut = try runHarness(gateHarnessURL, args: ["epoch", rateEpoch ?? "nil", epochMovieB.uuidString])
+        let freshDecision = String(data: freshOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(freshDecision, "allow", "当前影片 B 的控制命令应被宿主放行")
+
+        let closedOut = try runHarness(gateHarnessURL, args: ["epoch", rateEpoch ?? "nil", "nil"])
+        let closedDecision = String(data: closedOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(closedDecision, "rejectSessionNotFound", "窗口关闭后会话不存在时必须拒绝控制命令")
+    }
+
+    // MARK: - 6. Helper-Side IPC Rate Limiting (Logs / Controls / Preferences)
+
+    func testHelperIPCSenderThrottlingForLogsAndControls() throws {
+        let helperURL = try ensureProductionHelperBinary()
+
+        let script = """
+        for (var i = 0; i < 150; i++) {
+          ff.console.log("spam-log-" + i);
+          ff.core.setRate(1.25);
+          ff.preferences.set("k" + i, i);
+        }
+        """
+
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.environment = [:]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let lock = NSLock()
+        var logMessages: [String] = []
+        var controlCount = 0
+        var prefCount = 0
+        var initialized = false
+        var buffer = Data()
+        let initSem = DispatchSemaphore(value: 0)
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            lock.lock()
+            buffer.append(chunk)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<nl)
+                buffer.removeSubrange(0...nl)
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { continue }
+                if let logWrap = obj["log"] as? [String: Any],
+                   let payload = logWrap["_0"] as? [String: Any],
+                   let msg = payload["message"] as? String {
+                    logMessages.append(msg)
+                } else if obj["control"] != nil {
+                    controlCount += 1
+                } else if obj["setPreference"] != nil {
+                    prefCount += 1
+                } else if obj["initialized"] != nil && !initialized {
+                    initialized = true
+                    initSem.signal()
+                }
+            }
+            lock.unlock()
+        }
+
+        try proc.run()
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            if proc.isRunning {
+                proc.terminate()
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+        }
+
+        let initJSON: [String: Any] = [
+            "initialize": [
+                "_0": [
+                    "pluginID": "flood-test",
+                    "instanceID": UUID().uuidString,
+                    "entryName": "main.js",
+                    "scriptBase64": Data(script.utf8).base64EncodedString(),
+                    "approvedPermissions": ["playback.read", "playback.control", "preferences"],
+                    "initialSnapshot": [
+                        "isPlaying": false,
+                        "position": 0,
+                        "duration": 0,
+                        "rate": 1,
+                        "volume": 1,
+                        "title": "",
+                        "audioTracks": [],
+                        "subtitleTracks": []
+                    ],
+                    "initialSessionID": UUID().uuidString,
+                    "initialPlaybackEpoch": UUID().uuidString,
+                    "initialWindowID": 1,
+                    "initialPreferences": [:]
+                ]
+            ]
+        ]
+        var line = try JSONSerialization.data(withJSONObject: initJSON)
+        line.append(0x0A)
+        try inPipe.fileHandleForWriting.write(contentsOf: line)
+
+        XCTAssertEqual(initSem.wait(timeout: .now() + 4), .success, "刷屏脚本仍应正常完成初始化且不丢弃 initialized 事件")
+        Thread.sleep(forTimeInterval: 0.05)
+
+        lock.lock()
+        let finalLogs = logMessages
+        let finalControls = controlCount
+        let finalPrefs = prefCount
+        lock.unlock()
+
+        XCTAssertLessThanOrEqual(finalLogs.count, 35, "150 条高频日志必须被 Helper 发送端令牌桶限流，实际发出 \(finalLogs.count) 条")
+        XCTAssertLessThanOrEqual(finalControls, 25, "150 条高频控制命令必须被 Helper 发送端令牌桶限流，实际发出 \(finalControls) 条")
+        XCTAssertLessThanOrEqual(finalPrefs, 25, "150 条高频偏好写入必须被 Helper 发送端令牌桶限流，实际发出 \(finalPrefs) 条")
+        XCTAssertTrue(finalLogs.contains(where: { $0.contains("日志输出过快") }), "应发出日志限流告警")
+        XCTAssertTrue(finalLogs.contains(where: { $0.contains("控制命令发送过快") }), "应发出控制命令限流告警")
+        XCTAssertTrue(finalLogs.contains(where: { $0.contains("偏好写入过快") }), "应发出偏好写入限流告警")
+    }
+
+    // MARK: - 7. hasExited Safe Force-Kill (No kill(pid, 0) PID Reuse Risk)
+
+    func testHasExitedPreventsDelayedSIGKILLAfterProcessExit() throws {
+        let gateHarnessURL = try ensureIPCGuardHarnessBinary()
+
+        // 7a. 已正常退出子进程：hasExited == true，延迟分支绝不发送 SIGKILL（避免误杀复用 PID 的其他进程）
+        let exitedOut = try runHarness(gateHarnessURL, args: ["exit-guard-exited"])
+        let exitedResult = String(data: exitedOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(exitedResult, "killCount=0,hasExited=true", "子进程退出后绝不可触发延迟 SIGKILL，实际：\(exitedResult ?? "nil")")
+
+        // 7b. 忽略 SIGTERM 的活跃子进程：!hasExited && isRunning，延迟分支正确触发 SIGKILL
+        let stuckOut = try runHarness(gateHarnessURL, args: ["exit-guard-stuck"])
+        let stuckResult = String(data: stuckOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(stuckResult, "killCount=1,sigkill=true,hasExited=true", "忽略 SIGTERM 的子进程应被安全 SIGKILL，实际：\(stuckResult ?? "nil")")
+    }
+
+    // MARK: - 8. Independent DNS Quota Does Not Leak on HTTP Timeout
+
+    func testIndependentDNSQuotaDoesNotLeakOnHTTPTimeout() throws {
+        let harnessURL = try ensureHTTPSHarnessBinary()
+        let server = try LocalTestTLSServer(hostname: "test-origin.freefuse.invalid")
+        defer { server.stop() }
+
+        let out = try runHarness(harnessURL, args: ["dns-quota", server.certDERURL.path, "\(server.port)", server.hostname])
+        struct DNSQuotaReport: Codable {
+            let timedOutCount: Int
+            let fifth: HarnessResult
+            let sixth: HarnessResult
+        }
+        let report = try JSONDecoder().decode(DNSQuotaReport.self, from: out)
+        XCTAssertEqual(report.timedOutCount, 4, "前 4 个阻塞 DNS 的请求应因 HTTP 超时结束")
+        XCTAssertFalse(report.fifth.ok, "在 4 个同步 DNS 工作块尚未真正退出前，第 5 个请求必须被独立 DNS 配额拒绝")
+        XCTAssertTrue(
+            report.fifth.error?.contains("DNS 解析并发已达上限") == true,
+            "第 5 个请求应返回 DNS 配额上限错误，实际：\(report.fifth.error ?? "nil")"
+        )
+        XCTAssertTrue(report.sixth.ok && report.sixth.status == 200, "前 4 个 DNS 工作块退出并释放信号量后，第 6 个请求应恢复成功，实际：\(report.sixth)")
+    }
+
     // MARK: - Test Helpers
+
+    private static var compiledIPCGuardHarnessURL: URL?
+
+    private func ensureIPCGuardHarnessBinary() throws -> URL {
+        if let existing = Self.compiledIPCGuardHarnessURL, FileManager.default.isExecutableFile(atPath: existing.path) {
+            return existing
+        }
+        guard let dir = Self.buildTempDir else {
+            throw NSError(domain: "PluginSandboxTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Temp dir missing"])
+        }
+        let srcDir = dir.appendingPathComponent("ipc-guard-harness-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        let srcFile = srcDir.appendingPathComponent("main.swift")
+        let code = """
+        import Darwin
+        import Foundation
+
+        let args = CommandLine.arguments
+        guard args.count >= 2 else { exit(2) }
+
+        switch args[1] {
+        case "epoch":
+            guard args.count >= 4 else { exit(2) }
+            let cmdEpoch = args[2] == "nil" ? nil : UUID(uuidString: args[2])
+            let activeEpoch = args[3] == "nil" ? nil : UUID(uuidString: args[3])
+            switch PluginPlaybackSessionGate.validate(commandEpoch: cmdEpoch, activeSessionEpoch: activeEpoch) {
+            case .allow: print("allow")
+            case .rejectMissingEpoch: print("rejectMissingEpoch")
+            case .rejectSessionNotFound: print("rejectSessionNotFound")
+            case .rejectStaleEpoch: print("rejectStaleEpoch")
+            }
+
+        case "exit-guard-exited":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            let exitFlag = PluginProcessExitFlag()
+            let exitSem = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in
+                exitFlag.markExited()
+                exitSem.signal()
+            }
+            try proc.run()
+            let pid = proc.processIdentifier
+            _ = exitSem.wait(timeout: .now() + 2)
+            proc.waitUntilExit()
+
+            let countLock = NSLock()
+            var killCount = 0
+            let q = DispatchQueue(label: "test.exit.guard.exited")
+            PluginProcessTermination.terminateAndForceKill(
+                proc,
+                pid: pid,
+                exitFlag: exitFlag,
+                on: q,
+                graceMs: 30
+            ) { _, _ in
+                countLock.lock()
+                killCount += 1
+                countLock.unlock()
+                return 0
+            }
+            Thread.sleep(forTimeInterval: 0.12)
+            countLock.lock()
+            let c = killCount
+            countLock.unlock()
+            print("killCount=\\(c),hasExited=\\(exitFlag.hasExited)")
+
+        case "exit-guard-stuck":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+            proc.arguments = ["-c", "trap '' TERM; sleep 5"]
+            let exitFlag = PluginProcessExitFlag()
+            let exitSem = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in
+                exitFlag.markExited()
+                exitSem.signal()
+            }
+            try proc.run()
+            let pid = proc.processIdentifier
+            Thread.sleep(forTimeInterval: 0.05)
+
+            let countLock = NSLock()
+            var killCount = 0
+            let q = DispatchQueue(label: "test.exit.guard.stuck")
+            PluginProcessTermination.terminateAndForceKill(
+                proc,
+                pid: pid,
+                exitFlag: exitFlag,
+                on: q,
+                graceMs: 40
+            ) { targetPID, sig in
+                countLock.lock()
+                killCount += 1
+                countLock.unlock()
+                return Darwin.kill(targetPID, sig)
+            }
+            _ = exitSem.wait(timeout: .now() + 2)
+            proc.waitUntilExit()
+            countLock.lock()
+            let c = killCount
+            countLock.unlock()
+            let isSigkill = (proc.terminationReason == .uncaughtSignal && proc.terminationStatus == SIGKILL)
+            print("killCount=\\(c),sigkill=\\(isSigkill),hasExited=\\(exitFlag.hasExited)")
+
+        default:
+            exit(3)
+        }
+        """
+        try code.write(to: srcFile, atomically: true, encoding: .utf8)
+
+        let output = dir.appendingPathComponent("IPCGuardHarness")
+        let hostDir = Self.repoRoot.appendingPathComponent("App/FreeFusePluginHost")
+        let sources = [
+            hostDir.appendingPathComponent("IPCProtocol.swift").path,
+            srcFile.path
+        ]
+        try compileSwift(sources: sources, output: output, extraFlags: [])
+        Self.compiledIPCGuardHarnessURL = output
+        return output
+    }
 
     private struct HarnessResult: Codable {
         let ok: Bool

@@ -26,6 +26,8 @@ public struct OpenOptions: Sendable {
     public var allowCrossOriginRedirects = false
     /// Enable interactive Blu-ray / DVD menu mode when opening a disc.
     public var discInteractiveMenus = false
+    /// Bounded probe deadline (seconds) for interactive disc streams to prevent infinite still frames from hanging open.
+    public var interactiveProbeTimeout: TimeInterval = 8.0
     public init() {}
 }
 
@@ -41,6 +43,8 @@ public final class Demuxer: @unchecked Sendable {
     private var stopFlag = false
     private var pendingSeek: (target: Double, precise: Bool)?
     private var interruptFlag = false
+    private var probeDeadline: TimeInterval = 0
+    private var probeTimedOut = false
     public var maxBufferSeconds: Double = 12
     public var maxBufferBytes = 192 * 1024 * 1024
     private var storedEOF = false
@@ -110,8 +114,15 @@ public final class Demuxer: @unchecked Sendable {
         fmt!.pointee.interrupt_callback.callback = { opaque in
             guard let opaque else { return 0 }
             let me = Unmanaged<Demuxer>.fromOpaque(opaque).takeUnretainedValue()
-            me.lock.lock(); let interrupted = me.interruptFlag; me.lock.unlock()
-            return interrupted || me.cancellationToken?.isCancelled == true ? 1 : 0
+            me.lock.lock()
+            let interrupted = me.interruptFlag
+            let deadline = me.probeDeadline
+            let timedOut = deadline > 0 && ProcessInfo.processInfo.systemUptime >= deadline
+            if timedOut {
+                me.probeTimedOut = true
+            }
+            me.lock.unlock()
+            return interrupted || timedOut || me.cancellationToken?.isCancelled == true ? 1 : 0
         }
         fmt!.pointee.interrupt_callback.opaque = Unmanaged.passUnretained(self).toOpaque()
         fmt!.pointee.probesize = options.probeSize
@@ -166,10 +177,68 @@ public final class Demuxer: @unchecked Sendable {
             }
         }
         let ifmt = options.formatHint.flatMap { av_find_input_format($0) }
+        var probeWatchdog: DispatchWorkItem?
+        if let di = directInput, options.interactiveProbeTimeout > 0 {
+            let timeout = options.interactiveProbeTimeout
+            lock.lock()
+            probeDeadline = ProcessInfo.processInfo.systemUptime + timeout
+            probeTimedOut = false
+            lock.unlock()
+            let work = DispatchWorkItem { [weak self, weak di] in
+                guard let self else { return }
+                self.lock.lock()
+                let stillProbing = self.probeDeadline > 0
+                if stillProbing {
+                    self.probeTimedOut = true
+                }
+                self.lock.unlock()
+                if stillProbing {
+                    di?.interruptForProbeTimeout()
+                }
+            }
+            probeWatchdog = work
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout, execute: work)
+        }
+        defer {
+            probeWatchdog?.cancel()
+            lock.lock()
+            probeDeadline = 0
+            lock.unlock()
+        }
+
         let r = avformat_open_input(&fmt, path, ifmt, &dict)
         av_dict_free(&dict)
-        try check(r, "open media input")
-        try check(avformat_find_stream_info(fmt, nil), "find_stream_info")
+        if r < 0 {
+            lock.lock()
+            let timedOut = probeTimedOut
+            lock.unlock()
+            if timedOut {
+                throw FFError(code: ff_averror(ETIMEDOUT), context: "interactive disc probe timed out")
+            }
+            try check(r, "open media input")
+        }
+
+        let findResult = avformat_find_stream_info(fmt, nil)
+        probeWatchdog?.cancel()
+        lock.lock()
+        probeDeadline = 0
+        let timedOut = probeTimedOut
+        lock.unlock()
+        if findResult < 0 {
+            if timedOut, let f = fmt {
+                let hasVideo = (0..<Int(f.pointee.nb_streams)).contains { i in
+                    f.pointee.streams[i]?.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO
+                }
+                if hasVideo {
+                    directInput?.clearError()
+                    discMenu?.resumeAfterProbeTimeout()
+                } else {
+                    throw FFError(code: ff_averror(ETIMEDOUT), context: "interactive disc probe timed out")
+                }
+            } else {
+                try check(findResult, "find_stream_info")
+            }
+        }
         ctx = fmt
         info = Demuxer.buildInfo(fmt!, url: url)
         if info.chapters.isEmpty, let discChapters { info.chapters = discChapters }
@@ -581,7 +650,7 @@ extension ColorInfo {
 }
 
 /// Direct uncached sequential AVIOContext bridge for stateful interactive disc streams.
-private final class DirectSequentialInput: @unchecked Sendable {
+final class DirectSequentialInput: @unchecked Sendable {
     private let source: ByteSource
     private let lock = NSLock()
     private var position: Int64 = 0
@@ -622,6 +691,16 @@ private final class DirectSequentialInput: @unchecked Sendable {
         stopped = true
         lock.unlock()
         source.cancel()
+    }
+
+    func interruptForProbeTimeout() {
+        source.cancel()
+    }
+
+    func clearError() {
+        lock.lock()
+        lastError = nil
+        lock.unlock()
     }
 
     func reset() {

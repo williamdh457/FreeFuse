@@ -453,6 +453,88 @@ final class DolbyVisionFullTests: XCTestCase {
         XCTAssertGreaterThan(abs(ellCenter.x - baseRight.x), 0.1)
     }
 
+    func testHDR10Plus16x9RotatedEllipseAndOverlapPixelIsolation() throws {
+        // 16:9 non-square frame (160 x 90, aspect = 16/9).
+        // Window 1: centered at (80, 45) px -> uv (0.5, 0.5), major semi-axis = 36 px (rx = 36/160 = 0.225),
+        // minor semi-axis = 12 px (ry = 12/90 = 0.1333), rotated 90 degrees clockwise so major axis is VERTICAL
+        // (y in [9, 81]) and minor axis is HORIZONTAL (x in [68, 92]).
+        let w = 160, h = 90
+        let pb = try make10BitPixelBuffer(width: w, height: h, yCode: 600, cbCode: 512, crCode: 512)
+        let color = ColorInfo(
+            primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10,
+            mastering: MasteringDisplay(minLuminance: 0.005, maxLuminance: 2000)
+        )
+        let baselineFrame = VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: nil)
+        let baselinePixels = try renderOffscreen(frame: baselineFrame, width: w, height: h)
+
+        // Bright local curve for window 1 (90-deg rotated ellipse)
+        let win1 = HDR10PlusWindow(
+            windowIndex: 1, peak: 4000, kneeX: 0.1, kneeY: 0.9, anchors: [0.95],
+            bounds: SIMD4(0.0, 0.0, 1.0, 1.0),
+            overlapProcessOption: 1,
+            ellipseCenter: SIMD2(0.5, 0.5),
+            ellipseRadii: SIMD2(36.0 / Float(w), 12.0 / Float(h)),
+            ellipseRotation: 90,
+            ellipseInnerRatio: 0.9
+        )
+        let metaSingle = try XCTUnwrap(HDR10PlusMetadata(windows: [win1]))
+        let singlePixels = try renderOffscreen(
+            frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: metaSingle),
+            width: w, height: h
+        )
+
+        // Point A: (80, 72) -> dy = +27 px along rotated major axis (36 px): MUST be inside ellipse!
+        // (Without aspect-ratio correction, normalized dy=0.3 > rx=0.225 would falsely classify it as outside.)
+        let baseA = baselinePixels[72 * w + 80]
+        let singleA = singlePixels[72 * w + 80]
+        XCTAssertGreaterThan(abs(singleA.x - baseA.x), 0.1, "Pixel along 90-deg rotated major axis on 16:9 frame must be inside ellipse")
+
+        // Point B: (100, 45) -> dx = +20 px along rotated minor axis (12 px): MUST be outside ellipse!
+        // (Without aspect-ratio correction, normalized dx=0.125 < ry=0.1333 would falsely classify it as inside.)
+        let baseB = baselinePixels[45 * w + 100]
+        let singleB = singlePixels[45 * w + 100]
+        XCTAssertEqual(singleB.x, baseB.x, accuracy: 1e-5, "Pixel outside 90-deg rotated minor axis on 16:9 frame must match baseline")
+        XCTAssertEqual(singleB.y, baseB.y, accuracy: 1e-5)
+        XCTAssertEqual(singleB.z, baseB.z, accuracy: 1e-5)
+
+        // Now add overlapping Window 2 (darker curve) covering x in [0.45, 0.95], y in [0.0, 1.0]
+        // and verify both overlapProcessOption == 0 (weighted average) and overlapProcessOption == 1 (layering).
+        let win2Avg = HDR10PlusWindow(
+            windowIndex: 2, peak: 4000, kneeX: 0.7, kneeY: 0.1, anchors: [0.15],
+            bounds: SIMD4(0.45, 0.0, 0.95, 1.0),
+            overlapProcessOption: 0
+        )
+        let win2Layer = HDR10PlusWindow(
+            windowIndex: 2, peak: 4000, kneeX: 0.7, kneeY: 0.1, anchors: [0.15],
+            bounds: SIMD4(0.45, 0.0, 0.95, 1.0),
+            overlapProcessOption: 1
+        )
+        let avgPixels = try renderOffscreen(
+            frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: try XCTUnwrap(HDR10PlusMetadata(windows: [win1, win2Avg]))),
+            width: w, height: h
+        )
+        let layerPixels = try renderOffscreen(
+            frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: nil, hdr: try XCTUnwrap(HDR10PlusMetadata(windows: [win1, win2Layer]))),
+            width: w, height: h
+        )
+
+        // Overlap pixel (80, 45) (uv=(0.5, 0.5), inside both win1 rotated ellipse and win2 rect):
+        // layering (win2 overrides win1) must be darker than weighted average (blend of win1 + win2),
+        // which in turn must be darker than win1 alone.
+        let pSingleCenter = singlePixels[45 * w + 80].x
+        let pAvgCenter = avgPixels[45 * w + 80].x
+        let pLayerCenter = layerPixels[45 * w + 80].x
+        XCTAssertGreaterThan(pSingleCenter, pAvgCenter + 0.05)
+        XCTAssertGreaterThan(pAvgCenter, pLayerCenter + 0.05)
+
+        // Outside both windows: (16, 45) (uv=(0.1, 0.5)) must match baseline identically
+        let baseOutside = baselinePixels[45 * w + 16]
+        let avgOutside = avgPixels[45 * w + 16]
+        let layerOutside = layerPixels[45 * w + 16]
+        XCTAssertEqual(avgOutside.x, baseOutside.x, accuracy: 1e-5)
+        XCTAssertEqual(layerOutside.x, baseOutside.x, accuracy: 1e-5)
+    }
+
     func testDoviTrimL10PrimariesMinNitsSelectionAndRoutingHelpers() throws {
         // Same peak (600 nits) with different primaries: must match targetPrimaries
         let trims = [

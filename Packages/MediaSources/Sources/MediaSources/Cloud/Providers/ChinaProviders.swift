@@ -323,6 +323,14 @@ struct QuarkAPI: CloudDriveAPI {
         return authorizedDownloadHosts.contains(normalized)
     }
 
+    static func isAuthorizedDownloadOrigin(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https" else { return false }
+        guard url.port == nil || url.port == 443 else { return false }
+        guard url.user == nil, url.password == nil else { return false }
+        guard let host = url.host else { return false }
+        return isAuthorizedDownloadHost(host)
+    }
+
     func link(for file: CloudItem) async throws -> ResolvedLink {
         let json = try await http.json("POST", url("\(Self.base)/file/download"),
                                        query: ["pr": "ucpro", "fr": "pc"],
@@ -332,7 +340,7 @@ struct QuarkAPI: CloudDriveAPI {
             throw MediaSourceError.decoding("夸克网盘 download_url")
         }
         var headers = ["Referer": Self.referer, "User-Agent": Self.userAgent]
-        if let host = dlink.host, Self.isAuthorizedDownloadHost(host) {
+        if Self.isAuthorizedDownloadOrigin(dlink) {
             headers["Cookie"] = try await auth.accessToken()
         }
         return ResolvedLink(url: dlink, headers: headers, expires: Date().addingTimeInterval(3600))
@@ -454,15 +462,27 @@ struct Tianyi189API: CloudDriveAPI {
         }
         let items = folders + files
         let fetched = priorCount + items.count
-        let total = Int(J.number(data["count"]) ?? 0)
+        let rawCount = data["count"]
+        let total: Int?
+        if let rawCount, !(rawCount is NSNull) {
+            guard let parsed = J.number(rawCount), parsed >= 0 else {
+                throw MediaSourceError.decoding("Tianyi189 count invalid")
+            }
+            total = Int(parsed)
+        } else {
+            total = nil
+        }
         let hasMore: Bool
-        if total > 0 {
+        if let total, total > 0 {
             if fetched < total && items.isEmpty {
                 throw MediaSourceError.decoding("Tianyi189 empty page before total")
             }
             hasMore = fetched < total
+        } else if total == 0, items.isEmpty {
+            hasMore = false
         } else {
-            hasMore = items.count >= Self.pageSize
+            // Missing count (or count == 0 with non-empty rows): never infer last page from a non-empty short page.
+            hasMore = !items.isEmpty
         }
         return CloudPage(items: items, next: hasMore ? "\(page + 1):\(fetched)" : nil)
     }

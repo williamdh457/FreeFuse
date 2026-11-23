@@ -84,6 +84,7 @@ struct PluginPlayerSnapshot: Sendable, Equatable {
     var rate: Double = 1
     var volume: Double = 1
     var title: String = ""
+    var playbackEpoch: UUID? = nil
     var audioTracks: [AudioTrack] = []
     var subtitleTracks: [SubtitleTrack] = []
 
@@ -95,6 +96,7 @@ struct PluginPlayerSnapshot: Sendable, Equatable {
             rate: rate,
             volume: volume,
             title: title,
+            playbackEpoch: playbackEpoch,
             audioTracks: audioTracks.map {
                 PluginIPCPlayerSnapshot.AudioTrack(id: $0.id, title: $0.title, detail: $0.detail, index: $0.index)
             },

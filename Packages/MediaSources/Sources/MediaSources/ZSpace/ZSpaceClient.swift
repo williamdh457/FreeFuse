@@ -197,27 +197,49 @@ public actor ZSpaceClient: ServerLibrary {
         return try pageData.rows.map { try ZSpaceMapper.item($0, base: serverURL) }
     }
 
+    private static func isSublistAuthoritative(rowCount: Int, total: Int?, hasMore: Bool?) -> Bool {
+        if hasMore == true { return false }
+        guard let total, total >= 0 else { return false }
+        return rowCount >= total
+    }
+
     public func seasons(ofShow showID: String) async throws -> [ServerItem] {
+        try await seasonsResult(ofShow: showID).items
+    }
+
+    public func seasonsResult(ofShow showID: String) async throws -> ServerSublistResult {
         let root = try await requestJSON("/zspace/api/movie/seasons", query: ["videoId": showID])
-        let rows = try ZSpaceMapper.extractListStrict(root["data"], context: "seasons")
-        return try rows.map { row in
+        let page = try ZSpaceMapper.extractSublistStrict(root["data"], root: root, context: "seasons")
+        let items = try page.rows.map { row in
             var item = try ZSpaceMapper.item(row, base: serverURL, defaultKind: .season)
             if item.seriesID == nil { item.seriesID = showID }
             return item
         }
+        return ServerSublistResult(
+            items: items,
+            authoritativeComplete: Self.isSublistAuthoritative(rowCount: items.count, total: page.total, hasMore: page.hasMore)
+        )
     }
 
     public func episodes(ofShow showID: String, season seasonID: String?) async throws -> [ServerItem] {
+        try await episodesResult(ofShow: showID, season: seasonID).items
+    }
+
+    public func episodesResult(ofShow showID: String, season seasonID: String?) async throws -> ServerSublistResult {
         var q: [String: String?] = ["videoId": showID]
         if let seasonID { q["seasonId"] = seasonID }
         let root = try await requestJSON("/zspace/api/movie/episodes", query: q)
-        let rows = try ZSpaceMapper.extractListStrict(root["data"], context: "episodes")
-        return try rows.map { row in
+        let page = try ZSpaceMapper.extractSublistStrict(root["data"], root: root, context: "episodes")
+        let items = try page.rows.map { row in
             var item = try ZSpaceMapper.item(row, base: serverURL, defaultKind: .episode)
             if item.seriesID == nil { item.seriesID = showID }
             if item.seasonID == nil { item.seasonID = seasonID }
             return item
         }
+        return ServerSublistResult(
+            items: items,
+            authoritativeComplete: Self.isSublistAuthoritative(rowCount: items.count, total: page.total, hasMore: page.hasMore)
+        )
     }
 
     public func episodes(seriesID: String, season: Int?) async throws -> [ServerItem] {
@@ -474,12 +496,18 @@ private enum ZSpaceMapper {
         return []
     }
 
-    static func extractListStrict(_ v: Any?, context: String) throws -> [[String: Any]] {
-        if let arr = v as? [[String: Any]] { return arr }
+    static func extractSublistStrict(_ v: Any?, root: [String: Any], context: String) throws -> (rows: [[String: Any]], total: Int?, hasMore: Bool?) {
+        let rootTotal = int(root["total"] ?? root["total_count"] ?? root["totalCount"] ?? root["count"])
+        let rootHasMore = bool(root["has_more"] ?? root["hasMore"])
+        if let arr = v as? [[String: Any]] {
+            return (arr, rootTotal, rootHasMore)
+        }
         if let dict = v as? [String: Any],
            let raw = dict["list"] ?? dict["items"] ?? dict["records"],
            let rows = raw as? [[String: Any]] {
-            return rows
+            let total = int(dict["total"] ?? dict["total_count"] ?? dict["totalCount"] ?? dict["count"]) ?? rootTotal
+            let hasMore = bool(dict["has_more"] ?? dict["hasMore"]) ?? rootHasMore
+            return (rows, total, hasMore)
         }
         throw MediaSourceError.decoding("ZSpace \(context) list invalid")
     }

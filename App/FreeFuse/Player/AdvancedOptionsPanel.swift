@@ -34,7 +34,7 @@ struct PlayerSidebarView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if player.sidebar == .settings {
-                        if player.usesSystemVideoOutput && settingsTab != .video {
+                        if player.usesExternalVideoOutput && settingsTab != .video {
                             Text("画中画 / AirPlay 下仅支持基础播放与部分视频/输出控制。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -243,6 +243,16 @@ struct PlayerSidebarView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
 
+            if player.usesExternalVideoOutput {
+                Text("当前处于画中画 / AirPlay 系统视频输出，杜比视界 P7 FEL 重建与 L2/L8 目标显示微调暂不可用。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if player.usesSystemVideoOutput {
+                Text("当前由系统视频层直出；开启以下选项将自动切回 Metal 管线。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+
             Toggle("杜比视界 P7 FEL 12-bit 重建", isOn: Binding(
                 get: { player.prefs.dolbyVisionFEL },
                 set: {
@@ -252,7 +262,7 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(player.usesSystemVideoOutput)
+            .disabled(player.usesExternalVideoOutput)
 
             Toggle("杜比视界 L2/L8 目标显示微调", isOn: Binding(
                 get: { player.prefs.dolbyVisionTrims },
@@ -263,13 +273,7 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(player.usesSystemVideoOutput)
-
-            if player.usesSystemVideoOutput {
-                Text("当前处于画中画 / AirPlay 系统视频输出，杜比视界 P7 FEL 重建与 L2/L8 目标显示微调暂不可用。")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            }
+            .disabled(player.usesExternalVideoOutput)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("AI 超分 (MetalFX)").font(.caption).foregroundStyle(.secondary)
@@ -305,8 +309,12 @@ struct PlayerSidebarView: View {
         }
 
         section("画质后处理与自定义着色器") {
-            if player.usesSystemVideoOutput {
+            if player.usesExternalVideoOutput {
                 Text("当前处于画中画 / AirPlay 系统视频输出，Metal 后处理（二次元增强、去色带、锐化、自定义着色器）暂不可用。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if player.usesSystemVideoOutput {
+                Text("当前由系统视频层直出；开启以下选项将自动切回 Metal 管线。")
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
@@ -316,7 +324,7 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(player.usesSystemVideoOutput)
+            .disabled(player.usesExternalVideoOutput)
             if player.postProcess.deband {
                 sliderRow(
                     title: "去色带强度",
@@ -327,7 +335,7 @@ struct PlayerSidebarView: View {
                     ),
                     range: 0.1...1.0, step: 0.05
                 )
-                .disabled(player.usesSystemVideoOutput)
+                .disabled(player.usesExternalVideoOutput)
             }
             Toggle("自研对比度自适应锐化 (CAS)", isOn: Binding(
                 get: { player.postProcess.sharpenCAS },
@@ -335,7 +343,7 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(player.usesSystemVideoOutput)
+            .disabled(player.usesExternalVideoOutput)
             if player.postProcess.sharpenCAS {
                 sliderRow(
                     title: "自研 CAS 锐化强度",
@@ -346,7 +354,7 @@ struct PlayerSidebarView: View {
                     ),
                     range: 0.1...1.0, step: 0.05
                 )
-                .disabled(player.usesSystemVideoOutput)
+                .disabled(player.usesExternalVideoOutput)
             }
             Text("自研 Metal 局部对比度自适应锐化滤镜，零强度严格透传。")
                 .font(.caption2)
@@ -464,7 +472,7 @@ struct PlayerSidebarView: View {
         }
 
         section("音量与增强") {
-            let maxVol = max(1.0, player.usesSystemVideoOutput ? 1.0 : player.prefs.volumeBoost)
+            let maxVol = max(1.0, player.usesExternalVideoOutput ? 1.0 : player.prefs.volumeBoost)
             sliderRow(
                 title: "音量",
                 valueText: "\(Int((player.volume * 100).rounded()))%",

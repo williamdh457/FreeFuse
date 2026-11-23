@@ -736,6 +736,117 @@ final class ShaderAndHiFiTests: XCTestCase {
         XCTAssertEqual(hal.setHogCallCount, 0)
         XCTAssertEqual(hal.hogOwner(for: 100), getpid())
     }
+
+    func testShaderPipelineBT2020GamutMode2AndWorkingSpaceMapping() throws {
+        let cfg8BT2020 = OutputConfig(
+            pixelFormat: .bgra8Unorm,
+            colorSpaceName: CGColorSpace.itur_2020_sRGBGamma as String,
+            wantsEDR: false
+        )
+        let ws8BT2020 = PostWorkingSpace.from(outputConfig: cfg8BT2020, displayHeadroom: 2.0)
+        XCTAssertEqual(ws8BT2020, PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 2.0))
+
+        // Pixel assertion in encoded .bgra8Unorm: red/green edge isoluminant in BT.709
+        // (R=200 -> Y709=42.52 vs G=59 -> Y709=42.20), while in BT.2020 R=200 -> Y2020=52.54 vs G=59 -> Y2020=40.00.
+        let ctx = MetalContext.shared
+        let pipeline = ShaderPipeline(context: ctx)
+        let w = 32, h = 32
+        let src = try makeTestTexture(device: ctx.device, format: .bgra8Unorm, width: w, height: h)
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                if x < w / 2 {
+                    pixels[idx + 0] = 0   // B
+                    pixels[idx + 1] = 0   // G
+                    pixels[idx + 2] = 200 // R
+                } else {
+                    pixels[idx + 0] = 0   // B
+                    pixels[idx + 1] = 59  // G
+                    pixels[idx + 2] = 0   // R
+                }
+                pixels[idx + 3] = 255
+            }
+        }
+        writeBGRA8(src, pixels: pixels)
+
+        let settings = PostProcessSettings(animeMode: .fast)
+
+        let cb709 = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let out709 = pipeline.process(
+            sourceTexture: src,
+            targetFormat: .bgra8Unorm,
+            settings: settings,
+            workingSpace: PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 0.0),
+            commandBuffer: cb709
+        )
+        cb709.commit()
+        cb709.waitUntilCompleted()
+        let pixels709 = readBGRA8(try copyToShared(out709, device: ctx.device, queue: ctx.queue))
+
+        let cb2020 = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let out2020 = pipeline.process(
+            sourceTexture: src,
+            targetFormat: .bgra8Unorm,
+            settings: settings,
+            workingSpace: PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 2.0),
+            commandBuffer: cb2020
+        )
+        cb2020.commit()
+        cb2020.waitUntilCompleted()
+        let pixels2020 = readBGRA8(try copyToShared(out2020, device: ctx.device, queue: ctx.queue))
+
+        let maxDiff = zip(pixels709, pixels2020).map { abs(Int($0) - Int($1)) }.max() ?? 0
+        XCTAssertGreaterThan(maxDiff, 0, ".bgra8Unorm BT.2020 gamutMode=2 must produce distinct luma-driven pixels vs BT.709")
+    }
+
+    func testCoreAudioHogAcquireNilReadbackRetainsLeaseForCleanup() {
+        let hal = MockCoreAudioHAL()
+        hal.nilReadbackAfterAcquireHogDevices.insert(100)
+        let control = CoreAudioHardwareControl(hal: hal)
+
+        let s = control.matchSampleRate(96000, exclusive: true)
+        XCTAssertTrue(s.matched)
+        XCTAssertFalse(s.exclusive, "Nil readback after acquire must not claim verified exclusive mode")
+        XCTAssertEqual(control.managedHogDeviceIDs, [100], "Nil readback after successful setHogOwnerPID(selfPID) must still track device for cleanup")
+        XCTAssertEqual(hal.hogOwner(for: 100), getpid())
+
+        // Subsequent restore once readback is available must release the conservatively retained lease
+        hal.nilReadbackAfterAcquireHogDevices.remove(100)
+        control.restore()
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty)
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
+    }
+
+    func testVideoEnhancerSkipsMetalFXWhenEncodeDoesNotDraw() throws {
+        let ctx = MetalContext.shared
+        let renderer = VideoRenderer()
+        let enhancer = VideoEnhancer()
+        // Frame with empty/invalid AVFrame (width=0, format=AV_PIX_FMT_NONE) -> makeTextures returns nil -> didEncode == false
+        let emptyAV = Frame()
+        let invalidFrame = VideoFrame(frame: emptyAV, pts: 0, duration: 1 / 24.0, serial: 1, streamColor: ColorInfo())
+        let cfg = OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
+        let caps = DisplayCapabilities(headroom: 1.0, edrAllowed: false)
+
+        let dst = try makeTestTexture(device: ctx.device, format: .bgra8Unorm, width: 32, height: 32)
+        let cb = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = dst
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        let enc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rpd))
+        let status = try renderer.encodeStatus(invalidFrame, encoder: enc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
+        enc.endEncoding()
+        XCTAssertFalse(status.didEncode)
+        XCTAssertTrue(status.keep.isEmpty)
+        XCTAssertFalse(renderer.lastEncodeFELApplied)
+
+        var keep: [Any] = []
+        let upTex = enhancer.upscale(invalidFrame, renderer: renderer, cfg: cfg, caps: caps, target: CGSize(width: 128, height: 128), cb: cb, keep: &keep)
+        XCTAssertNil(upTex, "VideoEnhancer.upscale must return nil when pre-render didEncode == false")
+        cb.commit()
+        cb.waitUntilCompleted()
+    }
 }
 
 private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
@@ -749,6 +860,7 @@ private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
     var failReadRateDevices: Set<AudioDeviceID> = []
     var failReleaseHogDevices: Set<AudioDeviceID> = []
     var ignoreReleaseWriteDevices: Set<AudioDeviceID> = []
+    var nilReadbackAfterAcquireHogDevices: Set<AudioDeviceID> = []
     var nilReadbackAfterReleaseHogDevices: Set<AudioDeviceID> = []
     private var pendingNilHogReadback: Set<AudioDeviceID> = []
     private var listenerHandler: (@Sendable () -> Void)?
@@ -781,6 +893,9 @@ private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
         setHogCallCount += 1
         if pid == -1 && failReleaseHogDevices.contains(deviceID) {
             return false
+        }
+        if pid != -1 && nilReadbackAfterAcquireHogDevices.contains(deviceID) {
+            pendingNilHogReadback.insert(deviceID)
         }
         if pid == -1 && nilReadbackAfterReleaseHogDevices.contains(deviceID) {
             pendingNilHogReadback.insert(deviceID)

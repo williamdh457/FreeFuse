@@ -176,6 +176,17 @@ public struct ServerItemPage: Sendable {
     }
 }
 
+public struct ServerSublistResult: Sendable {
+    public let items: [ServerItem]
+    /// True only when the server explicitly proved the child listing is complete
+    /// (e.g. declared total reached and has_more != true).
+    public let authoritativeComplete: Bool
+    public init(items: [ServerItem], authoritativeComplete: Bool) {
+        self.items = items
+        self.authoritativeComplete = authoritativeComplete
+    }
+}
+
 /// Direct Mode: browse a media server by its own metadata instead of folders.
 public protocol ServerLibrary: MediaSource {
     /// Sign in (if needed) and cache the session token. Called implicitly by the other methods.
@@ -185,8 +196,10 @@ public protocol ServerLibrary: MediaSource {
     func items(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> [ServerItem]
     func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage
     func seasons(ofShow showID: String) async throws -> [ServerItem]
+    func seasonsResult(ofShow showID: String) async throws -> ServerSublistResult
     /// Episodes of a season (pass the show id too, Jellyfin needs it).
     func episodes(ofShow showID: String, season seasonID: String?) async throws -> [ServerItem]
+    func episodesResult(ofShow showID: String, season seasonID: String?) async throws -> ServerSublistResult
     /// Full item, including all playable versions.
     func item(id: String) async throws -> ServerItem
     func continueWatching(limit: Int) async throws -> [ServerItem]
@@ -223,6 +236,14 @@ public extension ServerLibrary {
         let page = try await items(in: library, offset: offset, limit: limit)
         let isComplete = page.count < max(1, limit)
         return ServerItemPage(items: page, isComplete: isComplete, nextOffset: isComplete ? nil : offset + page.count)
+    }
+
+    func seasonsResult(ofShow showID: String) async throws -> ServerSublistResult {
+        ServerSublistResult(items: try await seasons(ofShow: showID), authoritativeComplete: true)
+    }
+
+    func episodesResult(ofShow showID: String, season seasonID: String?) async throws -> ServerSublistResult {
+        ServerSublistResult(items: try await episodes(ofShow: showID, season: seasonID), authoritativeComplete: true)
     }
 }
 
@@ -282,9 +303,13 @@ enum NASServerValidation {
         guard let raw, !raw.isEmpty else { return "" }
         let scalars = raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }.joined()
         var text = scalars.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let keyGroup = #"(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|session_?id|session_?key|client_?secret|private_?key|api_?key|x-plex-token|x-zspace-token|set-cookie|authorization|password|passwd|pwd|secret|cookie|token|signature|sig|credential)"#
         let patterns: [(String, String)] = [
-            (#"(?i)(bearer\s+)[^\s,;\"']+"#, "$1[REDACTED]"),
-            (#"(?i)((?:access_?token|refresh_?token|token|password|passwd|secret|cookie|authorization|api_?key|x-plex-token|x-zspace-token)\s*[:=]\s*\"?)[^\s,;\"'&}]+"#, "$1[REDACTED]"),
+            (#"(?i)(https?://)[^/\s@]+@"#, "$1[REDACTED]@"),
+            (#"(?i)\b(bearer|basic)(\s+)[^\s,;\"'&}]+"#, "$1$2[REDACTED]"),
+            (#"(?i)(\"?"# + keyGroup + #"\"?\s*[:=]\s*\")[^\"]*(\")"#, "$1[REDACTED]$2"),
+            (#"(?i)('?"# + keyGroup + #"'?\s*[:=]\s*')[^']*(')"#, "$1[REDACTED]$2"),
+            (#"(?i)(\"?"# + keyGroup + #"\"?\s*[:=]\s*)[^\s,;\"'&}#\]]+"#, "$1[REDACTED]"),
         ]
         for (pattern, replacement) in patterns {
             if let regex = try? NSRegularExpression(pattern: pattern) {

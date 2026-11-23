@@ -67,13 +67,18 @@ extension FreeFuseBackend {
                 offset = next
             }
             guard isComplete else { throw BackendError.invalidResource }
-            let canConfirmMissing = authoritativeComplete && !sawPartialDuplicatePage
+            var sublistsAuthoritative = true
             var expanded: [ServerItem] = []
             for item in items {
                 try Task.checkCancellation()
                 if item.kind == .show {
-                    let seasons = try await server.seasons(ofShow: item.id)
-                    let episodes = try await server.episodes(ofShow: item.id, season: nil)
+                    let seasonsResult = try await server.seasonsResult(ofShow: item.id)
+                    let episodesResult = try await server.episodesResult(ofShow: item.id, season: nil)
+                    if !seasonsResult.authoritativeComplete || !episodesResult.authoritativeComplete {
+                        sublistsAuthoritative = false
+                    }
+                    let seasons = seasonsResult.items
+                    let episodes = episodesResult.items
                     var show = item
                     show.title = Self.recoveredShowTitle(item.title, episodePaths: episodes.flatMap { $0.versions.compactMap(\.path) })
                     if show.title != item.title { show.sortTitle = nil }
@@ -90,6 +95,7 @@ extension FreeFuseBackend {
                     expanded.append(full)
                 }
             }
+            let canConfirmMissing = authoritativeComplete && !sawPartialDuplicatePage && sublistsAuthoritative
             try Task.checkCancellation()
             let sourceID = try await librarySource(config: config, libraryID: library.id, name: library.name)
             let snapshot = expanded

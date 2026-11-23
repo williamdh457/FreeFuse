@@ -499,7 +499,14 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
         guard hal.setHogOwnerPID(selfPID, on: deviceID) else {
             return (false, "独占模式不可用，已回退共享模式")
         }
-        guard hal.hogOwnerPID(on: deviceID) == selfPID else {
+        guard let confirmedOwner = hal.hogOwnerPID(on: deviceID) else {
+            // Driver accepted setHogOwnerPID(selfPID) (noErr) but readback returned nil:
+            // conservatively track deviceID so restore()/close still attempts release.
+            ownedHogDevices.insert(deviceID)
+            NSLog("CoreAudioHardwareControl: hog mode set succeeded on device %u but readback returned nil; retaining lease for cleanup", deviceID)
+            return (false, "独占模式状态读取失败，已记录待释放")
+        }
+        guard confirmedOwner == selfPID else {
             return (false, "独占模式不可用，已回退共享模式")
         }
         ownedHogDevices.insert(deviceID)

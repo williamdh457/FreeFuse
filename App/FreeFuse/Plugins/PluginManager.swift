@@ -47,8 +47,13 @@ final class PluginManager: ObservableObject {
         var id: String { manifest.id }
     }
 
-    private struct WeakPlayerBox {
+    private struct PlayerSessionEntry {
+        let sessionID: UUID
+        var playbackEpoch: UUID
         weak var player: PlayerController?
+        /// 若调用方已通过 `registerSession` / `updatePlaybackEpoch` 显式设置代次，
+        /// 则紧随其后的 `emit("fileLoaded")` 直接复用该代次，不再二次递增。
+        var explicitEpochPendingFileLoaded: Bool = false
     }
 
     private struct VerifiedScript {
@@ -67,9 +72,11 @@ final class PluginManager: ObservableObject {
             if let player = activePlayer {
                 let binding = registerPlayer(player)
                 activeSessionID = binding.sessionID
+                activePlaybackEpoch = binding.playbackEpoch
                 activeWindowID = binding.windowID
             } else {
                 activeSessionID = nil
+                activePlaybackEpoch = nil
                 activeWindowID = nil
             }
         }
@@ -79,9 +86,10 @@ final class PluginManager: ObservableObject {
 
     private var runtimes: [String: PluginRuntime] = [:]
     private var runtimeMenuItemsByPlugin: [String: [PluginMenuItem]] = [:]
-    private var playersBySessionID: [String: WeakPlayerBox] = [:]
-    private var sessionIDByObjectID: [ObjectIdentifier: String] = [:]
-    private var activeSessionID: String?
+    private var sessionsByID: [UUID: PlayerSessionEntry] = [:]
+    private var sessionIDByObjectID: [ObjectIdentifier: UUID] = [:]
+    private var activeSessionID: UUID?
+    private var activePlaybackEpoch: UUID?
     private var activeWindowID: Int?
 
     // 按 (pluginID, sessionID) 限流与去重，防止异步事件回路
@@ -168,46 +176,149 @@ final class PluginManager: ObservableObject {
 
     // MARK: - Player Session Registry
 
-    @discardableResult
-    func registerPlayer(_ player: PlayerController) -> (sessionID: String, windowID: Int) {
+    /// 注册播放器会话及其初始播放代次 `playbackEpoch`（供 `PlayerController` 显式调用）。
+    func registerSession(
+        sessionID: UUID,
+        playbackEpoch: UUID,
+        player: PlayerController,
+        snapshot: PluginPlayerSnapshot? = nil
+    ) {
         pruneDeadPlayers()
         let objID = ObjectIdentifier(player)
-        let sessionID: String
-        if let existing = sessionIDByObjectID[objID] {
-            sessionID = existing
-        } else {
-            sessionID = UUID().uuidString
-            sessionIDByObjectID[objID] = sessionID
+        if let oldSessionID = sessionIDByObjectID[objID], oldSessionID != sessionID {
+            sessionsByID.removeValue(forKey: oldSessionID)
         }
-        playersBySessionID[sessionID] = WeakPlayerBox(player: player)
-        return (sessionID, player.window.windowNumber)
+        sessionIDByObjectID[objID] = sessionID
+        sessionsByID[sessionID] = PlayerSessionEntry(
+            sessionID: sessionID,
+            playbackEpoch: playbackEpoch,
+            player: player,
+            explicitEpochPendingFileLoaded: true
+        )
+
+        let windowID = player.window.windowNumber
+        if activePlayer == nil || activePlayer === player {
+            activeSessionID = sessionID
+            activePlaybackEpoch = playbackEpoch
+            activeWindowID = windowID
+        }
+
+        var nextSnapshot = snapshot ?? buildSnapshot(from: player, playbackEpoch: playbackEpoch)
+        nextSnapshot.playbackEpoch = playbackEpoch
+        updateSnapshot(
+            nextSnapshot,
+            sessionID: sessionID,
+            playbackEpoch: playbackEpoch,
+            windowID: windowID
+        )
+    }
+
+    /// 同一窗口换片时更新播放代次 `playbackEpoch`（供 `PlayerController` 显式调用）。
+    /// 换片后旧代次的延迟定时器与 HTTP 回调控制命令将被宿主拒绝。
+    func updatePlaybackEpoch(
+        sessionID: UUID,
+        playbackEpoch: UUID,
+        snapshot: PluginPlayerSnapshot? = nil
+    ) {
+        pruneDeadPlayers()
+        let windowID: Int?
+        if var entry = sessionsByID[sessionID] {
+            entry.playbackEpoch = playbackEpoch
+            entry.explicitEpochPendingFileLoaded = true
+            sessionsByID[sessionID] = entry
+            windowID = entry.player?.window.windowNumber
+        } else {
+            windowID = (activeSessionID == sessionID) ? activeWindowID : nil
+        }
+
+        if activeSessionID == sessionID {
+            activePlaybackEpoch = playbackEpoch
+        }
+
+        var nextSnapshot: PluginPlayerSnapshot
+        if let snapshot {
+            nextSnapshot = snapshot
+        } else if let player = sessionsByID[sessionID]?.player {
+            nextSnapshot = buildSnapshot(from: player, playbackEpoch: playbackEpoch)
+        } else {
+            nextSnapshot = currentSnapshot
+        }
+        nextSnapshot.playbackEpoch = playbackEpoch
+        updateSnapshot(
+            nextSnapshot,
+            sessionID: sessionID,
+            playbackEpoch: playbackEpoch,
+            windowID: windowID
+        )
+    }
+
+    /// 播放器关闭时注销会话，确保后续延迟控制命令一律拒绝。
+    func unregisterSession(sessionID: UUID) {
+        if let entry = sessionsByID.removeValue(forKey: sessionID), let player = entry.player {
+            let objID = ObjectIdentifier(player)
+            if sessionIDByObjectID[objID] == sessionID {
+                sessionIDByObjectID.removeValue(forKey: objID)
+            }
+        }
+        if activeSessionID == sessionID {
+            activeSessionID = nil
+            activePlaybackEpoch = nil
+            activeWindowID = nil
+        }
+    }
+
+    @discardableResult
+    func registerPlayer(_ player: PlayerController) -> (sessionID: UUID, playbackEpoch: UUID, windowID: Int) {
+        pruneDeadPlayers()
+        let objID = ObjectIdentifier(player)
+        let sessionID: UUID
+        let playbackEpoch: UUID
+        if let existingID = sessionIDByObjectID[objID], var existing = sessionsByID[existingID] {
+            sessionID = existingID
+            playbackEpoch = existing.playbackEpoch
+            existing.player = player
+            sessionsByID[sessionID] = existing
+        } else {
+            sessionID = UUID()
+            playbackEpoch = UUID()
+            sessionIDByObjectID[objID] = sessionID
+            sessionsByID[sessionID] = PlayerSessionEntry(
+                sessionID: sessionID,
+                playbackEpoch: playbackEpoch,
+                player: player,
+                explicitEpochPendingFileLoaded: false
+            )
+        }
+        return (sessionID, playbackEpoch, player.window.windowNumber)
     }
 
     private func pruneDeadPlayers() {
-        var deadSessions: [String] = []
-        for (sid, box) in playersBySessionID where box.player == nil {
+        var deadSessions: [UUID] = []
+        for (sid, entry) in sessionsByID where entry.player == nil {
             deadSessions.append(sid)
         }
         for sid in deadSessions {
-            playersBySessionID.removeValue(forKey: sid)
+            sessionsByID.removeValue(forKey: sid)
         }
-        sessionIDByObjectID = sessionIDByObjectID.filter { playersBySessionID[$0.value]?.player != nil }
+        sessionIDByObjectID = sessionIDByObjectID.filter { sessionsByID[$0.value]?.player != nil }
     }
 
-    private func resolveTargetPlayer(sessionID: String?, windowID: Int?) -> PlayerController? {
+    private func resolveTargetSession(sessionID: UUID?, windowID: Int?) -> (player: PlayerController, playbackEpoch: UUID)? {
         pruneDeadPlayers()
         if let sessionID {
-            guard let player = playersBySessionID[sessionID]?.player else {
+            guard let entry = sessionsByID[sessionID], let player = entry.player else {
                 return nil
             }
             if let windowID, player.window.windowNumber != windowID {
                 return nil
             }
-            return player
+            return (player, entry.playbackEpoch)
         }
         if let windowID {
-            return playersBySessionID.values.compactMap(\.player).first {
-                $0.window.windowNumber == windowID
+            for entry in sessionsByID.values {
+                if let player = entry.player, player.window.windowNumber == windowID {
+                    return (player, entry.playbackEpoch)
+                }
             }
         }
         // 绝不盲取全局 activePlayer
@@ -485,13 +596,31 @@ final class PluginManager: ObservableObject {
     }
 
     func updateSnapshot(_ snapshot: PluginPlayerSnapshot) {
-        updateSnapshot(snapshot, sessionID: activeSessionID, windowID: activeWindowID)
+        updateSnapshot(
+            snapshot,
+            sessionID: activeSessionID,
+            playbackEpoch: snapshot.playbackEpoch ?? activePlaybackEpoch,
+            windowID: activeWindowID
+        )
     }
 
-    func updateSnapshot(_ snapshot: PluginPlayerSnapshot, sessionID: String?, windowID: Int?) {
-        currentSnapshot = snapshot
+    func updateSnapshot(
+        _ snapshot: PluginPlayerSnapshot,
+        sessionID: UUID?,
+        playbackEpoch: UUID? = nil,
+        windowID: Int?
+    ) {
+        var resolvedSnapshot = snapshot
+        let resolvedEpoch = playbackEpoch ?? snapshot.playbackEpoch
+        resolvedSnapshot.playbackEpoch = resolvedEpoch
+        currentSnapshot = resolvedSnapshot
         for runtime in runtimes.values {
-            runtime.updateSnapshot(snapshot, sessionID: sessionID, windowID: windowID)
+            runtime.updateSnapshot(
+                resolvedSnapshot,
+                sessionID: sessionID,
+                playbackEpoch: resolvedEpoch,
+                windowID: windowID
+            )
         }
     }
 
@@ -499,12 +628,18 @@ final class PluginManager: ObservableObject {
         guard let player = activePlayer else { return }
         let binding = registerPlayer(player)
         activeSessionID = binding.sessionID
+        activePlaybackEpoch = binding.playbackEpoch
         activeWindowID = binding.windowID
-        let snapshot = buildSnapshot(from: player)
-        updateSnapshot(snapshot, sessionID: binding.sessionID, windowID: binding.windowID)
+        let snapshot = buildSnapshot(from: player, playbackEpoch: binding.playbackEpoch)
+        updateSnapshot(
+            snapshot,
+            sessionID: binding.sessionID,
+            playbackEpoch: binding.playbackEpoch,
+            windowID: binding.windowID
+        )
     }
 
-    private func buildSnapshot(from player: PlayerController) -> PluginPlayerSnapshot {
+    private func buildSnapshot(from player: PlayerController, playbackEpoch: UUID?) -> PluginPlayerSnapshot {
         PluginPlayerSnapshot(
             isPlaying: player.isPlaying,
             position: player.position,
@@ -512,6 +647,7 @@ final class PluginManager: ObservableObject {
             rate: player.rate,
             volume: player.volume,
             title: player.title,
+            playbackEpoch: playbackEpoch,
             audioTracks: player.audioOptions.map {
                 PluginPlayerSnapshot.AudioTrack(
                     id: $0.id,
@@ -535,21 +671,42 @@ final class PluginManager: ObservableObject {
     }
 
     func emit(_ event: String, payload: [String: Any] = [:], player: PlayerController?) {
-        let sessionID: String?
+        let sessionID: UUID?
+        let playbackEpoch: UUID?
         let windowID: Int?
         if let player {
-            let binding = registerPlayer(player)
+            var binding = registerPlayer(player)
+            if event == "fileLoaded", var entry = sessionsByID[binding.sessionID] {
+                if entry.explicitEpochPendingFileLoaded {
+                    entry.explicitEpochPendingFileLoaded = false
+                } else {
+                    // 同窗口换片兜底：即使调用方未先显式调用 updatePlaybackEpoch，每次 fileLoaded 也会轮换新代次
+                    entry.playbackEpoch = UUID()
+                }
+                sessionsByID[binding.sessionID] = entry
+                binding.playbackEpoch = entry.playbackEpoch
+                if activeSessionID == binding.sessionID {
+                    activePlaybackEpoch = entry.playbackEpoch
+                }
+            }
             sessionID = binding.sessionID
+            playbackEpoch = binding.playbackEpoch
             windowID = binding.windowID
-            updateSnapshot(buildSnapshot(from: player), sessionID: sessionID, windowID: windowID)
+            updateSnapshot(
+                buildSnapshot(from: player, playbackEpoch: playbackEpoch),
+                sessionID: sessionID,
+                playbackEpoch: playbackEpoch,
+                windowID: windowID
+            )
         } else {
             sessionID = activeSessionID
+            playbackEpoch = activePlaybackEpoch
             windowID = activeWindowID
         }
 
-        // 按会话与事件名去重，防止短时间重复事件放大成回路
+        // 按会话、代次与事件名去重，防止短时间重复事件放大成回路
         if event != "timeUpdate" {
-            let dedupKey = "\(sessionID ?? "none"):\(event)"
+            let dedupKey = "\(sessionID?.uuidString ?? "none"):\(playbackEpoch?.uuidString ?? "none"):\(event)"
             let now = DispatchTime.now().uptimeNanoseconds
             if let prev = lastEventUptimeBySessionEvent[dedupKey], now &- prev < Self.eventDedupWindowNs {
                 return
@@ -563,6 +720,7 @@ final class PluginManager: ObservableObject {
                 event,
                 payload: sendablePayload,
                 sessionID: sessionID,
+                playbackEpoch: playbackEpoch,
                 windowID: windowID
             )
         }
@@ -574,23 +732,36 @@ final class PluginManager: ObservableObject {
 
     func triggerMenuItem(id: String, targetPlayer: PlayerController?) {
         let resolvedPlayer = targetPlayer ?? activePlayer
-        let sessionID: String?
+        let sessionID: UUID?
+        let playbackEpoch: UUID?
         let windowID: Int?
         if let resolvedPlayer {
             let binding = registerPlayer(resolvedPlayer)
             sessionID = binding.sessionID
+            playbackEpoch = binding.playbackEpoch
             windowID = binding.windowID
             if targetPlayer != nil {
                 activePlayer = resolvedPlayer
             }
-            updateSnapshot(buildSnapshot(from: resolvedPlayer), sessionID: sessionID, windowID: windowID)
+            updateSnapshot(
+                buildSnapshot(from: resolvedPlayer, playbackEpoch: playbackEpoch),
+                sessionID: sessionID,
+                playbackEpoch: playbackEpoch,
+                windowID: windowID
+            )
         } else {
             sessionID = activeSessionID
+            playbackEpoch = activePlaybackEpoch
             windowID = activeWindowID
         }
 
         guard let item = menuItems.first(where: { $0.id == id }) else { return }
-        runtimes[item.pluginID]?.invokeMenuItem(id: id, sessionID: sessionID, windowID: windowID)
+        runtimes[item.pluginID]?.invokeMenuItem(
+            id: id,
+            sessionID: sessionID,
+            playbackEpoch: playbackEpoch,
+            windowID: windowID
+        )
     }
 
     func clearLogs() {
@@ -685,10 +856,11 @@ final class PluginManager: ObservableObject {
         instanceID: UUID,
         payload: PluginHostEvent.ControlPayload
     ) {
-        // 1. 复验实例身份与运行状态
+        // 1. 复验实例身份、启用状态与运行状态
         guard let runtime = runtimes[pluginID],
               runtime.instanceID == instanceID,
-              !runtime.isTornDown else {
+              !runtime.isTornDown,
+              plugins.first(where: { $0.id == pluginID })?.enabled == true else {
             return
         }
 
@@ -702,8 +874,8 @@ final class PluginManager: ObservableObject {
             return
         }
 
-        // 3. 按会话与动作来源限流/去重，阻断异步事件回路
-        let sessionKey = payload.sessionID ?? (payload.windowID.map { "win:\($0)" } ?? "unbound")
+        // 3. 按会话限流，阻断高频异步事件回路
+        let sessionKey = payload.sessionID?.uuidString ?? (payload.windowID.map { "win:\($0)" } ?? "unbound")
         let now = DispatchTime.now().uptimeNanoseconds
 
         let burstKey = "\(pluginID)|\(sessionKey)"
@@ -718,18 +890,50 @@ final class PluginManager: ObservableObject {
             return
         }
 
-        let dedupKey = "\(pluginID)|\(sessionKey)|\(payload.action.throttleKind)"
+        // 4. 按 sessionID / windowID 路由并严格核验 playbackEpoch 与目标当前活跃代次一致（绝不盲取全局 activePlayer）
+        let resolvedTarget = resolveTargetSession(sessionID: payload.sessionID, windowID: payload.windowID)
+        let epochDecision = PluginPlaybackSessionGate.validate(
+            commandEpoch: payload.playbackEpoch,
+            activeSessionEpoch: resolvedTarget?.playbackEpoch
+        )
+        switch epochDecision {
+        case .allow:
+            break
+        case .rejectMissingEpoch:
+            appendLog(
+                pluginID: pluginID,
+                level: "warn",
+                message: "拒绝缺少播放代次（playbackEpoch）的控制命令：\(payload.action.throttleKind)"
+            )
+            return
+        case .rejectSessionNotFound:
+            appendLog(
+                pluginID: pluginID,
+                level: "warn",
+                message: "拒绝已关闭或无效会话的控制命令：\(payload.action.throttleKind)"
+            )
+            return
+        case .rejectStaleEpoch(let expected, let actual):
+            appendLog(
+                pluginID: pluginID,
+                level: "warn",
+                message: "拒绝旧影片代次控制命令（\(payload.action.throttleKind)）：commandEpoch=\(actual.uuidString) != activeEpoch=\(expected.uuidString)"
+            )
+            return
+        }
+
+        guard let player = resolvedTarget?.player else {
+            return
+        }
+
+        // 5. 同代次内按动作类别去重
+        let dedupKey = "\(pluginID)|\(sessionKey)|\(payload.playbackEpoch?.uuidString ?? "none")|\(payload.action.throttleKind)"
         if payload.action.throttleKind != "showOSD",
            let last = lastControlUptimeByKey[dedupKey],
            now &- last < Self.controlDedupWindowNs {
             return
         }
         lastControlUptimeByKey[dedupKey] = now
-
-        // 4. 按 sessionID / windowID 路由到对应窗口（绝不盲取全局 activePlayer）
-        guard let player = resolveTargetPlayer(sessionID: payload.sessionID, windowID: payload.windowID) else {
-            return
-        }
 
         switch payload.action {
         case .playPause:
@@ -904,6 +1108,7 @@ final class PluginManager: ObservableObject {
         runtime.start(
             initialSnapshot: currentSnapshot,
             sessionID: activeSessionID,
+            playbackEpoch: activePlaybackEpoch,
             windowID: activeWindowID
         ) { [weak self] result in
             guard let self else { return }

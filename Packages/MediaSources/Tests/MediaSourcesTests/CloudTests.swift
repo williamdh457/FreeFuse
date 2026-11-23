@@ -686,7 +686,20 @@ struct CloudTests {
         #expect(!QuarkAPI.isAuthorizedDownloadHost("cdn.uc.cn"))
         #expect(!QuarkAPI.isAuthorizedDownloadHost("dl.ucweb.com"))
 
-        // Untrusted subdomain under quark.cn must NOT receive Cookie from QuarkAPI.link.
+        // Exact HTTPS origin check: requires https, default port (nil or 443), no userinfo, and exact host allowlist.
+        #expect(QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://dl-pc.quark.cn/movie.mkv")!))
+        #expect(QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://dl-pc.quark.cn:443/movie.mkv")!))
+        #expect(QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://dl.quark.cn/movie.mkv")!))
+        #expect(QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://drive-pc.quark.cn/movie.mkv")!))
+        #expect(QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://pan.quark.cn/movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "http://dl-pc.quark.cn/movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://dl-pc.quark.cn:8443/movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://dl-pc.quark.cn:80/movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://evil.quark.cn/movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://quark.cn/movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://user:pass@dl-pc.quark.cn/movie.mkv")!))
+
+        // Untrusted subdomain or non-default port under quark.cn must NOT receive Cookie from QuarkAPI.link.
         let untrustedSession = CloudStub.session { _ in
             (200, #"{"status":200,"code":0,"data":[{"download_url":"https://untrusted.quark.cn/movie.mkv"}]}"#)
         }
@@ -695,6 +708,15 @@ struct CloudTests {
         let qAPI = QuarkAPI(auth: qAuth, session: untrustedSession)
         let untrustedLink = try await qAPI.link(for: CloudItem(id: "f1", name: "movie.mkv", isFolder: false))
         #expect(untrustedLink.headers["Cookie"] == nil)
+
+        let nonDefaultPortSession = CloudStub.session { _ in
+            (200, #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn:8443/movie.mkv"}]}"#)
+        }
+        defer { nonDefaultPortSession.invalidateAndCancel() }
+        let qPortAuth = auth(.quark, session: nonDefaultPortSession, token: OAuthToken(accessToken: "sid=secret"))
+        let qPortAPI = QuarkAPI(auth: qPortAuth, session: nonDefaultPortSession)
+        let nonDefaultPortLink = try await qPortAPI.link(for: CloudItem(id: "f1", name: "movie.mkv", isFolder: false))
+        #expect(nonDefaultPortLink.headers["Cookie"] == nil)
 
         // DownloadManager: outbound request to authorized dl-pc.quark.cn sends Cookie,
         // cross-origin HTTPS redirect strips Cookie & Authorization, and HTTPS->HTTP downgrade is rejected.
@@ -848,5 +870,33 @@ struct CloudTests {
             // expected
         }
         quarkExpiredSession.invalidateAndCancel()
+
+        // 6) Missing count with non-empty short page does NOT treat it as last page; continues until empty page.
+        let missingCountSession = CloudStub.session { req in
+            let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "pageNum" }?.value
+            if page == "1" {
+                return (200, #"{"res_code":0,"fileListAO":{"folderList":[],"fileList":[{"id":"1","name":"a.mkv","size":10},{"id":"2","name":"b.mkv","size":20}]}}"#)
+            }
+            if page == "2" {
+                return (200, #"{"res_code":0,"fileListAO":{"folderList":[],"fileList":[{"id":"3","name":"c.mkv","size":30}]}}"#)
+            }
+            return (200, #"{"res_code":0,"fileListAO":{"folderList":[],"fileList":[]}}"#)
+        }
+        let t7 = Tianyi189API(auth: auth(.tianyi189, session: missingCountSession), session: missingCountSession)
+        let mc1 = try await t7.list(folder: nil, marker: nil)
+        #expect(mc1.items.count == 2 && mc1.next != nil)
+        let mc2 = try await t7.list(folder: nil, marker: mc1.next)
+        #expect(mc2.items.count == 1 && mc2.next != nil)
+        let mc3 = try await t7.list(folder: nil, marker: mc2.next)
+        #expect(mc3.items.isEmpty && mc3.next == nil)
+        missingCountSession.invalidateAndCancel()
+
+        // 7) Invalid negative count throws decoding error.
+        let invalidCountSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":-1,"folderList":[],"fileList":[]}}"#)
+        }
+        let t8 = Tianyi189API(auth: auth(.tianyi189, session: invalidCountSession), session: invalidCountSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await t8.list(folder: nil, marker: nil) }
+        invalidCountSession.invalidateAndCancel()
     }
 }

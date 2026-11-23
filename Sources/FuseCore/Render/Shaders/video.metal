@@ -151,7 +151,7 @@ inline float tonemap_bezier(float nits, float srcPeak, float dstPeak, float4 kne
     return dstPeak * (ky + (1.0 - ky) * p[0]);
 }
 
-inline float window_blend(float2 uv, float4 b, float4 ellipse, float4 ellipseRot) {
+inline float window_blend(float2 uv, float4 b, float4 ellipse, float4 ellipseRot, float aspect) {
     if (uv.x < b.x || uv.x > b.z || uv.y < b.y || uv.y > b.w) return 0.0;
     float edge = 0.02;
     float wx0 = (b.x <= 1e-4) ? 1.0 : smoothstep(b.x, b.x + edge, uv.x);
@@ -160,10 +160,14 @@ inline float window_blend(float2 uv, float4 b, float4 ellipse, float4 ellipseRot
     float wy1 = (b.w >= 1.0 - 1e-4) ? 1.0 : smoothstep(b.w, b.w - edge, uv.y);
     float rectW = wx0 * wx1 * wy0 * wy1;
     if (ellipse.z > 1e-5 && ellipse.w > 1e-5) {
+        float safeAspect = aspect > 1e-4 ? aspect : 1.0;
         float2 d = uv - ellipse.xy;
-        float rx = d.x * ellipseRot.x + d.y * ellipseRot.y;
-        float ry = -d.x * ellipseRot.y + d.y * ellipseRot.x;
-        float dist = length(float2(rx / ellipse.z, ry / ellipse.w));
+        float2 dIso = float2(d.x * safeAspect, d.y);
+        float rx = dIso.x * ellipseRot.x + dIso.y * ellipseRot.y;
+        float ry = -dIso.x * ellipseRot.y + dIso.y * ellipseRot.x;
+        float majorIso = ellipse.z * safeAspect;
+        float minorIso = ellipse.w;
+        float dist = length(float2(rx / max(majorIso, 1e-5), ry / max(minorIso, 1e-5)));
         if (dist >= 1.0) return 0.0;
         float inner = clamp(ellipseRot.z, 0.0, 0.99);
         float ellW = (dist <= inner) ? 1.0 : smoothstep(1.0, inner, dist);
@@ -198,8 +202,9 @@ inline float2 tonemap1_ext_sat(float nits, constant Uniforms &u, constant DoviHD
     float blendSat = sat0;
 
     if (kTonemap != 0) {
+        float frameAspect = ext.hdr10pWinPeaks.w > 1e-4 ? ext.hdr10pWinPeaks.w : 1.0;
         if (ext.hdr10pWin1Knee.x > 0.0) {
-            float w1 = window_blend(uv, ext.hdr10pWin1Bounds, ext.hdr10pWin1Ellipse, ext.hdr10pWin1EllipseRot);
+            float w1 = window_blend(uv, ext.hdr10pWin1Bounds, ext.hdr10pWin1Ellipse, ext.hdr10pWin1EllipseRot, frameAspect);
             if (w1 > 0.0) {
                 float p1 = ext.hdr10pWinPeaks.y > 0.0 ? ext.hdr10pWinPeaks.y : u.p0.y;
                 float m1 = tonemap_bezier(nits, p1, u.p0.w, ext.hdr10pWin1Knee, ext.hdr10pWin1Anchors);
@@ -220,7 +225,7 @@ inline float2 tonemap1_ext_sat(float nits, constant Uniforms &u, constant DoviHD
             }
         }
         if (ext.hdr10pWin2Knee.x > 0.0) {
-            float w2 = window_blend(uv, ext.hdr10pWin2Bounds, ext.hdr10pWin2Ellipse, ext.hdr10pWin2EllipseRot);
+            float w2 = window_blend(uv, ext.hdr10pWin2Bounds, ext.hdr10pWin2Ellipse, ext.hdr10pWin2EllipseRot, frameAspect);
             if (w2 > 0.0) {
                 float p2 = ext.hdr10pWinPeaks.z > 0.0 ? ext.hdr10pWinPeaks.z : u.p0.y;
                 float m2 = tonemap_bezier(nits, p2, u.p0.w, ext.hdr10pWin2Knee, ext.hdr10pWin2Anchors);

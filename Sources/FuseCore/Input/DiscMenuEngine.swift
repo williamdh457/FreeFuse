@@ -18,10 +18,19 @@ public enum DiscMenuKey: Sendable, Equatable {
 
 /// High-level navigation or stream selection event emitted by an interactive disc menu engine.
 public enum DiscNavigationAction: Sendable, Equatable {
-    case programChanged
+    case programChanged(generation: UInt64)
     case selectAudio(Int)
     case selectSubtitle(Int?)
-    case jumpTitle(Int)
+    case jumpTitle(Int, generation: UInt64)
+
+    public var programGeneration: UInt64? {
+        switch self {
+        case .programChanged(let generation), .jumpTitle(_, let generation):
+            return generation
+        case .selectAudio, .selectSubtitle:
+            return nil
+        }
+    }
 }
 
 /// Protocol implemented by interactive disc sources (Blu-ray and DVD) to expose menu state,
@@ -31,6 +40,7 @@ public protocol DiscMenuController: AnyObject, Sendable {
     var hasInteractiveMenus: Bool { get }
     var menuStatusText: String { get }
     var overlay: DiscMenuOverlay { get }
+    var programGeneration: UInt64 { get }
     var onProgramChange: ((DiscNavigationAction) -> Void)? { get set }
 
     func sendKey(_ key: DiscMenuKey)
@@ -40,11 +50,14 @@ public protocol DiscMenuController: AnyObject, Sendable {
     func openPopupMenu()
     func updatePresentationPTS(_ seconds: Double)
     func prepareForProgramSwitch()
+    func resumeAfterProbeTimeout()
 }
 
 public extension DiscMenuController {
+    var programGeneration: UInt64 { 0 }
     func updatePresentationPTS(_ seconds: Double) {}
     func prepareForProgramSwitch() {}
+    func resumeAfterProbeTimeout() {}
 }
 
 /// Rotation and flip transform applied identically to overlay rendering and pointer hit-testing.
@@ -124,10 +137,12 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
     // so CPU never mutates a .shared texture still in flight on GPU.
     private var textureRing: [TextureSlot] = Array(repeating: TextureSlot(), count: 3)
     private(set) var ringIndex: Int = 0
-    private var uploadedVersion: UInt64 = 0
+    private(set) var uploadedVersion: UInt64 = 0
     private let slotSemaphore = DispatchSemaphore(value: 3)
     private let slotLock = NSLock()
     private var inFlightCounts: [Int] = [0, 0, 0]
+    var slotWaitTimeout: DispatchTimeInterval = .milliseconds(250)
+    private(set) var skippedUploadCount: Int = 0
 
     public init() {}
 
@@ -265,35 +280,45 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
         var acquiredSemaphore = false
         if uploadedVersion != ver {
             if commandBuffer != nil {
-                acquiredSemaphore = (slotSemaphore.wait(timeout: .now() + .milliseconds(250)) == .success)
+                acquiredSemaphore = (slotSemaphore.wait(timeout: .now() + slotWaitTimeout) == .success)
             }
-            ringIndex = nextAvailableSlotIndex()
-            if textureRing[ringIndex].texture == nil ||
-                textureRing[ringIndex].width != w ||
-                textureRing[ringIndex].height != h {
-                let desc = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .rgba8Unorm,
-                    width: w,
-                    height: h,
-                    mipmapped: false
-                )
-                desc.storageMode = .shared
-                desc.usage = [.shaderRead]
-                textureRing[ringIndex].texture = ctx.device.makeTexture(descriptor: desc)
-                textureRing[ringIndex].width = w
-                textureRing[ringIndex].height = h
-            }
-            if let slotTex = textureRing[ringIndex].texture {
-                pixels.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return }
-                    slotTex.replace(
-                        region: MTLRegionMake2D(0, 0, w, h),
-                        mipmapLevel: 0,
-                        withBytes: base,
-                        bytesPerRow: w * 4
+            if let freeSlot = nextAvailableSlotIndex() {
+                ringIndex = freeSlot
+                if textureRing[ringIndex].texture == nil ||
+                    textureRing[ringIndex].width != w ||
+                    textureRing[ringIndex].height != h {
+                    let desc = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: .rgba8Unorm,
+                        width: w,
+                        height: h,
+                        mipmapped: false
                     )
+                    desc.storageMode = .shared
+                    desc.usage = [.shaderRead]
+                    textureRing[ringIndex].texture = ctx.device.makeTexture(descriptor: desc)
+                    textureRing[ringIndex].width = w
+                    textureRing[ringIndex].height = h
                 }
-                uploadedVersion = ver
+                if let slotTex = textureRing[ringIndex].texture {
+                    pixels.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        slotTex.replace(
+                            region: MTLRegionMake2D(0, 0, w, h),
+                            mipmapLevel: 0,
+                            withBytes: base,
+                            bytesPerRow: w * 4
+                        )
+                    }
+                    uploadedVersion = ver
+                }
+            } else {
+                // All 3 ring slots are still in flight on GPU: skip this upload without mutating
+                // any GPU-sampled texture, keep the last committed slot, and retry next frame.
+                if acquiredSemaphore {
+                    slotSemaphore.signal()
+                    acquiredSemaphore = false
+                }
+                skippedUploadCount += 1
             }
         }
 
@@ -356,7 +381,7 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     }
 
-    private func nextAvailableSlotIndex() -> Int {
+    private func nextAvailableSlotIndex() -> Int? {
         slotLock.lock()
         defer { slotLock.unlock() }
         for step in 1...textureRing.count {
@@ -365,6 +390,6 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
                 return candidate
             }
         }
-        return (ringIndex + 1) % textureRing.count
+        return nil
     }
 }

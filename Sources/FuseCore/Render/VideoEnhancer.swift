@@ -59,8 +59,10 @@ final class VideoEnhancer {
         rp.colorAttachments[0].loadAction = .dontCare
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
-        if let k = try? renderer.encode(frame, encoder: enc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1)) { keep += k }
+        let encResult = try? renderer.encodeStatus(frame, encoder: enc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
         enc.endEncoding()
+        guard let encResult, encResult.didEncode else { return nil }
+        keep += encResult.keep
         scaler.colorTexture = src
         scaler.outputTexture = dst
         scaler.inputContentWidth = sw; scaler.inputContentHeight = sh
@@ -77,8 +79,10 @@ final class VideoEnhancer {
         rp.colorAttachments[0].loadAction = .dontCare
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
-        if let k = try? renderer.encode(frame, encoder: enc, target: cfg, display: DisplayCapabilities(headroom: 1, edrAllowed: false), rect: SIMD4(-1, -1, 1, 1)) { keep += k }
+        let encResult = try? renderer.encodeStatus(frame, encoder: enc, target: cfg, display: DisplayCapabilities(headroom: 1, edrAllowed: false), rect: SIMD4(-1, -1, 1, 1))
         enc.endEncoding()
+        guard let encResult, encResult.didEncode else { return nil }
+        keep += encResult.keep
         return ambientTex
     }
 

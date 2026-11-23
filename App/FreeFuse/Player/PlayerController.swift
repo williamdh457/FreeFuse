@@ -185,8 +185,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private var keyMonitor: Any?
     private var pip: MacPiPVideoController?
     private var resumePiP = false
+    @Published private(set) var isUsingSystemVideoLayer = false
     var pictureInPictureActive: Bool { pip?.isActive == true || pip?.isStarting == true }
-    var usesSystemVideoOutput: Bool { externalOutput != nil }
+    var usesExternalVideoOutput: Bool { externalOutput != nil }
+    var usesSystemVideoOutput: Bool { externalOutput != nil || isUsingSystemVideoLayer || engine?.systemVideo != nil }
     private var externalOutput: AirPlayVideoController? {
         if let pip, pip.output.isActive || pip.output.isStarting { return pip.output }
         if airPlay.isActive || airPlay.isStarting { return airPlay }
@@ -216,6 +218,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     let sessionID = UUID()
+    private(set) var playbackEpoch = UUID()
     /// Subtitle files next to the current file (quick-open windows), listed in the subtitle menu.
     private var sidecars: [URL] = []
     /// Window fully hidden (other window on top, minimised, other Space): the view stops drawing.
@@ -231,7 +234,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
-        PluginManager.shared.registerPlayer(self)
+        PluginManager.shared.registerSession(sessionID: sessionID, playbackEpoch: playbackEpoch, player: self)
         PluginManager.shared.activePlayer = self
         airPlay.owner = self
         // Infuse-style chrome: the picture runs edge to edge under a transparent titlebar, so the traffic
@@ -310,6 +313,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private func load(_ item: QueueItem, start: Double?) {
         openToken += 1
         let token = openToken
+        playbackEpoch = UUID()
+        PluginManager.shared.updatePlaybackEpoch(sessionID: sessionID, playbackEpoch: playbackEpoch)
+        isUsingSystemVideoLayer = false
         current = item
         opening = true; isBuffering = true; errorMessage = nil; alternatives = []
         upNextTitle = nil; upNextCountdown = nil; dismissedUpNext = false; skipPolicy = SegmentSkipPolicy(); skipCandidates = []; skipSegment = nil
@@ -537,7 +543,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         discMenu = e.discMenu
         syncDiscOverlayTransform()
         isInDiscMenu = e.discMenu?.isInMenu ?? false
-        PluginManager.shared.registerPlayer(self)
+        isUsingSystemVideoLayer = (e.systemVideo != nil)
+        PluginManager.shared.registerSession(sessionID: sessionID, playbackEpoch: playbackEpoch, player: self)
         PluginManager.shared.activePlayer = self
         let serverSegments = await s.mediaSegments()
         skipCandidates = SkipCandidate.build(server: serverSegments, chapters: chapters)
@@ -732,6 +739,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         checkABLoop()
         checkSleepTimer()
         if let dm = discMenu { isInDiscMenu = dm.isInMenu }
+        let usingSystemLayer = (e.systemVideo != nil)
+        if isUsingSystemVideoLayer != usingSystemLayer { isUsingSystemVideoLayer = usingSystemLayer }
         if tickCount % 5 == 0 {
             PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration], player: self)
         }
@@ -903,7 +912,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func setVolume(_ v: Double) {
-        volume = min(usesSystemVideoOutput ? 1 : prefs.volumeBoost, max(0, v)); muted = false
+        volume = min(usesExternalVideoOutput ? 1 : prefs.volumeBoost, max(0, v)); muted = false
         if prefs.volume != volume { prefs.volume = volume }
         externalOutput?.player.volume = Float(min(1, volume)); externalOutput?.player.isMuted = false
         Task { await session?.setVolume(Float(volume)) }
@@ -1879,6 +1888,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        PluginManager.shared.unregisterSession(sessionID: sessionID)
         if PluginManager.shared.activePlayer === self {
             PluginManager.shared.activePlayer = nil
         }

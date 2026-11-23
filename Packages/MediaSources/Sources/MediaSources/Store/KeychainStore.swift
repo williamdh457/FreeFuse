@@ -155,12 +155,17 @@ public struct KeychainStore: Sendable {
         try string(.configRevision, for: source).flatMap(Int.init)
     }
 
-    /// Atomically persists `session` only if the source's stored revision has not advanced past `expectedRevision`
-    /// and no newer/different-binding session is already stored. Returns `false` if rejected as stale.
+    /// Atomically persists `session` only if the source's stored revision exists (when `expectedRevision > 0`),
+    /// has not advanced past `expectedRevision`, and no newer/different-binding session is already stored.
+    /// Returns `false` if rejected as stale or invalidated.
     @discardableResult
     public func setSessionIfCurrent(_ session: ServerSession, expectedRevision: Int, for source: UUID) throws -> Bool {
         try Self.sessionLock.withLock {
-            if let currentRev = try configRevision(for: source), currentRev > expectedRevision {
+            if let currentRev = try configRevision(for: source) {
+                if currentRev > expectedRevision {
+                    return false
+                }
+            } else if expectedRevision > 0 {
                 return false
             }
             if let existing = try self.session(for: source) {

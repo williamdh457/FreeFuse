@@ -71,7 +71,7 @@ public struct PostProcessSettings: Equatable, Sendable, Codable {
 public struct PostWorkingSpace: Equatable, Sendable {
     public var lumaScale: Float
     public var isLinear: Bool
-    /// `0.0` = BT.709 / sRGB primaries, `1.0` = Display P3 primaries.
+    /// `0.0` = BT.709 / sRGB primaries, `1.0` = Display P3 primaries, `2.0` = BT.2020 primaries.
     public var gamutMode: Float
 
     public init(lumaScale: Float = 1.0, isLinear: Bool = false, gamutMode: Float = 0.0) {
@@ -84,18 +84,23 @@ public struct PostWorkingSpace: Equatable, Sendable {
     public static func from(outputConfig cfg: OutputConfig, displayHeadroom: Double = 1.0) -> PostWorkingSpace {
         let headroom = displayHeadroom.isFinite ? max(1.0, displayHeadroom) : 1.0
         let lumaScale = Float(cfg.wantsEDR ? headroom : 1.0)
+        let isBT2020 = cfg.colorSpaceName == (CGColorSpace.itur_2020 as String)
+            || cfg.colorSpaceName == (CGColorSpace.itur_2020_sRGBGamma as String)
+            || cfg.colorSpaceName == (CGColorSpace.extendedLinearITUR_2020 as String)
+            || cfg.colorSpaceName == (CGColorSpace.extendedITUR_2020 as String)
+        let isP3 = cfg.colorSpaceName == (CGColorSpace.extendedLinearDisplayP3 as String)
+            || cfg.colorSpaceName == (CGColorSpace.displayP3 as String)
+            || cfg.colorSpaceName == (CGColorSpace.extendedDisplayP3 as String)
+        let gamutMode: Float = isBT2020 ? 2.0 : (isP3 ? 1.0 : 0.0)
         switch cfg.pixelFormat {
         case .rgba16Float:
-            let isP3 = cfg.colorSpaceName == (CGColorSpace.extendedLinearDisplayP3 as String)
-                || cfg.colorSpaceName == (CGColorSpace.displayP3 as String)
-                || cfg.colorSpaceName == (CGColorSpace.extendedDisplayP3 as String)
-            return PostWorkingSpace(lumaScale: lumaScale, isLinear: true, gamutMode: isP3 ? 1.0 : 0.0)
+            return PostWorkingSpace(lumaScale: lumaScale, isLinear: true, gamutMode: gamutMode)
         case .bgra8Unorm_srgb:
             // Metal decodes sRGB -> linear on texture read and encodes linear -> sRGB on render target write.
-            return PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: 0.0)
+            return PostWorkingSpace(lumaScale: 1.0, isLinear: true, gamutMode: gamutMode)
         default:
-            // .bgra8Unorm: gamma-encoded BT.709 / sRGB working space.
-            return PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: 0.0)
+            // .bgra8Unorm: gamma-encoded working space (BT.709 / sRGB, Display P3, or BT.2020).
+            return PostWorkingSpace(lumaScale: 1.0, isLinear: false, gamutMode: gamutMode)
         }
     }
 
