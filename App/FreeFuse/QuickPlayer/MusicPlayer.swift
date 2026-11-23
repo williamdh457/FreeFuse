@@ -13,6 +13,7 @@ struct AudioTags: Sendable {
     var genre: String?
     /// "FLAC · 96 kHz · 24 bit · 立体声"
     var format = ""
+    var sampleRate: Int32 = 0
     var duration: Double = 0
     var cover: Data?
 
@@ -44,6 +45,7 @@ struct AudioTags: Sendable {
                 for (k, v) in dictionary(st.pointee.metadata) where meta[k] == nil { meta[k] = v }
                 var parts = [codecName(String(cString: avcodec_get_name(par.codec_id)))]
                 if par.sample_rate > 0 {
+                    tags.sampleRate = par.sample_rate
                     let khz = Double(par.sample_rate) / 1000
                     parts.append(khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz))
                 }
@@ -150,6 +152,11 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             guard let self, event.window === self.window else { return event }
             return self.handleKey(event) ? nil : event
         }
+        hardwareControl.onDefaultOutputDeviceChange = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshHiFiForCurrentSession()
+            }
+        }
     }
 
     func open(_ url: URL, history newHistory: [URL], queue newQueue: [URL]) {
@@ -167,7 +174,10 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         position = 0; duration = 0
         window.title = title
         let old = session; session = nil
-        Task {
+        Task { await self.performLoad(url: url, token: token, autoplay: autoplay, closing: old) }
+    }
+
+    private func performLoad(url: URL, token: Int, autoplay: Bool, closing old: LocalPlaybackSession?) async {
             if let old { await old.close() }
             let tags = await Task.detached(priority: .userInitiated) { AudioTags.read(url) }.value
             guard token == self.token else { return }
@@ -177,16 +187,35 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             #endif
             // Resume only long files (audiobooks, podcasts, live sets); songs start from the top.
             let saved = tags.duration >= 600 ? QuickProgressStore.shared.position(for: url) ?? 0 : 0
+            let prePrefs = Preferences.load()
+            if prePrefs.hifiAutoSampleRate, tags.sampleRate > 0 {
+                self.hifiStatus = self.hardwareControl.matchSampleRate(
+                    Double(tags.sampleRate),
+                    exclusive: prePrefs.hifiExclusiveMode
+                )
+            } else {
+                self.hardwareControl.restore()
+                self.hifiStatus = nil
+            }
             let s = LocalPlaybackSession(url: url, start: saved, sidecar: nil, rememberProgress: tags.duration >= 600, drainsFrames: true)
             do {
                 try await s.start(headless: true, muted: false)
                 guard token == self.token else { await s.close(); return }
                 self.session = s
                 let prefs = Preferences.load()
-                if prefs.hifiAutoSampleRate,
-                   let rate = s.engine.info?.audioStreams.first?.sampleRate, rate > 0 {
-                    self.hifiStatus = self.hardwareControl.matchSampleRate(Double(rate), exclusive: prefs.hifiExclusiveMode)
+                let selectedIdx = s.engine.tracks.audio
+                let streamRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
+                    ?? s.engine.info?.audioStreams.first?.sampleRate
+                let actualRate = streamRate.map { Int($0) } ?? Int(tags.sampleRate)
+                if prefs.hifiAutoSampleRate, actualRate > 0 {
+                    if actualRate != Int(tags.sampleRate) || self.hifiStatus == nil {
+                        self.hifiStatus = self.hardwareControl.matchSampleRate(
+                            Double(actualRate),
+                            exclusive: prefs.hifiExclusiveMode
+                        )
+                    }
                 } else {
+                    self.hardwareControl.restore()
                     self.hifiStatus = nil
                 }
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
@@ -195,10 +224,11 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 LaunchMetrics.mark("audio-playing")
             } catch {
                 guard token == self.token else { return }
+                self.hardwareControl.restore()
+                self.hifiStatus = nil
                 self.errorMessage = "无法播放：\(AppModel.describe(error))"
             }
             self.opening = false
-        }
     }
 
     private func apply(_ tags: AudioTags) {
@@ -227,10 +257,18 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             guard session === s else { return }
             session = nil
             if let failure = final.failureMessage {
+                hardwareControl.restore()
+                hifiStatus = nil
                 errorMessage = "播放失败：\(failure)"; isPlaying = false; position = final.position
                 timer?.invalidate(); timer = nil; return
             }
-            if !queue.isEmpty { next() } else { isPlaying = false; position = 0; timer?.invalidate(); timer = nil }
+            if !queue.isEmpty {
+                next()
+            } else {
+                hardwareControl.restore()
+                hifiStatus = nil
+                isPlaying = false; position = 0; timer?.invalidate(); timer = nil
+            }
             return
         }
         // No UI work while the window is hidden; playback runs on its own.
@@ -248,7 +286,7 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
 
     func togglePlay() {
         guard let s = session else { if let current { load(current) }; return }
-        Task {
+        Task<Void, Never> { @MainActor in
             if s.engine.playbackRequested { try? await s.pause() } else { try? await s.play() }
             isPlaying = s.engine.playbackRequested
         }
@@ -258,7 +296,7 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         guard let s = session else { return }
         let target = min(max(0, t), max(0, duration - 0.25))
         position = target
-        Task { try? await s.seek(to: target) }
+        Task<Void, Never> { @MainActor in try? await s.seek(to: target) }
     }
 
     func next() {
@@ -276,7 +314,7 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
     func setVolume(_ v: Double) {
         volume = min(1, max(0, v)); muted = false
         UserDefaults.standard.set(volume, forKey: "quick.musicVolume")
-        Task { await session?.setVolume(Float(volume)) }
+        Task<Void, Never> { @MainActor in await session?.setVolume(Float(volume)) }
     }
 
     func toggleMute() { muted.toggle(); Task { await session?.setVolume(Float(muted ? 0 : volume)) } }
@@ -308,14 +346,32 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         return true
     }
 
+    private func refreshHiFiForCurrentSession() {
+        guard let s = session else {
+            hifiStatus = nil
+            return
+        }
+        let prefs = Preferences.load()
+        let selectedIdx = s.engine.tracks.audio
+        let actualRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
+            ?? s.engine.info?.audioStreams.first?.sampleRate
+        if prefs.hifiAutoSampleRate, let rate = actualRate, rate > 0 {
+            hifiStatus = hardwareControl.matchSampleRate(Double(rate), exclusive: prefs.hifiExclusiveMode)
+        } else {
+            hardwareControl.restore()
+            hifiStatus = nil
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         token += 1
         timer?.invalidate(); timer = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
+        let s = session; session = nil
+        s?.engine.close()
         hardwareControl.restore()
         hifiStatus = nil
-        let s = session; session = nil
-        Task { await s?.close() }
+        Task<Void, Never> { @MainActor in await s?.close() }
         host.musicDidClose()
     }
 }
@@ -336,15 +392,25 @@ struct MusicPlayerView: View {
                 if !player.artist.isEmpty { Text(player.artist).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1) }
                 if !player.album.isEmpty { Text(player.album).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 if !player.format.isEmpty { Text(player.format).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.tertiary).padding(.top, 2) }
-                if let hifi = player.hifiStatus, hifi.matched {
+                if let hifi = player.hifiStatus {
                     let khz = hifi.hardwareRateHz / 1000.0
                     let rateText = khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
-                    Label("Hi-Fi · \(rateText)\(hifi.exclusive ? " 独占" : "")", systemImage: "hifispeaker.fill")
+                    let modeText = hifi.exclusive ? "独占" : "共享"
+                    let matchText: String = {
+                        guard hifi.matched else { return "未匹配" }
+                        if abs(hifi.hardwareRateHz - hifi.sourceRateHz) <= 1.0 {
+                            return "精确"
+                        }
+                        let mult = hifi.sourceRateHz > 0 ? max(1, Int((hifi.hardwareRateHz / hifi.sourceRateHz).rounded())) : 1
+                        return "\(mult)×整数倍"
+                    }()
+                    Label("Hi-Fi · \(rateText) · \(matchText) · \(modeText)", systemImage: "hifispeaker.fill")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                         .background(.white.opacity(0.12), in: Capsule())
+                        .help(hifi.note)
                         .padding(.top, 3)
                 }
             }

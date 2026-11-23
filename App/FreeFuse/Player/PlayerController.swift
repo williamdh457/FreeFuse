@@ -111,6 +111,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var audioEqualizer = AudioEqualizer()
     @Published var preserveAudioPitch = true
     @Published var postProcess = PostProcessSettings()
+    @Published var customShaderError: String?
     @Published var discMenu: DiscMenuController?
     @Published var isInDiscMenu = false
     @Published var controlsVisible = true { didSet { if controlsVisible != oldValue { syncWindowButtons() } } }
@@ -248,6 +249,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         container.layer?.backgroundColor = NSColor.black.cgColor
         videoView.autoresizingMask = [.width, .height]
         container.addSubview(videoView)
+        videoView.onPostProcessActiveChange = { [weak self] active in
+            self?.engine?.setPostProcessActive(active)
+        }
+        videoView.onCustomShaderStateChange = { [weak self] err in
+            self?.customShaderError = err
+        }
         interactionView.player = self
         interactionView.autoresizingMask = [.width, .height]
         container.addSubview(interactionView)
@@ -514,6 +521,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         e.danmakuSettings = prefs.danmakuSettings
         e.danmakuOverlay.visible = danmakuVisible
         videoView.postProcess = postProcess
+        e.setPostProcessActive(postProcess.isActive)
     }
 
     private func afterStart(_ s: any PlaybackDriver) async {
@@ -524,7 +532,6 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         discMenu = e.discMenu
         isInDiscMenu = e.discMenu?.isInMenu ?? false
         PluginManager.shared.activePlayer = self
-        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration])
         let serverSegments = await s.mediaSegments()
         skipCandidates = SkipCandidate.build(server: serverSegments, chapters: chapters)
         playMethod = await s.playbackSnapshot().playMethod
@@ -541,6 +548,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         autoSelectTracks()
+        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration])
         if MacPiPVideoController.isSupported { pip = MacPiPVideoController(owner: self) }
         updateSkipButton()
         hasPrevious = !history.isEmpty; hasNext = !queue.isEmpty
@@ -843,9 +851,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             let progress = duration > 0 ? target / duration : nil
             self.showOSD(symbol: target >= position ? "goforward" : "gobackward", text: formatTime(target), progress: progress)
         }
+        if let output = externalOutput {
+            output.seek(to: target)
+        } else {
+            Task { try? await s.seek(to: target) }
+        }
         PluginManager.shared.emit("seek", payload: ["position": target])
-        if let output = externalOutput { output.seek(to: target); return }
-        Task { try? await s.seek(to: target) }
     }
 
     func skip(_ forward: Bool) {
@@ -917,6 +928,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         }
         let name = audioOptions.first { $0.audioIndex == index }?.title ?? "默认"
         showOSD(symbol: "waveform", text: "音轨：\(name)")
+        PluginManager.shared.emit("trackChanged", payload: ["kind": "audio", "title": name])
     }
     func selectSubtitle(_ src: SubtitleSource?) {
         engine?.selectSubtitle(src); selectedSubtitle = src
@@ -943,8 +955,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         } else if let src {
             let name = subtitleOptions.first { $0.source == src }?.title ?? "已开启"
             showOSD(symbol: "captions.bubble.fill", text: "字幕：\(name)")
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": name])
         } else {
             showOSD(symbol: "captions.bubble", text: "字幕：关")
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": "off"])
         }
     }
 
@@ -1017,8 +1031,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         } else if let src {
             let name = subtitleOptions.first { $0.source == src }?.title ?? "已开启"
             showOSD(symbol: "captions.bubble.fill", text: "第二字幕：\(name)")
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "secondarySubtitle", "title": name])
         } else {
             showOSD(symbol: "captions.bubble", text: "第二字幕：关")
+            PluginManager.shared.emit("trackChanged", payload: ["kind": "secondarySubtitle", "title": "off"])
         }
     }
 

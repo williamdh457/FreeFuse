@@ -75,9 +75,11 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
         let path = SourcePath.normalize(entry.path)
         let item = try await fileItem(path)
         let api = api
-        let link = try await api.link(for: item)
+        let link = try Self.validatedLink(try await api.link(for: item))
         var playable = PlayableItem(url: link.url, headers: link.headers, title: entry.name,
-                                    linkRefresher: LinkRefresher(expires: link.expires) { try await api.refreshLink(for: item) })
+                                    linkRefresher: LinkRefresher(expires: link.expires) {
+                                        try Self.validatedLink(try await api.refreshLink(for: item))
+                                    })
         playable.allowsCrossOriginRedirects = api.linksRedirectCrossOrigin
         let siblings = lock.withLock { listings[SourcePath.parent(path)] } ?? []
         for sub in SourcePath.sidecarSubtitles(for: entry, in: siblings).prefix(16) where (sub.size ?? 0) <= 4 << 20 {
@@ -89,7 +91,7 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
     /// Small sidecar → temp file (the player opens subtitles as files).
     private func downloadSmall(_ entry: SourceEntry) async throws -> URL {
         let item = try await fileItem(entry.path)
-        let link = try await api.link(for: item)
+        let link = try Self.validatedLink(try await api.link(for: item))
         var req = URLRequest(url: link.url)
         for (k, v) in link.headers { req.setValue(v, forHTTPHeaderField: k) }
         let (data, response) = try await CloudTransfer.read(req, session: session, limit: 4 << 20, allowCrossOrigin: api.linksRedirectCrossOrigin)
@@ -116,6 +118,18 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
             try data.write(to: file, options: .atomic)
         }
         return file
+    }
+
+    private static func validatedLink(_ link: ResolvedLink) throws -> ResolvedLink {
+        let url = link.url
+        if url.isFileURL { return link }
+        let scheme = url.scheme?.lowercased()
+        let host = url.host?.lowercased() ?? ""
+        let isLoopbackHTTP = scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1")
+        guard (scheme == "https" || isLoopbackHTTP), !host.isEmpty, url.user == nil, url.password == nil else {
+            throw MediaSourceError.invalidConfiguration("云盘接口必须使用 HTTPS")
+        }
+        return link
     }
 
     /// Caller holds lock. Never reuse stale child ids after a folder rename/delete.

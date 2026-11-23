@@ -9,16 +9,23 @@ final class DoviELDecoder {
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var parameterSets: [Int: Data] = [:]
-    private let width: Int32
-    private let height: Int32
-    private let lock = NSLock()
-    private var buffers: [Double: CVPixelBuffer] = [:]
+    private let blWidthFallback: Int32
+    private let blHeightFallback: Int32
+    private let condition = NSCondition()
+    private var buffers: [(pts: Double, gen: Int, buffer: CVPixelBuffer)] = []
+    private var pendingCount = 0
     private var generation = 0
     private var disabled = false
+    private var _enabled = true
+
+    var enabled: Bool {
+        get { condition.lock(); defer { condition.unlock() }; return _enabled }
+        set { condition.lock(); _enabled = newValue; condition.broadcast(); condition.unlock() }
+    }
 
     init(blWidth: Int32, blHeight: Int32) {
-        self.width = max(1, blWidth / 2)
-        self.height = max(1, blHeight / 2)
+        self.blWidthFallback = max(1, blWidth / 2)
+        self.blHeightFallback = max(1, blHeight / 2)
     }
 
     deinit { invalidate() }
@@ -31,20 +38,22 @@ final class DoviELDecoder {
 
     func reset() {
         invalidate()
-        lock.lock()
+        condition.lock()
         disabled = false
-        lock.unlock()
+        condition.unlock()
     }
 
     func invalidate() {
-        lock.lock()
+        condition.lock()
         generation += 1
         let s = session
         session = nil
         format = nil
         parameterSets.removeAll()
         buffers.removeAll()
-        lock.unlock()
+        pendingCount = 0
+        condition.broadcast()
+        condition.unlock()
         if let s {
             VTDecompressionSessionWaitForAsynchronousFrames(s)
             VTDecompressionSessionInvalidate(s)
@@ -52,18 +61,24 @@ final class DoviELDecoder {
     }
 
     func waitForPending() {
-        lock.lock()
+        condition.lock()
         let s = session
-        lock.unlock()
+        condition.unlock()
         if let s { VTDecompressionSessionWaitForAsynchronousFrames(s) }
+        condition.lock()
+        let deadline = Date().addingTimeInterval(0.05)
+        while pendingCount > 0 && Date() < deadline {
+            condition.wait(until: deadline)
+        }
+        condition.unlock()
     }
 
     func submit(elUnits: [Data], pts: Double, duration: Double) {
         guard !elUnits.isEmpty else { return }
-        lock.lock()
-        let isDisabled = disabled
-        lock.unlock()
-        guard !isDisabled else { return }
+        condition.lock()
+        let active = _enabled && !disabled
+        condition.unlock()
+        guard active else { return }
 
         var changed = false
         for unit in elUnits {
@@ -74,11 +89,7 @@ final class DoviELDecoder {
         }
         let requiredTypes = [32, 33, 34]
         if changed && requiredTypes.allSatisfy({ t in parameterSets.keys.contains { $0 >> 16 == t } }) {
-            let config = parameterSets.keys.sorted().reduce(into: Data()) {
-                $0.append(contentsOf: [0, 0, 0, 1])
-                $0.append(parameterSets[$1]!)
-            }
-            if let next = try? CompressedVideoFormat.make(codec: AV_CODEC_ID_HEVC, width: width, height: height, configuration: config).0 {
+            if let next = makeFormatDescription() {
                 if let current = session, VTDecompressionSessionCanAcceptFormatDescription(current, formatDescription: next) {
                     format = next
                 } else {
@@ -119,47 +130,104 @@ final class DoviELDecoder {
                                         sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
               let sample else { return }
 
-        lock.lock()
+        condition.lock()
         let gen = generation
-        lock.unlock()
+        pendingCount += 1
+        condition.unlock()
 
         let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { [weak self] status, _, image, timestamp, _ in
-            guard let self, status == noErr, let image else { return }
+            guard let self else { return }
             let resolvedPTS = timestamp.isValid ? timestamp.seconds : pts
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            guard self.generation == gen else { return }
-            self.buffers[resolvedPTS] = image
+            self.condition.lock()
+            defer {
+                self.condition.broadcast()
+                self.condition.unlock()
+            }
+            self.pendingCount = max(0, self.pendingCount - 1)
+            guard status == noErr, let image, self.generation == gen else { return }
+            self.buffers.append((pts: resolvedPTS, gen: gen, buffer: image))
+            self.buffers.sort { $0.pts < $1.pts }
             if self.buffers.count > 24 {
-                let overflow = self.buffers.count - 24
-                for key in self.buffers.keys.sorted().prefix(overflow) {
-                    self.buffers.removeValue(forKey: key)
-                }
+                self.buffers.removeFirst(self.buffers.count - 24)
             }
         }
-        if status != noErr && status != kVTVideoDecoderReferenceMissingErr {
-            NSLog("FuseCore: DV EL decode error %d, continuing with BL+RPU", status)
+        if status != noErr {
+            condition.lock()
+            pendingCount = max(0, pendingCount - 1)
+            condition.broadcast()
+            condition.unlock()
+            if status != kVTVideoDecoderReferenceMissingErr {
+                NSLog("FuseCore: DV EL decode error %d, continuing with BL+RPU", status)
+            }
         }
     }
 
-    func takeMatching(pts: Double, tolerance: Double = 0.004) -> CVPixelBuffer? {
-        lock.lock()
-        defer { lock.unlock() }
-        var bestKey: Double?
+    func takeMatching(pts: Double, tolerance: Double = 0.004, timeoutMs: Int = 12) -> CVPixelBuffer? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard _enabled, !disabled else { return nil }
+        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000.0)
+        while true {
+            // Prune stale buffers well behind the current playback PTS or from old generations
+            buffers.removeAll { $0.gen != generation || $0.pts < pts - 0.5 }
+            if let idx = bestMatchIndex(for: pts, tolerance: tolerance) {
+                return buffers.remove(at: idx).buffer
+            }
+            if timeoutMs <= 0 || pendingCount == 0 || Date() >= deadline {
+                return nil
+            }
+            condition.wait(until: deadline)
+        }
+    }
+
+    private func bestMatchIndex(for pts: Double, tolerance: Double) -> Int? {
+        var bestIdx: Int?
         var bestDelta = Double.greatestFiniteMagnitude
-        for key in buffers.keys {
-            let delta = abs(key - pts)
+        for (idx, entry) in buffers.enumerated() where entry.gen == generation {
+            let delta = abs(entry.pts - pts)
             if delta <= tolerance && delta < bestDelta {
                 bestDelta = delta
-                bestKey = key
+                bestIdx = idx
             }
         }
-        // Prune stale buffers well behind the current playback PTS
-        for key in buffers.keys where key < pts - 0.5 {
-            buffers.removeValue(forKey: key)
+        return bestIdx
+    }
+
+    private func makeFormatDescription() -> CMVideoFormatDescription? {
+        let psList = parameterSets.keys.sorted().compactMap { parameterSets[$0] }
+        guard !psList.isEmpty else { return nil }
+        var desc: CMVideoFormatDescription?
+        var pointers: [UnsafePointer<UInt8>] = []
+        var sizes: [Int] = []
+        pointers.reserveCapacity(psList.count)
+        sizes.reserveCapacity(psList.count)
+        func collect(_ idx: Int) -> OSStatus {
+            if idx == psList.count {
+                return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: psList.count,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    extensions: nil,
+                    formatDescriptionOut: &desc
+                )
+            }
+            return psList[idx].withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+                pointers.append(base)
+                sizes.append(psList[idx].count)
+                return collect(idx + 1)
+            }
         }
-        guard let matched = bestKey else { return nil }
-        return buffers.removeValue(forKey: matched)
+        if collect(0) == noErr, let desc {
+            return desc
+        }
+        let config = psList.reduce(into: Data()) {
+            $0.append(contentsOf: [0, 0, 0, 1])
+            $0.append($1)
+        }
+        return try? CompressedVideoFormat.make(codec: AV_CODEC_ID_HEVC, width: blWidthFallback, height: blHeightFallback, configuration: config).0
     }
 
     private func createSession(for desc: CMVideoFormatDescription) {

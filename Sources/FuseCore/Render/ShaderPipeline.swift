@@ -11,8 +11,8 @@ public enum AnimeEnhancementMode: String, Codable, Sendable, CaseIterable {
     public var title: String {
         switch self {
         case .off: return "关"
-        case .fast: return "Anime4K 快速"
-        case .hq: return "Anime4K 高画质"
+        case .fast: return "二次元线条增强（快速）"
+        case .hq: return "二次元线条增强（高画质）"
         }
     }
 }
@@ -69,17 +69,22 @@ public struct PostProcessSettings: Equatable, Sendable, Codable {
 private struct PostUniforms {
     var strength: Float
     var passIndex: Float
-    var reserved0: Float = 0
-    var reserved1: Float = 0
+    var lumaScale: Float = 1.0
+    var colorSpaceMode: Float = 0.0
 }
 
 /// Multi-pass Metal post-processing pipeline with ping-pong render targets and custom `.metal` hot-reload.
 public final class ShaderPipeline: @unchecked Sendable {
+    private static let maxCustomShaderBytes = 512 * 1024
+    private static let maxIntermediateDimension = 4096
+
     public private(set) var lastCustomShaderError: String?
+    public var onCustomShaderStateChange: ((String?) -> Void)?
 
     private let context: MetalContext
     private let sampler: MTLSamplerState?
     private let lock = NSLock()
+    private let customShaderQueue = DispatchQueue(label: "fusecore.shaderpipeline.custom", qos: .utility)
 
     private var pingTex: MTLTexture?
     private var pongTex: MTLTexture?
@@ -88,9 +93,14 @@ public final class ShaderPipeline: @unchecked Sendable {
     private var cachedFormat: MTLPixelFormat = .invalid
 
     private var cachedCustomPath: String?
-    private var cachedCustomMTime: Date?
     private var cachedCustomFormat: MTLPixelFormat = .invalid
     private var cachedCustomPipeline: MTLRenderPipelineState?
+    private var watchedPath: String?
+    private var watchedFormat: MTLPixelFormat = .invalid
+
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var pendingCompileWork: DispatchWorkItem?
 
     public init(context: MetalContext = .shared) {
         self.context = context
@@ -102,29 +112,38 @@ public final class ShaderPipeline: @unchecked Sendable {
         self.sampler = context.device.makeSamplerState(descriptor: desc)
     }
 
+    deinit {
+        pendingCompileWork?.cancel()
+        fileSource?.cancel()
+        dirSource?.cancel()
+    }
+
     /// Executes enabled post-processing passes in order and returns the resulting texture.
     public func process(
         sourceTexture: MTLTexture,
         targetFormat: MTLPixelFormat,
         settings: PostProcessSettings,
+        lumaScale: Float = 1.0,
+        colorSpaceMode: Float? = nil,
         commandBuffer cb: MTLCommandBuffer
     ) -> MTLTexture {
         let width = sourceTexture.width
         let height = sourceTexture.height
         guard width > 0, height > 0, settings.isActive else {
-            if settings.customShaderPath?.isEmpty != false {
-                lock.lock()
-                lastCustomShaderError = nil
-                lock.unlock()
-            }
+            clearCustomCache()
             return sourceTexture
         }
+
+        let safeLumaScale = max(1.0, lumaScale.isFinite ? lumaScale : 1.0)
+        let mode = colorSpaceMode ?? ((targetFormat == .rgba16Float) ? 1.0 : 0.0)
+        let texW = max(1, min(width, Self.maxIntermediateDimension))
+        let texH = max(1, min(height, Self.maxIntermediateDimension))
 
         var passes: [(pipeline: MTLRenderPipelineState, uniforms: PostUniforms)] = []
 
         if settings.deband,
            let p = try? context.postPipeline(fragment: "debandFragment", format: targetFormat) {
-            passes.append((p, PostUniforms(strength: settings.debandStrength, passIndex: 0)))
+            passes.append((p, PostUniforms(strength: settings.debandStrength, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
         }
 
         switch settings.animeMode {
@@ -132,25 +151,25 @@ public final class ShaderPipeline: @unchecked Sendable {
             break
         case .fast:
             if let p = try? context.postPipeline(fragment: "anime4kFastFragment", format: targetFormat) {
-                passes.append((p, PostUniforms(strength: 0.65, passIndex: 0)))
+                passes.append((p, PostUniforms(strength: 0.65, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
             }
         case .hq:
             if let p1 = try? context.postPipeline(fragment: "anime4kFastFragment", format: targetFormat) {
-                passes.append((p1, PostUniforms(strength: 0.75, passIndex: 0)))
+                passes.append((p1, PostUniforms(strength: 0.75, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
             }
             if let p2 = try? context.postPipeline(fragment: "anime4kRefineFragment", format: targetFormat) {
-                passes.append((p2, PostUniforms(strength: 0.70, passIndex: 1)))
+                passes.append((p2, PostUniforms(strength: 0.70, passIndex: 1, lumaScale: safeLumaScale, colorSpaceMode: mode)))
             }
         }
 
         if settings.sharpenCAS,
            let p = try? context.postPipeline(fragment: "casFragment", format: targetFormat) {
-            passes.append((p, PostUniforms(strength: settings.casStrength, passIndex: 0)))
+            passes.append((p, PostUniforms(strength: settings.casStrength, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
         }
 
         if let path = settings.customShaderPath, !path.isEmpty {
-            if let customPipeline = resolveCustomPipeline(path: path, format: targetFormat) {
-                passes.append((customPipeline, PostUniforms(strength: 1.0, passIndex: 0)))
+            if let customPipeline = customPipelineSnapshotAndEnsureWatch(path: path, format: targetFormat) {
+                passes.append((customPipeline, PostUniforms(strength: 1.0, passIndex: 0, lumaScale: safeLumaScale, colorSpaceMode: mode)))
             }
         } else {
             clearCustomCache()
@@ -160,7 +179,7 @@ public final class ShaderPipeline: @unchecked Sendable {
             return sourceTexture
         }
 
-        ensurePingPongTextures(width: width, height: height, format: targetFormat)
+        ensurePingPongTextures(width: texW, height: texH, format: targetFormat)
         guard let ping = pingTex, let pong = pongTex else {
             return sourceTexture
         }
@@ -178,7 +197,7 @@ public final class ShaderPipeline: @unchecked Sendable {
             }
             enc.setViewport(MTLViewport(
                 originX: 0, originY: 0,
-                width: Double(width), height: Double(height),
+                width: Double(texW), height: Double(texH),
                 znear: 0, zfar: 1
             ))
             enc.setRenderPipelineState(pass.pipeline)
@@ -199,14 +218,16 @@ public final class ShaderPipeline: @unchecked Sendable {
     }
 
     /// Draws the processed texture into an existing render command encoder (e.g. drawable pass).
+    /// Returns `false` if the blit pipeline could not be obtained so the caller can fall back.
+    @discardableResult
     public func renderToDrawable(
         texture: MTLTexture,
         encoder: MTLRenderCommandEncoder,
         format: MTLPixelFormat,
         rect: SIMD4<Float>
-    ) {
+    ) -> Bool {
         guard let pipeline = try? context.postPipeline(fragment: "postBlitFragment", format: format) else {
-            return
+            return false
         }
         encoder.setRenderPipelineState(pipeline)
         var r = rect
@@ -216,55 +237,161 @@ public final class ShaderPipeline: @unchecked Sendable {
             encoder.setFragmentSamplerState(sampler, index: 0)
         }
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        return true
     }
 
     // MARK: - Private
 
     private func ensurePingPongTextures(width: Int, height: Int, format: MTLPixelFormat) {
-        if cachedWidth == width, cachedHeight == height, cachedFormat == format,
+        let clampedW = max(1, min(width, Self.maxIntermediateDimension))
+        let clampedH = max(1, min(height, Self.maxIntermediateDimension))
+        if cachedWidth == clampedW, cachedHeight == clampedH, cachedFormat == format,
            pingTex != nil, pongTex != nil {
             return
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: format,
-            width: width,
-            height: height,
+            width: clampedW,
+            height: clampedH,
             mipmapped: false
         )
         desc.usage = [.renderTarget, .shaderRead]
         desc.storageMode = .private
         pingTex = context.device.makeTexture(descriptor: desc)
         pongTex = context.device.makeTexture(descriptor: desc)
-        cachedWidth = width
-        cachedHeight = height
+        cachedWidth = clampedW
+        cachedHeight = clampedH
         cachedFormat = format
     }
 
     private func clearCustomCache() {
         lock.lock()
+        let hadError = lastCustomShaderError != nil
+        let wasWatching = watchedPath != nil || cachedCustomPath != nil
         cachedCustomPath = nil
-        cachedCustomMTime = nil
         cachedCustomFormat = .invalid
         cachedCustomPipeline = nil
+        watchedPath = nil
+        watchedFormat = .invalid
         lastCustomShaderError = nil
+        let cb = hadError ? onCustomShaderStateChange : nil
         lock.unlock()
+
+        if wasWatching {
+            customShaderQueue.async { [weak self] in
+                self?.teardownWatcher()
+            }
+        }
+        cb?(nil)
     }
 
-    private func resolveCustomPipeline(path: String, format: MTLPixelFormat) -> MTLRenderPipelineState? {
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let mtime = attrs?[.modificationDate] as? Date
-
+    private func customPipelineSnapshotAndEnsureWatch(path: String, format: MTLPixelFormat) -> MTLRenderPipelineState? {
         lock.lock()
-        if cachedCustomPath == path,
-           cachedCustomMTime == mtime,
-           cachedCustomFormat == format,
-           let pipeline = cachedCustomPipeline {
-            lock.unlock()
-            return pipeline
+        let pipeline = (cachedCustomPath == path && cachedCustomFormat == format) ? cachedCustomPipeline : nil
+        let needsWatchUpdate = (watchedPath != path || watchedFormat != format)
+        if needsWatchUpdate {
+            watchedPath = path
+            watchedFormat = format
         }
         lock.unlock()
 
+        if needsWatchUpdate {
+            customShaderQueue.async { [weak self] in
+                self?.configureCustomWatcher(path: path, format: format)
+            }
+        }
+        return pipeline
+    }
+
+    private func teardownWatcher() {
+        pendingCompileWork?.cancel()
+        pendingCompileWork = nil
+        fileSource?.cancel()
+        fileSource = nil
+        dirSource?.cancel()
+        dirSource = nil
+    }
+
+    private func configureCustomWatcher(path: String, format: MTLPixelFormat) {
+        teardownWatcher()
+
+        lock.lock()
+        let stillTarget = (watchedPath == path && watchedFormat == format)
+        lock.unlock()
+        guard stillTarget else { return }
+
+        compileCustomShader(path: path, format: format)
+
+        let parentDir = (path as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty {
+            let dirFD = open(parentDir, O_EVTONLY)
+            if dirFD >= 0 {
+                let ds = DispatchSource.makeFileSystemObjectSource(
+                    fileDescriptor: dirFD,
+                    eventMask: [.write, .rename, .delete],
+                    queue: customShaderQueue
+                )
+                ds.setEventHandler { [weak self] in
+                    self?.scheduleCustomShaderCompile(path: path, format: format)
+                }
+                ds.setCancelHandler {
+                    close(dirFD)
+                }
+                ds.resume()
+                dirSource = ds
+            }
+        }
+
+        installFileSource(path: path, format: format)
+    }
+
+    private func installFileSource(path: String, format: MTLPixelFormat) {
+        fileSource?.cancel()
+        fileSource = nil
+
+        let fileFD = open(path, O_EVTONLY)
+        guard fileFD >= 0 else { return }
+
+        let fs = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fileFD,
+            eventMask: [.write, .delete, .rename, .attrib],
+            queue: customShaderQueue
+        )
+        fs.setEventHandler { [weak self] in
+            self?.scheduleCustomShaderCompile(path: path, format: format)
+        }
+        fs.setCancelHandler {
+            close(fileFD)
+        }
+        fs.resume()
+        fileSource = fs
+    }
+
+    private func scheduleCustomShaderCompile(path: String, format: MTLPixelFormat) {
+        pendingCompileWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let matches = (self.watchedPath == path && self.watchedFormat == format)
+            self.lock.unlock()
+            guard matches else { return }
+            self.installFileSource(path: path, format: format)
+            self.compileCustomShader(path: path, format: format)
+        }
+        pendingCompileWork = work
+        customShaderQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+    }
+
+    private func compileCustomShader(path: String, format: MTLPixelFormat) {
         do {
+            let attrs = try FileManager.default.attributesOfItem(atPath: path)
+            if let fileSize = (attrs[.size] as? NSNumber)?.intValue, fileSize > Self.maxCustomShaderBytes {
+                throw NSError(
+                    domain: "FuseCore.ShaderPipeline",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "自定义着色器文件超过 512 KB 上限"]
+                )
+            }
             let source = try String(contentsOfFile: path, encoding: .utf8)
             let opts = MTLCompileOptions()
             opts.mathMode = .safe
@@ -274,23 +401,36 @@ public final class ShaderPipeline: @unchecked Sendable {
                 format: format,
                 library: lib
             )
+
             lock.lock()
-            cachedCustomPath = path
-            cachedCustomMTime = mtime
-            cachedCustomFormat = format
-            cachedCustomPipeline = pipeline
-            lastCustomShaderError = nil
+            let stillTarget = (watchedPath == path && watchedFormat == format)
+            var cb: ((String?) -> Void)?
+            if stillTarget {
+                cachedCustomPath = path
+                cachedCustomFormat = format
+                cachedCustomPipeline = pipeline
+                lastCustomShaderError = nil
+                cb = onCustomShaderStateChange
+            }
             lock.unlock()
-            return pipeline
+            cb?(nil)
         } catch {
+            let errMsg = error.localizedDescription
             lock.lock()
-            cachedCustomPath = path
-            cachedCustomMTime = mtime
-            cachedCustomFormat = format
-            cachedCustomPipeline = nil
-            lastCustomShaderError = error.localizedDescription
+            let stillTarget = (watchedPath == path && watchedFormat == format)
+            var cb: ((String?) -> Void)?
+            if stillTarget {
+                // Preserve last valid cachedCustomPipeline for the same path & format on compile error.
+                if cachedCustomPath != path || cachedCustomFormat != format {
+                    cachedCustomPath = path
+                    cachedCustomFormat = format
+                    cachedCustomPipeline = nil
+                }
+                lastCustomShaderError = errMsg
+                cb = onCustomShaderStateChange
+            }
             lock.unlock()
-            return nil
+            cb?(errMsg)
         }
     }
 }

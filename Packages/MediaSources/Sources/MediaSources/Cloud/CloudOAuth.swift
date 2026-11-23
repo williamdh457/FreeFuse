@@ -7,6 +7,15 @@ public enum CloudOAuth {
     public static func cookieToken(_ cookie: String) throws -> OAuthToken {
         let trimmed = cookie.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw MediaSourceError.invalidConfiguration("请填写 Cookie") }
+        guard trimmed.utf8.count <= 16_384 else {
+            throw MediaSourceError.invalidConfiguration("Cookie 长度超出限制")
+        }
+        guard trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+            throw MediaSourceError.invalidConfiguration("Cookie 必须为单行且不能包含控制字符")
+        }
+        guard trimmed.contains("=") else {
+            throw MediaSourceError.invalidConfiguration("Cookie 格式无效")
+        }
         return OAuthToken(accessToken: trimmed)
     }
 

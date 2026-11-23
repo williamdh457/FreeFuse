@@ -406,17 +406,30 @@ private struct PluginSettings: View {
                                     }
                                     Text(item.manifest.description).font(.caption).foregroundStyle(.secondary)
                                     if !item.manifest.permissions.isEmpty {
-                                        Text("权限：" + item.manifest.permissions.joined(separator: " · "))
+                                        Text("申请权限：" + item.manifest.permissions.joined(separator: " · "))
                                             .font(.caption2).foregroundStyle(.tertiary)
+                                    }
+                                    if !item.approved {
+                                        Text("需人工授权后方可启用（脚本更新或新增权限会自动撤销旧授权）")
+                                            .font(.caption2).foregroundStyle(.orange)
                                     }
                                 }
                                 Spacer()
-                                Toggle("", isOn: Binding(
-                                    get: { item.enabled },
-                                    set: { manager.setEnabled(item.manifest.id, $0) }
-                                ))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
+                                if !item.approved {
+                                    Button("授权并启用") {
+                                        manager.approveAndEnable(item.manifest.id)
+                                        statusText = "已授权并启用 \(item.manifest.name)"
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                } else {
+                                    Toggle("", isOn: Binding(
+                                        get: { item.enabled },
+                                        set: { manager.setEnabled(item.manifest.id, $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                }
                             }
                             if let err = item.error {
                                 Text("加载错误：\(err)").font(.caption2).foregroundStyle(.red)

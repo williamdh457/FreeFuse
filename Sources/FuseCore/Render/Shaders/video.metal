@@ -30,6 +30,7 @@ struct DoviHDR10ExtUniforms {
     float4 trim1;
     float4 trim2;
     float4 hdr10pMeta;
+    float4 hdr10pWinPeaks;
     float4 hdr10pWin1Bounds;
     float4 hdr10pWin1Knee;
     float4 hdr10pWin1Anchors[4];
@@ -168,25 +169,65 @@ inline float tonemap1(float nits, constant Uniforms &u) {
     return dstPeak * x * (1.0 + x / (peak * peak)) / (1.0 + x);   // extended Reinhard
 }
 
-inline float tonemap1_ext(float nits, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {
-    float mapped = tonemap1(nits, u);
+inline float2 tonemap1_ext_sat(float nits, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {
+    float p0 = (u.hdrKnee.w > 0.5 && ext.hdr10pWinPeaks.x > 0.0) ? ext.hdr10pWinPeaks.x : u.p0.y;
+    float m0 = (u.hdrKnee.w > 0.5 && kTonemap != 0)
+        ? tonemap_bezier(nits, p0, u.p0.w, u.hdrKnee, u.hdrAnchors)
+        : tonemap1(nits, u);
+    float sat0 = (u.hdrKnee.w > 0.5 && ext.hdr10pMeta.w > 0.0) ? ext.hdr10pMeta.w : 1.0;
+
+    float mapped = m0;
+    float satWeight = sat0;
+    float blendDenom = 1.0;
+    float blendMapped = m0;
+    float blendSat = sat0;
+
     if (ext.hdr10pMeta.x > 1.5 && kTonemap != 0) {
         if (ext.hdr10pWin1Knee.x > 0.0) {
             float w1 = window_blend(uv, ext.hdr10pWin1Bounds);
             if (w1 > 0.0) {
-                float m1 = tonemap_bezier(nits, u.p0.y, u.p0.w, ext.hdr10pWin1Knee, ext.hdr10pWin1Anchors);
-                mapped = mix(mapped, m1, w1);
+                float p1 = ext.hdr10pWinPeaks.y > 0.0 ? ext.hdr10pWinPeaks.y : u.p0.y;
+                float m1 = tonemap_bezier(nits, p1, u.p0.w, ext.hdr10pWin1Knee, ext.hdr10pWin1Anchors);
+                float s1 = ext.hdr10pWin1Knee.w > 0.0 ? ext.hdr10pWin1Knee.w : 1.0;
+                if (ext.hdr10pMeta.y > 0.5) {
+                    mapped = mix(mapped, m1, w1);
+                    satWeight = mix(satWeight, s1, w1);
+                    blendDenom = 1.0;
+                    blendMapped = mapped;
+                    blendSat = satWeight;
+                } else {
+                    blendMapped += m1 * w1;
+                    blendSat += s1 * w1;
+                    blendDenom += w1;
+                    mapped = blendMapped / blendDenom;
+                    satWeight = blendSat / blendDenom;
+                }
             }
         }
         if (ext.hdr10pMeta.x > 2.5 && ext.hdr10pWin2Knee.x > 0.0) {
             float w2 = window_blend(uv, ext.hdr10pWin2Bounds);
             if (w2 > 0.0) {
-                float m2 = tonemap_bezier(nits, u.p0.y, u.p0.w, ext.hdr10pWin2Knee, ext.hdr10pWin2Anchors);
-                mapped = mix(mapped, m2, w2);
+                float p2 = ext.hdr10pWinPeaks.z > 0.0 ? ext.hdr10pWinPeaks.z : u.p0.y;
+                float m2 = tonemap_bezier(nits, p2, u.p0.w, ext.hdr10pWin2Knee, ext.hdr10pWin2Anchors);
+                float s2 = ext.hdr10pWin2Knee.w > 0.0 ? ext.hdr10pWin2Knee.w : 1.0;
+                if (ext.hdr10pMeta.z > 0.5) {
+                    mapped = mix(mapped, m2, w2);
+                    satWeight = mix(satWeight, s2, w2);
+                } else {
+                    blendMapped += m2 * w2;
+                    blendSat += s2 * w2;
+                    blendDenom += w2;
+                    mapped = blendMapped / blendDenom;
+                    satWeight = blendSat / blendDenom;
+                }
             }
         }
     }
-    return mapped;
+    return float2(mapped, satWeight);
+}
+
+inline float tonemap1_ext(float nits, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {
+    return tonemap1_ext_sat(nits, u, ext, uv).x;
 }
 
 // BT.2100 ICtCp: tone-map intensity only, scale chroma (BT.2390 §5.4) — avoids the hue/saturation shifts of maxRGB.
@@ -201,8 +242,9 @@ inline float3 tonemap(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUni
     float I = 0.5 * (lmsP.x + lmsP.y);
     float ct = dot(lmsP, float3(6610.0, -13613.0, 7003.0)) / 4096.0;
     float cp = dot(lmsP, float3(17933.0, -17390.0, -543.0)) / 4096.0;
-    float I2 = pq_oetf1(tonemap1_ext(pq_eotf1(I), u, ext, uv));
-    float sat = I > 1e-6 && I2 > 1e-6 ? min(I / I2, I2 / I) : 1.0;
+    float2 tm = tonemap1_ext_sat(pq_eotf1(I), u, ext, uv);
+    float I2 = pq_oetf1(tm.x);
+    float sat = (I > 1e-6 && I2 > 1e-6 ? min(I / I2, I2 / I) : 1.0) * tm.y;
     ct *= sat; cp *= sat;
     float3 lmsP2 = float3(I2 + 0.008609037 * ct + 0.111029625 * cp,
                           I2 - 0.008609037 * ct - 0.111029625 * cp,
@@ -229,7 +271,22 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
     float3 lmsP2 = float3(I2 + 0.008609037 * ct + 0.111029625 * cp,
                           I2 - 0.008609037 * ct - 0.111029625 * cp,
                           I2 + 0.560031336 * ct - 0.320627175 * cp);
-    return clamp(RGB2020_FROM_LMS * pq_eotf(lmsP2), 0.0, dstPeak);
+    float3 outRGB = RGB2020_FROM_LMS * pq_eotf(lmsP2);
+    float msWeight = clamp(ext.trim1.z, -0.5, 1.0);
+    if (abs(msWeight) > 1e-4) {
+        float3 rgbPQ = pq_oetf3(max(rgb, 0.0));
+        float maxC = max(max(rgbPQ.r, rgbPQ.g), rgbPQ.b);
+        float maxC2 = pow(saturate(maxC * gain + lift), gamma);
+        if (abs(ext.trim1.w) > 1e-4) {
+            float s = maxC2 * maxC2 * (3.0 - 2.0 * maxC2);
+            maxC2 = saturate(mix(maxC2, s, clamp(ext.trim1.w, -0.5, 0.5)));
+        }
+        float ratio = maxC > 1e-5 ? pq_eotf1(maxC2) / max(pq_eotf1(maxC), 1e-5) : 1.0;
+        float3 msRGB = rgb * ratio;
+        outRGB = max(mix(outRGB, msRGB, msWeight), 0.0);
+    }
+    float clipCeiling = dstPeak * clamp(1.0 + ext.trim2.x * 0.5, 0.25, 2.0);
+    return clamp(outRGB, 0.0, clipCeiling);
 }
 
 // Perceptual-ish gamut compression: desaturate toward luminance until all channels are >= 0, then soft-limit.
@@ -294,16 +351,11 @@ inline float3 dovi_to_nits(float3 ycc, float2 uv, constant DoviParams &d, consta
     float3 r = float3(dovi_reshape(ycc.x, ycc, d.comp[0]), dovi_reshape(ycc.y, ycc, d.comp[1]), dovi_reshape(ycc.z, ycc, d.comp[2]));
     if (ext.elParams.x > 0.5) {
         float3 el = float3(el0.sample(s, uv).r, el1.sample(s, uv).rg) * ext.elParams.y;
-        float3 elCentered = el - ext.nlqOffset.xyz;
-        float3 dzSlope = ext.nlqDzSlope.xyz;
-        float3 dzThresh = ext.nlqDzThresh.xyz;
-        float3 residual;
-        if (any(dzSlope > 0.0)) {
-            float3 mag = max(abs(elCentered) - dzThresh, 0.0);
-            residual = sign(elCentered) * mag * dzSlope * ext.nlqVdrInMax.xyz;
-        } else {
-            residual = elCentered * ext.nlqVdrInMax.xyz;
-        }
+        float elMax = max(ext.elParams.z, 255.0);
+        float3 elCode = round(el * elMax);
+        float3 dq = elCode - ext.nlqOffset.xyz;
+        float3 mag = max(abs(dq) - 0.5, 0.0) * ext.nlqDzSlope.xyz + ext.nlqDzThresh.xyz;
+        float3 residual = select(float3(0.0), sign(dq) * min(mag, ext.nlqVdrInMax.xyz), abs(dq) > 0.001);
         r = clamp(r + residual, 0.0, 1.0);
     }
     float3 lmsP = (d.ycc2rgb * float4(r - d.offset.xyz, 0.0)).rgb;   // PQ-encoded LMS

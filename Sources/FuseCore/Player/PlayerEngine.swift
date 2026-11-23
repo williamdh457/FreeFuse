@@ -48,8 +48,13 @@ public struct PlaybackStats: Sendable, Codable {
 public final class PlayerEngine: @unchecked Sendable {
     public let clock = MasterClock()
     public let presenter = FramePresenter()
-    public var demuxer: Demuxer?
-    public var discMenu: DiscMenuController? { demuxer?.discMenu }
+    public private(set) var demuxer: Demuxer?
+    private var _discMenu: DiscMenuController?
+    public var discMenu: DiscMenuController? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _discMenu
+    }
     public private(set) var info: MediaInfo?
     public private(set) var systemVideo: SystemVideoRenderer?
     public private(set) var videoDecoder: VideoDecoder?
@@ -89,6 +94,7 @@ public final class PlayerEngine: @unchecked Sendable {
     /// Last capabilities reported by a display host; used by later opens whose request does not name a host.
     private var hostVideoOutput: VideoOutputCapabilities?
     private var requiresComposition = false
+    private var postProcessActive = false
 
     private let control = DispatchQueue(label: "fusecore.engine")
     private let controlKey = DispatchSpecificKey<Bool>()
@@ -163,6 +169,13 @@ public final class PlayerEngine: @unchecked Sendable {
             let opts = req.options
             let d = try Demuxer(url: req.url, options: opts)
             demuxer = d; info = d.info
+            let menu = d.discMenu
+            stateLock.lock(); _discMenu = menu; stateLock.unlock()
+            menu?.onProgramChange = { [weak self] action in
+                self?.control.async { [weak self] in
+                    self?.handleDiscProgramChange(action)
+                }
+            }
             let ctx = d.ctx!
             let v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
             var a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v >= 0 ? v : -1, nil, 0)
@@ -172,7 +185,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 let st = d.info.streams[Int(v)]
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || d.discMenu != nil || req.requiresVideoComposition || renderSettings.requiresMetalComposition,
+                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || menu != nil || req.requiresVideoComposition || postProcessActive || renderSettings.requiresMetalComposition,
                     interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
@@ -185,6 +198,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 }
                 if systemVideo == nil {
                     let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req.hardwareDecoding, preference: decoderPreference)
+                    vd.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
                     videoDecoder = vd; presenter.attach(vd.output)
                 }
             }
@@ -277,6 +291,7 @@ public final class PlayerEngine: @unchecked Sendable {
         clock.pause(); audioOutput?.flush(serial: 0)
         presenter.attach(nil)
         videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
+        stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; stateLock.unlock()
         tracks = PlayerTracks()
         setState(.idle)
     }
@@ -497,6 +512,7 @@ public final class PlayerEngine: @unchecked Sendable {
             return
         }
         checkBuffering()
+        discMenu?.updatePresentationPTS(clock.time)
         guard state == .playing else { return }
         // adaptive frame skipping when a software decoder can't keep up
         if let vd = videoDecoder, !vd.stats.hardware {
@@ -526,7 +542,44 @@ public final class PlayerEngine: @unchecked Sendable {
     }
 
     public func setRenderSettings(_ settings: RenderSettings) {
-        serialized { renderSettings = settings; reconsiderVideoRoute() }
+        serialized {
+            renderSettings = settings
+            videoDecoder?.dolbyVisionFELEnabled = settings.dolbyVisionFEL
+            reconsiderVideoRoute()
+        }
+    }
+
+    public func setPostProcessActive(_ active: Bool) {
+        serialized {
+            guard postProcessActive != active else { return }
+            postProcessActive = active
+            reconsiderVideoRoute()
+        }
+    }
+
+    private func handleDiscProgramChange(_ action: DiscNavigationAction) {
+        switch action {
+        case .selectAudio(let streamIndex):
+            _selectAudio(streamIndex)
+        case .selectSubtitle(let streamIndex):
+            try? attachSubtitle(streamIndex.map { .embedded($0) }, refresh: true)
+        case .programChanged, .jumpTitle:
+            // Reset decoders, flush queues, and seek/re-sync demuxer on interactive program switch
+            let wasPlaying = wantsPlay
+            clock.pause()
+            seekGeneration += 1
+            let gen = seekGeneration
+            audioOutput?.flush(serial: gen)
+            passthrough?.setSeekTarget(0, minSerial: gen)
+            systemVideo?.setSeekTarget(0)
+            videoDecoder?.setSeekTarget(0, minSerial: gen)
+            audioDecoder?.setSeekTarget(0, minSerial: gen)
+            demuxer?.seek(to: 0)
+            clock.setTime(0, running: false)
+            if wasPlaying {
+                prerollThenStart(at: 0, generation: gen)
+            }
+        }
     }
 
     private func reconsiderVideoRoute() {
@@ -534,7 +587,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || demuxer.discMenu != nil || renderSettings.requiresMetalComposition,
+            needsComposition: requiresComposition || postProcessActive || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || discMenu != nil || renderSettings.requiresMetalComposition,
             interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
@@ -550,6 +603,7 @@ public final class PlayerEngine: @unchecked Sendable {
             if let systemVideo { systemVideo.start() }
             else {
                 let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preference: decoderPreference)
+                decoder.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
                 videoDecoder = decoder; presenter.attach(decoder.output); decoder.start()
             }
             seek(to: position)

@@ -81,6 +81,54 @@ final class ProcessingTests: XCTestCase {
         XCTAssertNil(HDR10PlusMetadata.fromHEVC([nalu])) // Metal explicitly falls back rather than inventing window geometry.
     }
 
+    func testHDR10Plus1080pPixelCoordinatesAndT35Parsing() throws {
+        var raw = AVDynamicHDRPlus(); raw.application_version = 1; raw.num_windows = 2
+        raw.targeted_system_display_maximum_luminance = AVRational(num: 1000, den: 1)
+        raw.params.0.tone_mapping_flag = 1
+        raw.params.0.maxscl = (AVRational(num: 1, den: 10), AVRational(num: 1, den: 10), AVRational(num: 1, den: 10))
+        raw.params.0.knee_point_x = AVRational(num: 1, den: 4)
+        raw.params.0.knee_point_y = AVRational(num: 1, den: 2)
+        raw.params.0.num_bezier_curve_anchors = 1
+        raw.params.0.bezier_curve_anchors.0 = AVRational(num: 1, den: 2)
+        raw.params.0.window_upper_left_corner_x = AVRational(num: 0, den: 1)
+        raw.params.0.window_upper_left_corner_y = AVRational(num: 0, den: 1)
+        raw.params.0.window_lower_right_corner_x = AVRational(num: 1920, den: 1)
+        raw.params.0.window_lower_right_corner_y = AVRational(num: 1080, den: 1)
+
+        raw.params.1 = raw.params.0
+        raw.params.1.window_upper_left_corner_x = AVRational(num: 960, den: 1)
+        raw.params.1.window_upper_left_corner_y = AVRational(num: 0, den: 1)
+        raw.params.1.window_lower_right_corner_x = AVRational(num: 1920, den: 1)
+        raw.params.1.window_lower_right_corner_y = AVRational(num: 1080, den: 1)
+
+        var bytes: UnsafeMutablePointer<UInt8>?; var size = 0
+        XCTAssertEqual(av_dynamic_hdr_plus_to_t35(&raw, &bytes, &size), 0)
+        let pointer = try XCTUnwrap(bytes); defer { av_free(pointer) }
+        let payload = Data([0xB5, 0, 0x3C, 0, 1, 4]) + Data(bytes: pointer, count: size)
+        var unescaped = Data([4, UInt8(payload.count)]); unescaped.append(payload); unescaped.append(0x80)
+        var nalu = Data([39 << 1, 1]); var zeroes = 0
+        for byte in unescaped {
+            if zeroes >= 2 && byte <= 3 { nalu.append(3); zeroes = 0 }
+            nalu.append(byte); zeroes = byte == 0 ? zeroes + 1 : 0
+        }
+
+        let parsed = try XCTUnwrap(HDR10PlusMetadata.fromHEVC([nalu], frameSize: CGSize(width: 1920, height: 1080)))
+        XCTAssertEqual(parsed.windows.count, 2)
+        XCTAssertEqual(parsed.windows[0].bounds, SIMD4<Float>(0, 0, 1, 1))
+        XCTAssertEqual(parsed.windows[1].bounds, SIMD4<Float>(0.5, 0, 1, 1))
+
+        // Safe empty/invalid validation guards
+        XCTAssertNil(HDR10PlusMetadata(validatingWindows: []))
+        let emptyMeta = HDR10PlusMetadata(windows: [])
+        XCTAssertEqual(emptyMeta.peak, 1000)
+
+        // Window 0 missing tone_mapping_flag should not drop valid window 1
+        raw.params.0.tone_mapping_flag = 0
+        let win1Only = try XCTUnwrap(HDR10PlusMetadata(raw, frameSize: CGSize(width: 1920, height: 1080)))
+        XCTAssertEqual(win1Only.windows.count, 1)
+        XCTAssertEqual(win1Only.windows[0].bounds, SIMD4<Float>(0.5, 0, 1, 1))
+    }
+
     func testMissingParameterSetsFailWithoutCrashing() {
         XCTAssertThrowsError(try CompressedVideoFormat.make(codec: AV_CODEC_ID_HEVC, width: 64, height: 64, configuration: Data()))
         XCTAssertThrowsError(try CompressedVideoFormat.make(codec: AV_CODEC_ID_H264, width: 64, height: 64, configuration: Data([0, 0, 1, 0x67, 1])))

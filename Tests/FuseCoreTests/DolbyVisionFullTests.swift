@@ -112,7 +112,7 @@ final class DolbyVisionFullTests: XCTestCase {
         let nlq = try XCTUnwrap(meta.nlq)
         XCTAssertTrue(nlq.enabled)
         XCTAssertEqual(nlq.elBitDepth, 10)
-        XCTAssertEqual(nlq.offset.x, 512.0 / 1023.0, accuracy: 1e-3)
+        XCTAssertEqual(nlq.offsetCode.x, 512.0, accuracy: 1e-3)
         XCTAssertEqual(nlq.vdrInMax.x, 1.0, accuracy: 1e-3)
         XCTAssertEqual(nlq.linearDeadzoneSlope.x, 0.5, accuracy: 1e-3)
         XCTAssertEqual(nlq.linearDeadzoneThreshold.x, 64.0 / 1024.0, accuracy: 1e-3)
@@ -205,7 +205,75 @@ final class DolbyVisionFullTests: XCTestCase {
                 "nlq": [
                     "nlq_offset": [512, 512, 512],
                     "vdr_in_max_int": [0, 0, 0],
-                    "vdr_in_max": [512, 512, 512],
+                    "vdr_in_max": [256, 256, 256],
+                    "linear_deadzone_slope_int": [0, 0, 0],
+                    "linear_deadzone_slope": [4, 4, 4],
+                    "linear_deadzone_threshold_int": [0, 0, 0],
+                    "linear_deadzone_threshold": [64, 64, 64]
+                ]
+            ],
+            "vdr_dm_data": [
+                "source_max_pq": 3079,
+                "source_min_pq": 62,
+                "ycc_to_rgb_coef0": 8192, "ycc_to_rgb_coef1": 0, "ycc_to_rgb_coef2": 0,
+                "ycc_to_rgb_coef3": 0, "ycc_to_rgb_coef4": 8192, "ycc_to_rgb_coef5": 0,
+                "ycc_to_rgb_coef6": 0, "ycc_to_rgb_coef7": 0, "ycc_to_rgb_coef8": 8192,
+                "ycc_to_rgb_offset0": 0, "ycc_to_rgb_offset1": 0, "ycc_to_rgb_offset2": 0,
+                "rgb_to_lms_coef0": 16384, "rgb_to_lms_coef1": 0, "rgb_to_lms_coef2": 0,
+                "rgb_to_lms_coef3": 0, "rgb_to_lms_coef4": 16384, "rgb_to_lms_coef5": 0,
+                "rgb_to_lms_coef6": 0, "rgb_to_lms_coef7": 0, "rgb_to_lms_coef8": 16384
+            ]
+        ]
+        let dovi = try DolbyRPUParser.parameters(json)
+        XCTAssertTrue(dovi.isFEL)
+        let blPB = try make10BitPixelBuffer(width: 64, height: 32, yCode: 400, cbCode: 512, crCode: 512)
+        let elModeratePB = try make10BitPixelBuffer(width: 32, height: 16, yCode: 530, cbCode: 512, crCode: 512)
+        let elMaxPB = try make10BitPixelBuffer(width: 32, height: 16, yCode: 900, cbCode: 512, crCode: 512)
+        let dvConfig = DolbyVisionConfig(profile: 7, level: 6, rpuPresent: true, elPresent: true, blPresent: true, blSignalCompatibilityID: 1)
+        let color = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10, dolbyVision: dvConfig)
+
+        let frameNoEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: dovi, elPixelBuffer: nil)
+        let frameModEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: dovi, elPixelBuffer: elModeratePB)
+        let frameMaxEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: dovi, elPixelBuffer: elMaxPB)
+
+        let outNoEL = try renderOffscreen(frame: frameNoEL, width: 64, height: 32)
+        let outModEL = try renderOffscreen(frame: frameModEL, width: 64, height: 32)
+        let outMaxEL = try renderOffscreen(frame: frameMaxEL, width: 64, height: 32)
+        let centerNoEL = outNoEL[16 * 64 + 32]
+        let centerModEL = outModEL[16 * 64 + 32]
+        let centerMaxEL = outMaxEL[16 * 64 + 32]
+        XCTAssertGreaterThan(centerModEL.x, centerNoEL.x + 0.01)
+        XCTAssertGreaterThan(centerMaxEL.x, centerModEL.x + 0.01)
+
+        // Verify vdrInMax clamp caps residual at vdrInMax (0.25) even at extreme EL code 1020
+        let elExtremePB = try make10BitPixelBuffer(width: 32, height: 16, yCode: 1020, cbCode: 512, crCode: 512)
+        let frameExtremeEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: dovi, elPixelBuffer: elExtremePB)
+        let outExtremeEL = try renderOffscreen(frame: frameExtremeEL, width: 64, height: 32)
+        XCTAssertEqual(outExtremeEL[16 * 64 + 32].x, centerMaxEL.x, accuracy: 1e-4)
+    }
+
+    func testMELDoesNotActivateFEL() throws {
+        let identityCurve: [String: Any] = [
+            "pivots": [0, 1023],
+            "mapping_idc": "Polynomial",
+            "poly_coef_int": [[0, 1, 0]],
+            "poly_coef": [[0, 0, 0]]
+        ]
+        let melJSON: [String: Any] = [
+            "header": [
+                "coefficient_data_type": 0,
+                "coefficient_log2_denom": 10,
+                "bl_bit_depth_minus8": 2,
+                "el_bit_depth_minus8": 2,
+                "disable_residual_flag": false
+            ],
+            "rpu_data_mapping": [
+                "mapping_color_space": 0,
+                "curves": [identityCurve, identityCurve, identityCurve],
+                "nlq": [
+                    "nlq_offset": [512, 512, 512],
+                    "vdr_in_max_int": [1, 1, 1],
+                    "vdr_in_max": [0, 0, 0],
                     "linear_deadzone_slope_int": [0, 0, 0],
                     "linear_deadzone_slope": [0, 0, 0],
                     "linear_deadzone_threshold_int": [0, 0, 0],
@@ -216,28 +284,109 @@ final class DolbyVisionFullTests: XCTestCase {
                 "source_max_pq": 3079,
                 "source_min_pq": 62,
                 "ycc_to_rgb_coef0": 8192, "ycc_to_rgb_coef1": 0, "ycc_to_rgb_coef2": 0,
-                "ycc_to_rgb_coef3": 8192, "ycc_to_rgb_coef4": 0, "ycc_to_rgb_coef5": 0,
-                "ycc_to_rgb_coef6": 8192, "ycc_to_rgb_coef7": 0, "ycc_to_rgb_coef8": 0,
+                "ycc_to_rgb_coef3": 0, "ycc_to_rgb_coef4": 8192, "ycc_to_rgb_coef5": 0,
+                "ycc_to_rgb_coef6": 0, "ycc_to_rgb_coef7": 0, "ycc_to_rgb_coef8": 8192,
                 "ycc_to_rgb_offset0": 0, "ycc_to_rgb_offset1": 0, "ycc_to_rgb_offset2": 0,
                 "rgb_to_lms_coef0": 16384, "rgb_to_lms_coef1": 0, "rgb_to_lms_coef2": 0,
                 "rgb_to_lms_coef3": 0, "rgb_to_lms_coef4": 16384, "rgb_to_lms_coef5": 0,
                 "rgb_to_lms_coef6": 0, "rgb_to_lms_coef7": 0, "rgb_to_lms_coef8": 16384
             ]
         ]
-        let dovi = try DolbyRPUParser.parameters(json)
+        let melMeta = try DolbyRPUParser.parameters(melJSON)
+        XCTAssertFalse(melMeta.isFEL)
+        XCTAssertNil(melMeta.nlq)
+
         let blPB = try make10BitPixelBuffer(width: 64, height: 32, yCode: 400, cbCode: 512, crCode: 512)
         let elPB = try make10BitPixelBuffer(width: 32, height: 16, yCode: 900, cbCode: 512, crCode: 512)
         let dvConfig = DolbyVisionConfig(profile: 7, level: 6, rpuPresent: true, elPresent: true, blPresent: true, blSignalCompatibilityID: 1)
         let color = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10, dolbyVision: dvConfig)
 
-        let frameNoEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: dovi, elPixelBuffer: nil)
-        let frameWithEL = VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: dovi, elPixelBuffer: elPB)
+        let outNoEL = try renderOffscreen(frame: VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: melMeta, elPixelBuffer: nil), width: 64, height: 32)
+        let outWithEL = try renderOffscreen(frame: VideoFrame(pixelBuffer: blPB, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: melMeta, elPixelBuffer: elPB), width: 64, height: 32)
+        XCTAssertEqual(outWithEL[16 * 64 + 32].x, outNoEL[16 * 64 + 32].x, accuracy: 1e-6)
+    }
 
-        let outNoEL = try renderOffscreen(frame: frameNoEL, width: 64, height: 32)
-        let outWithEL = try renderOffscreen(frame: frameWithEL, width: 64, height: 32)
-        let centerNoEL = outNoEL[16 * 64 + 32]
-        let centerWithEL = outWithEL[16 * 64 + 32]
-        XCTAssertGreaterThan(centerWithEL.x, centerNoEL.x + 0.05)
+    func testDoviTrimSamePeakPrefersL8AndNeutralReturnsNil() throws {
+        let trims = [
+            DoviTrimPass(targetPeakNits: 600, level: 2, slope: 0.1),
+            DoviTrimPass(targetPeakNits: 600, level: 8, slope: 0.45),
+            DoviTrimPass(targetPeakNits: 1000, level: 2, slope: 0.2)
+        ]
+        let picked = try XCTUnwrap(DoviTrimPass.interpolated(from: trims, targetPeakNits: 600))
+        XCTAssertEqual(picked.level, 8)
+        XCTAssertEqual(picked.slope, 0.45, accuracy: 1e-5)
+
+        let neutralTrims = [
+            DoviTrimPass(targetPeakNits: 100, level: 2),
+            DoviTrimPass(targetPeakNits: 1000, level: 8)
+        ]
+        XCTAssertNil(DoviTrimPass.interpolated(from: neutralTrims, targetPeakNits: 400))
+    }
+
+    func testDoviTrimMsWeightAndClipTrimEffect() throws {
+        let identityCurve: [String: Any] = [
+            "pivots": [0, 1023],
+            "mapping_idc": "Polynomial",
+            "poly_coef_int": [[0, 1, 0]],
+            "poly_coef": [[0, 0, 0]]
+        ]
+        let baseJSON: [String: Any] = [
+            "header": [
+                "coefficient_data_type": 0,
+                "coefficient_log2_denom": 10,
+                "bl_bit_depth_minus8": 2,
+                "el_bit_depth_minus8": 2,
+                "disable_residual_flag": true
+            ],
+            "rpu_data_mapping": [
+                "mapping_color_space": 0,
+                "curves": [identityCurve, identityCurve, identityCurve]
+            ],
+            "vdr_dm_data": [
+                "source_max_pq": 3079,
+                "source_min_pq": 62,
+                "ycc_to_rgb_coef0": 8192, "ycc_to_rgb_coef1": 0, "ycc_to_rgb_coef2": 0,
+                "ycc_to_rgb_coef3": 0, "ycc_to_rgb_coef4": 8192, "ycc_to_rgb_coef5": 0,
+                "ycc_to_rgb_coef6": 0, "ycc_to_rgb_coef7": 0, "ycc_to_rgb_coef8": 8192,
+                "ycc_to_rgb_offset0": 0, "ycc_to_rgb_offset1": 0, "ycc_to_rgb_offset2": 0,
+                "rgb_to_lms_coef0": 16384, "rgb_to_lms_coef1": 0, "rgb_to_lms_coef2": 0,
+                "rgb_to_lms_coef3": 0, "rgb_to_lms_coef4": 16384, "rgb_to_lms_coef5": 0,
+                "rgb_to_lms_coef6": 0, "rgb_to_lms_coef7": 0, "rgb_to_lms_coef8": 16384
+            ]
+        ]
+        let baseMeta = try DolbyRPUParser.parameters(baseJSON)
+        let trimBase = DoviRenderMetadata(
+            shaderBytes: baseMeta.shaderBytes,
+            maximumNits: baseMeta.maximumNits,
+            minimumNits: baseMeta.minimumNits,
+            trims: [DoviTrimPass(targetPeakNits: 400, level: 8, slope: 0.4, msWeight: 0.0, clipTrim: 0.0)]
+        )
+        let trimMS = DoviRenderMetadata(
+            shaderBytes: baseMeta.shaderBytes,
+            maximumNits: baseMeta.maximumNits,
+            minimumNits: baseMeta.minimumNits,
+            trims: [DoviTrimPass(targetPeakNits: 400, level: 8, slope: 0.4, msWeight: 0.9, clipTrim: 0.0)]
+        )
+        let trimClip = DoviRenderMetadata(
+            shaderBytes: baseMeta.shaderBytes,
+            maximumNits: baseMeta.maximumNits,
+            minimumNits: baseMeta.minimumNits,
+            trims: [DoviTrimPass(targetPeakNits: 400, level: 8, slope: 0.4, msWeight: 0.0, clipTrim: -0.9)]
+        )
+
+        let pb = try make10BitPixelBuffer(width: 64, height: 32, yCode: 720, cbCode: 650, crCode: 400)
+        let dvConfig = DolbyVisionConfig(profile: 8, level: 6, rpuPresent: true, elPresent: false, blPresent: true, blSignalCompatibilityID: 1)
+        let color = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10, dolbyVision: dvConfig)
+
+        let outBase = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimBase), width: 64, height: 32)
+        let outMS = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimMS), width: 64, height: 32)
+        let outClip = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimClip), width: 64, height: 32)
+
+        let pBase = outBase[16 * 64 + 32]
+        let pMS = outMS[16 * 64 + 32]
+        let pClip = outClip[16 * 64 + 32]
+        XCTAssertGreaterThan(abs(pMS.x - pBase.x) + abs(pMS.y - pBase.y) + abs(pMS.z - pBase.z), 0.01)
+        XCTAssertLessThan(pClip.x, pBase.x - 0.05)
     }
 
     // MARK: - Helpers

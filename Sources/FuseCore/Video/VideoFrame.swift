@@ -57,7 +57,7 @@ public final class VideoFrame: @unchecked Sendable {
         var dyn: Double?
         if let sd = av_frame_get_side_data(frame.ptr, AV_FRAME_DATA_DYNAMIC_HDR_PLUS) {
             let hp = UnsafeRawPointer(sd.pointee.data).assumingMemoryBound(to: AVDynamicHDRPlus.self).pointee
-            dynamicCurve = HDR10PlusMetadata(hp)
+            dynamicCurve = HDR10PlusMetadata(hp, frameSize: CGSize(width: width, height: height))
             if hp.num_windows > 0 {
                 let p = hp.params.0
                 // maxscl is relative to 10000 nits (libplacebo convention)

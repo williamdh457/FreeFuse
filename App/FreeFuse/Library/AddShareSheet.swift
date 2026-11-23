@@ -186,6 +186,7 @@ struct ShareForm: View {
     @State private var libraryMode = false
     @State private var showInLibrary = true
     @State private var showInAll = true
+    @State private var allowInsecureHTTP = false
     @State private var advanced = false
     @State private var busy = false
     @State private var error: String?
@@ -210,6 +211,11 @@ struct ShareForm: View {
                 } else {
                     TextField("用户名", text: $username, prompt: Text(kind == .smb ? "guest" : "username"))
                     SecureField("密码", text: $password)
+                }
+                if isExplicitPlaintextNAS {
+                    Text("安全提示：明文 HTTP 会以未加密方式传输账号密码和会话令牌，仅建议在受信任的局域网内使用。")
+                        .font(.caption).foregroundStyle(.orange)
+                    Toggle("允许局域网明文 HTTP 连接", isOn: $allowInsecureHTTP)
                 }
                 DisclosureGroup("高级", isExpanded: $advanced) {
                     if kind == .smb { TextField("端口", text: $port, prompt: Text("445")) }
@@ -268,15 +274,23 @@ struct ShareForm: View {
         case .nfs: "nas.local 或 nfs://192.168.1.2/volume1/video"
         case .plex: "http://192.168.1.2:32400"
         case .emby, .jellyfin: "http://192.168.1.2:8096"
-        case .fnos: "http://192.168.1.2:5666"
-        case .zspace: "http://192.168.1.2:5055"
+        case .fnos: "https://192.168.1.2:5666"
+        case .zspace: "https://192.168.1.2:5055"
         default: ""
         }
     }
 
+    private var isExplicitPlaintextNAS: Bool {
+        (kind == .fnos || kind == .zspace)
+            && address.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("http://")
+    }
+
     private func normalizedURL() -> URL? {
         var s = address.trimmingCharacters(in: .whitespaces)
-        if !s.contains("://") { s = "http://" + s }
+        if !s.contains("://") {
+            let prefix = (kind == .fnos || kind == .zspace) ? "https://" : "http://"
+            s = prefix + s
+        }
         return URL(string: s)
     }
 
@@ -326,10 +340,16 @@ struct ShareForm: View {
                     config = .jellyfin(u, username: username, emby: kind == .emby, name: displayName)
                 case .fnos:
                     guard let u = normalizedURL() else { throw FormError("地址无效") }
+                    if u.scheme?.lowercased() == "http" && !allowInsecureHTTP {
+                        throw FormError("使用明文 HTTP 连接前，请先开启“允许局域网明文 HTTP 连接”")
+                    }
                     guard !username.isEmpty else { throw FormError("请填写用户名") }
                     config = .fnos(u, username: username, name: displayName)
                 case .zspace:
                     guard let u = normalizedURL() else { throw FormError("地址无效") }
+                    if u.scheme?.lowercased() == "http" && !allowInsecureHTTP {
+                        throw FormError("使用明文 HTTP 连接前，请先开启“允许局域网明文 HTTP 连接”")
+                    }
                     guard !username.isEmpty else { throw FormError("请填写用户名") }
                     config = .zspace(u, username: username, name: displayName)
                 case .plex:

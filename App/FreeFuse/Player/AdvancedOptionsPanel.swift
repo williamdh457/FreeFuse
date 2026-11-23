@@ -291,7 +291,7 @@ struct PlayerSidebarView: View {
                     player.setAnimeMode(mode)
                 }
             }
-            Text("开启后实时使用 Anime4K Metal 管线锐化线条并抑制振铃，可随时关闭恢复原片画质。")
+            Text("开启后将切换至 Metal 后处理管线，实时执行线条增强与降噪去振铃；可随时关闭恢复原片。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -342,7 +342,7 @@ struct PlayerSidebarView: View {
             if let path = player.postProcess.customShaderPath {
                 Text((path as NSString).lastPathComponent).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
-            if let err = player.videoView.lastCustomShaderError {
+            if let err = player.customShaderError ?? player.videoView.lastCustomShaderError {
                 Text("着色器错误：\(err)").font(.caption2).foregroundStyle(.red).lineLimit(2)
             }
         }

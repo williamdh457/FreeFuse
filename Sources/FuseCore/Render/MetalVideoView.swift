@@ -60,10 +60,19 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     public var zoom: Double = 1 { didSet { needsRedraw = true } }
     /// Infuse "Vertical Shift": -1…1 fraction of the free space above/below the picture.
     public var verticalShift: Double = 0 { didSet { needsRedraw = true } }
-    public var overlays: [VideoOverlayRenderer] = []
+    public var overlays: [VideoOverlayRenderer] = [] { didSet { needsRedraw = true } }
     public var upscale: UpscaleMode = .auto { didSet { needsRedraw = true } }
     public var ambient: AmbientMode = .off { didSet { needsRedraw = true } }
-    public var postProcess = PostProcessSettings() { didSet { needsRedraw = true } }
+    public var postProcess = PostProcessSettings() {
+        didSet {
+            needsRedraw = true
+            if oldValue.isActive != postProcess.isActive {
+                onPostProcessActiveChange?(postProcess.isActive)
+            }
+        }
+    }
+    public var onPostProcessActiveChange: ((Bool) -> Void)?
+    public var onCustomShaderStateChange: ((String?) -> Void)?
     public var lastCustomShaderError: String? { shaderPipeline.lastCustomShaderError }
     public private(set) var isUpscaling = false
     private let enhancer = VideoEnhancer()
@@ -84,6 +93,8 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     private var lastFrameID: ObjectIdentifier?
     private var lastHeadroom: Double = 1
     private var lastDrawTime: CFTimeInterval = 0
+    private var lastOverlayIDs: [ObjectIdentifier] = []
+    private var lastOverlayVersions: [ObjectIdentifier: UInt64] = [:]
 
     public override init(frame: NSRect) { super.init(frame: frame); setup() }
     public required init?(coder: NSCoder) { super.init(coder: coder); setup() }
@@ -104,6 +115,13 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     private func setup() {
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
+        shaderPipeline.onCustomShaderStateChange = { [weak self] err in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.needsRedraw = true
+                self.onCustomShaderStateChange?(err)
+            }
+        }
     }
 
     public override func viewDidMoveToWindow() {
@@ -180,8 +198,26 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         guard let frame else { return }
         let caps = displayCaps
         if abs(caps.headroom - lastHeadroom) > 0.01 { lastHeadroom = caps.headroom; needsRedraw = true }
-        let animatedOverlay = !overlays.isEmpty
-        if changed || needsRedraw || animatedOverlay {
+        var overlayNeedsDraw = false
+        let currentOverlayIDs = overlays.map { ObjectIdentifier($0) }
+        if currentOverlayIDs != lastOverlayIDs {
+            lastOverlayIDs = currentOverlayIDs
+            lastOverlayVersions = lastOverlayVersions.filter { currentOverlayIDs.contains($0.key) }
+            overlayNeedsDraw = true
+        }
+        for o in overlays {
+            if let disc = o as? DiscMenuOverlay {
+                let id = ObjectIdentifier(disc)
+                let version = disc.currentVersion
+                if lastOverlayVersions[id] != version {
+                    lastOverlayVersions[id] = version
+                    overlayNeedsDraw = true
+                }
+            } else if engine.clock.isRunning {
+                overlayNeedsDraw = true
+            }
+        }
+        if changed || needsRedraw || overlayNeedsDraw {
             draw(frame, caps: caps, time: t)
             if changed { onFrame?(frame) }
         }
@@ -222,10 +258,13 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         var postTex: MTLTexture?
         if postProcess.isActive {
             let postInput: MTLTexture?
+            var prePassSucceeded = false
             if let upTex {
                 postInput = upTex
+                prePassSucceeded = true
             } else {
-                let pw = max(1, Int(rect.width.rounded())), ph = max(1, Int(rect.height.rounded()))
+                let pw = max(1, min(Int(rect.width.rounded()), 4096))
+                let ph = max(1, min(Int(rect.height.rounded()), 4096))
                 if postSrcTex == nil || postSrcTex!.width != pw || postSrcTex!.height != ph || postSrcTex!.pixelFormat != cfg.pixelFormat {
                     let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: cfg.pixelFormat, width: pw, height: ph, mipmapped: false)
                     td.usage = [.renderTarget, .shaderRead]; td.storageMode = .private
@@ -237,15 +276,28 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                     prp.colorAttachments[0].loadAction = .dontCare
                     prp.colorAttachments[0].storeAction = .store
                     if let penc = cb.makeRenderCommandEncoder(descriptor: prp) {
-                        do { keep += try renderer.encode(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1)) }
-                        catch { NSLog("post-src render error \(error)") }
+                        do {
+                            keep += try renderer.encode(frame, encoder: penc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
+                            prePassSucceeded = true
+                        } catch {
+                            NSLog("post-src render error \(error)")
+                        }
                         penc.endEncoding()
                     }
                 }
-                postInput = postSrcTex
+                postInput = prePassSucceeded ? postSrcTex : nil
             }
-            if let postInput {
-                postTex = shaderPipeline.process(sourceTexture: postInput, targetFormat: cfg.pixelFormat, settings: postProcess, commandBuffer: cb)
+            if prePassSucceeded, let postInput {
+                let lumaScale = Float(cfg.wantsEDR ? max(1.0, caps.headroom) : 1.0)
+                let colorSpaceMode: Float = (cfg.pixelFormat == .rgba16Float || cfg.wantsEDR) ? 1.0 : 0.0
+                postTex = shaderPipeline.process(
+                    sourceTexture: postInput,
+                    targetFormat: cfg.pixelFormat,
+                    settings: postProcess,
+                    lumaScale: lumaScale,
+                    colorSpaceMode: colorSpaceMode,
+                    commandBuffer: cb
+                )
             }
         }
 
@@ -256,12 +308,16 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
         if let amb = ambTex { enhancer.drawTexture(amb, encoder: enc, format: cfg.pixelFormat, rect: SIMD4(-1, -1, 1, 1), gain: ambient.intensity) }
+        var drewPost = false
         if let postTex {
-            shaderPipeline.renderToDrawable(texture: postTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect))
-        } else if let upTex {
-            enhancer.drawTexture(upTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect), gain: 1)
-        } else {
-            do { keep += try renderer.encode(frame, encoder: enc, target: cfg, display: caps, rect: ndc(rect)) } catch { NSLog("render error \(error)") }
+            drewPost = shaderPipeline.renderToDrawable(texture: postTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect))
+        }
+        if !drewPost {
+            if let upTex {
+                enhancer.drawTexture(upTex, encoder: enc, format: cfg.pixelFormat, rect: ndc(rect), gain: 1)
+            } else {
+                do { keep += try renderer.encode(frame, encoder: enc, target: cfg, display: caps, rect: ndc(rect)) } catch { NSLog("render error \(error)") }
+            }
         }
         for o in overlays { o.encodeOverlay(encoder: enc, target: cfg, viewport: ds, videoRect: rect, time: time) }
         enc.endEncoding()

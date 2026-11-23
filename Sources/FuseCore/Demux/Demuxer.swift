@@ -54,6 +54,7 @@ public final class Demuxer: @unchecked Sendable {
     public var onSeekCompleted: ((Double) -> Void)?
     public private(set) var bytesRead: Int64 = 0
     public private(set) var input: CachingInput?
+    private var directInput: DirectSequentialInput?
     public private(set) var discMenu: DiscMenuController?
     private var nestedInput: NestedHTTPInput?
 
@@ -94,7 +95,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         var fmt: UnsafeMutablePointer<AVFormatContext>? = avformat_alloc_context()
         var committed = false
-        defer { if !committed { avformat_close_input(&fmt); input?.close(); nestedInput?.cancel() } }
+        defer { if !committed { avformat_close_input(&fmt); input?.close(); directInput?.close(); nestedInput?.cancel() } }
         fmt!.pointee.interrupt_callback.callback = { opaque in
             guard let opaque else { return 0 }
             let me = Unmanaged<Demuxer>.fromOpaque(opaque).takeUnretainedValue()
@@ -141,10 +142,17 @@ public final class Demuxer: @unchecked Sendable {
                                  refresher: options.linkRefresher, expires: options.linkExpires, allowCrossOriginRedirects: options.allowCrossOriginRedirects)
         }
         if let src {
-            let ci = options.streamingCache.map { CachingInput(source: src, configuration: $0) } ?? CachingInput(source: src, cacheMB: options.cacheMB)
-            input = ci
-            fmt!.pointee.pb = ci.avio
-            fmt!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
+            if src.isInteractiveStream {
+                let di = DirectSequentialInput(source: src)
+                directInput = di
+                fmt!.pointee.pb = di.avio
+                fmt!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
+            } else {
+                let ci = options.streamingCache.map { CachingInput(source: src, configuration: $0) } ?? CachingInput(source: src, cacheMB: options.cacheMB)
+                input = ci
+                fmt!.pointee.pb = ci.avio
+                fmt!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
+            }
         }
         let ifmt = options.formatHint.flatMap { av_find_input_format($0) }
         let r = avformat_open_input(&fmt, path, ifmt, &dict)
@@ -161,6 +169,7 @@ public final class Demuxer: @unchecked Sendable {
         stop()
         if ctx != nil { avformat_close_input(&ctx) }
         input = nil
+        directInput = nil
     }
 
     public func stream(_ index: Int) -> UnsafeMutablePointer<AVStream> { ctx!.pointee.streams[index]! }
@@ -189,6 +198,7 @@ public final class Demuxer: @unchecked Sendable {
     public func stop() {
         lock.lock(); stopFlag = true; interruptFlag = true; lock.broadcast(); lock.unlock()
         input?.close()
+        directInput?.close()
         nestedInput?.cancel()
         lock.lock(); let activeQueues = Array(queues.values); lock.unlock()
         activeQueues.forEach { $0.abort() }
@@ -238,13 +248,13 @@ public final class Demuxer: @unchecked Sendable {
 
             let r = av_read_frame(ctx, pkt)
             if r < 0 {
-                if let error = input?.lastError { failure = error; return }
+                if let error = input?.lastError ?? directInput?.lastError { failure = error; return }
                 if resyncAfterCorruption() { continue }
                 if r == FFError.eof || avio_feof(ctx!.pointee.pb) != 0 {
                     lock.lock(); storedEOF = true; lock.unlock()
                     qs.values.forEach { $0.putEOF() }
                 } else if interruptFlag { return } else {
-                    failure = input?.lastError ?? FFError(code: r, context: "read input")
+                    failure = input?.lastError ?? directInput?.lastError ?? FFError(code: r, context: "read input")
                     return
                 }
                 continue
@@ -529,5 +539,95 @@ extension ColorInfo {
                                               blSignalCompatibilityID: Int(dv.dv_bl_signal_compatibility_id))
         }
         return c
+    }
+}
+
+/// Direct uncached sequential AVIOContext bridge for stateful interactive disc streams.
+private final class DirectSequentialInput: @unchecked Sendable {
+    private let source: ByteSource
+    private let lock = NSLock()
+    private var position: Int64 = 0
+    private var stopped = false
+    private(set) var lastError: Error?
+    private(set) var avio: UnsafeMutablePointer<AVIOContext>?
+
+    init(source: ByteSource) {
+        self.source = source
+        let bufSize: Int32 = 64 * 1024
+        let buf = av_malloc(Int(bufSize))!.assumingMemoryBound(to: UInt8.self)
+        avio = avio_alloc_context(
+            buf,
+            bufSize,
+            0,
+            Unmanaged.passUnretained(self).toOpaque(),
+            { opaque, buf, size in
+                Unmanaged<DirectSequentialInput>.fromOpaque(opaque!).takeUnretainedValue().avRead(buf!, Int(size))
+            },
+            nil,
+            { opaque, offset, whence in
+                Unmanaged<DirectSequentialInput>.fromOpaque(opaque!).takeUnretainedValue().avSeek(offset, whence)
+            }
+        )
+        avio?.pointee.seekable = 0
+    }
+
+    deinit {
+        close()
+        if avio != nil {
+            av_freep(&avio!.pointee.buffer)
+            avio_context_free(&avio)
+        }
+    }
+
+    func close() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+        source.cancel()
+    }
+
+    private func avRead(_ buffer: UnsafeMutablePointer<UInt8>, _ size: Int) -> Int32 {
+        guard size > 0 else { return 0 }
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return ff_averror(ECANCELED)
+        }
+        let pos = position
+        lock.unlock()
+
+        do {
+            let data = try source.read(at: pos, count: size)
+            if data.isEmpty {
+                return ff_averror_eof()
+            }
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                buffer.update(from: base.assumingMemoryBound(to: UInt8.self), count: data.count)
+            }
+            lock.lock()
+            position = pos + Int64(data.count)
+            lock.unlock()
+            return Int32(data.count)
+        } catch HTTPSourceError.cancelled {
+            return ff_averror(ECANCELED)
+        } catch let err as FFError where err.code == ff_averror(ECANCELED) {
+            return ff_averror(ECANCELED)
+        } catch {
+            lock.lock()
+            lastError = error
+            lock.unlock()
+            return ff_averror(EIO)
+        }
+    }
+
+    private func avSeek(_ offset: Int64, _ whence: Int32) -> Int64 {
+        if whence & AVSEEK_SIZE != 0 {
+            return source.size ?? -1
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped else { return -1 }
+        return -1
     }
 }

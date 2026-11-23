@@ -145,6 +145,9 @@ final class NativeVTDecoder {
     private var rpuParser = DolbyRPUParser()
     private var staticHDR = StaticHDRMetadata()
     private var elDecoder: DoviELDecoder?
+    var dolbyVisionFELEnabled: Bool = true {
+        didSet { elDecoder?.enabled = dolbyVisionFELEnabled }
+    }
 
     init(demuxer: Demuxer, streamIndex: Int) throws {
         let stream = demuxer.stream(streamIndex).pointee
@@ -167,7 +170,11 @@ final class NativeVTDecoder {
         configuration = par.extradata.map { Data(bytes: $0, count: Int(par.extradata_size)) } ?? Data()
         sourceAnnexB = configuration.first != 1
         if codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC { parameterSets = try VideoBitstream.parameterSets(configuration, hevc: codec == AV_CODEC_ID_HEVC) }
-        if color.dolbyVision?.profile == 7 { elDecoder = DoviELDecoder(blWidth: width, blHeight: height) }
+        if color.dolbyVision?.profile == 7 {
+            let decoder = DoviELDecoder(blWidth: width, blHeight: height)
+            decoder.enabled = dolbyVisionFELEnabled
+            elDecoder = decoder
+        }
         try create()
     }
     deinit { invalidate() }
@@ -243,7 +250,7 @@ final class NativeVTDecoder {
                 lengthSize = sourceLength
             }
             if codec == AV_CODEC_ID_HEVC {
-                hdr = HDR10PlusMetadata.fromHEVC(units)
+                hdr = HDR10PlusMetadata.fromHEVC(units, frameSize: CGSize(width: Int(width), height: Int(height)))
                 if let dv = color.dolbyVision, let rpu = units.first(where: { (($0.first ?? 0) >> 1) & 63 == 62 }) {
                     if dv.profile == 7 || dv.profile == 8 {
                         do { dovi = try rpuParser.parse(rpu) }
@@ -252,7 +259,7 @@ final class NativeVTDecoder {
                         dovi = try rpuParser.parse(rpu)
                     }
                 }
-                if color.dolbyVision?.profile == 7, (dovi?.isFEL == true || units.contains(where: { (($0.first ?? 0) >> 1) & 63 == 63 })) {
+                if color.dolbyVision?.profile == 7, elDecoder?.enabled == true, dovi?.isFEL == true {
                     let elUnits = units.compactMap { DoviELDecoder.unwrapUNSPEC63($0) }
                     if !elUnits.isEmpty {
                         elDecoder?.submit(elUnits: elUnits, pts: pts, duration: duration)
@@ -309,20 +316,24 @@ final class NativeVTDecoder {
     }
 
     private func takeReady(drain: Bool) -> [VideoFrame] {
-        condition.lock(); defer { condition.unlock() }
+        var poppedFrames: [VideoFrame] = []
+        condition.lock()
         ready.sort { $0.pts < $1.pts }
-        var result: [VideoFrame] = []
         while let first = ready.first, drain || ready.count > reorderDepth {
             if !drain, pending.values.contains(where: { $0 < first.pts }) { break }
-            let popped = ready.removeFirst()
-            if let el = elDecoder?.takeMatching(pts: popped.pts), let pb = popped.pixelBuffer {
-                result.append(VideoFrame(pixelBuffer: pb, pts: popped.pts, duration: popped.duration, serial: popped.serial,
-                                         color: popped.color, aspect: popped.sampleAspect, rotation: popped.rotation,
-                                         dovi: popped.nativeDovi, hdr: popped.hdr10Plus, elPixelBuffer: el))
-            } else {
-                result.append(popped)
-            }
+            poppedFrames.append(ready.removeFirst())
         }
-        return result
+        condition.unlock()
+
+        return poppedFrames.map { popped in
+            if elDecoder?.enabled == true, popped.nativeDovi?.isFEL == true,
+               let el = elDecoder?.takeMatching(pts: popped.pts, tolerance: 0.004, timeoutMs: drain ? 25 : 12),
+               let pb = popped.pixelBuffer {
+                return VideoFrame(pixelBuffer: pb, pts: popped.pts, duration: popped.duration, serial: popped.serial,
+                                  color: popped.color, aspect: popped.sampleAspect, rotation: popped.rotation,
+                                  dovi: popped.nativeDovi, hdr: popped.hdr10Plus, elPixelBuffer: el)
+            }
+            return popped
+        }
     }
 }

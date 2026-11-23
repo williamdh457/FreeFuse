@@ -52,30 +52,30 @@
    - 支持 15/30/45/60 分钟倒计时或“本集结束后暂停”，标题栏实时显示剩余时间胶囊。
    - 修复了窄竖屏窗口（如 `300×533`）下悬浮控制条左右边缘裁切问题（`width < 420` 自动进入紧凑模式）。
 
-### 本轮补充落地（P1–P3 满血补齐，Commit `38b01e1` / `3ad1c89` / `df87354` / `5f4a1d7` / `30795d4` / `14e693c`）
-9. **Anime4K / 去色带 / AMD CAS / 自定义 Metal 着色器管线（二次元画质独立开关）**（Commit `38b01e1` / `30795d4` / `14e693c`）
+### 本轮补充落地（P1–P3 补齐及第一轮 Review 闭环修复，Commit `38b01e1` / `3ad1c89` / `df87c4e` / `5f4a1d7` / `30795d4` / `14e693c` + 本次闭环修复）
+9. **二次元线条增强 / 去色带 / CAS / 自定义 Metal 着色器管线**（Commit `38b01e1` / `30795d4` / `14e693c`）
    - 内核：`Sources/FuseCore/Render/Shaders/postprocess.metal`、`ShaderPipeline.swift`、`MetalContext.swift`，接入 `MetalVideoView` 后处理管线。
-   - 支持 Anime4K Fast / HQ（独立二次元增强开关）、去色带（Deband）、AMD CAS 锐化与自定义 `.metal` 热重载。
+   - 支持二次元线条增强（快速/高画质，自研同分辨率线条强化与去振铃滤镜，可独立开关并自动从系统视频层切回 Metal）、去色带（Deband）、对比度自适应锐化（CAS，零强度严格透传、按 EDR headroom 归一化）与自定义 `.metal` 后台防抖热重载（保留上一有效管线）。
 10. **MusicPlayer Hi-Fi 硬件采样率自动匹配与独占模式**（Commit `38b01e1` / `14e693c`）
-    - 内核：`Sources/FuseCore/Audio/CoreAudioHardwareControl.swift`（HAL 标称采样率切换、可选独占 Hog Mode、关闭时安全恢复）。
-    - 交互：`MusicPlayer.swift` 状态胶囊显示 `Hi-Fi · XX kHz`，窗口关闭无条件恢复原设备配置。
-11. **满血杜比视界（DV L1/L2/L8 Target Trim + P7 FEL 12-bit 双层重建）与多窗口 HDR10+**（Commit `3ad1c89` / `14e693c`）
-    - 内核：`DolbyVision.swift`、`DolbyRPUParser.swift`、`DoviELDecoder.swift`、`NativeVTDecoder.swift`、`HDR10Plus.swift`（1–3 窗口）、`video.metal`、`VideoRenderer.swift`、`PlayerEngine.swift`。
-    - 支持基于 RPU L1/L2/L8 的 Target Trim 插值、P7 FEL BL+EL 双路硬解与 Metal 12-bit 重建。
-12. **完整蓝光（HDMV IGS / BD-J）与纯 Swift DVD 交互菜单引擎**（Commit `df87354` / `30795d4` / `14e693c`）
-    - 内核：`DiscMenuEngine.swift`、`BlurayMenuSource.swift`（`libbluray` HDMV IGS 与 BD-J 叠加/输入事件）、`DVDMenuSource.swift`（纯 Swift DVD PCI NAV 解析 + DVD VM 状态机 + Metal 菜单叠加层，零外部下载）。
-    - 交互：`PlayerController`、`PlayerInteractionView`、`AdvancedOptionsPanel` 支持鼠标悬停/点击、键盘方向/确认/返回与光盘菜单遥控面板。
+    - 内核：`Sources/FuseCore/Audio/CoreAudioHardwareControl.swift`（HAL 标称采样率切换、正确校验 `kAudioDevicePropertyHogMode` toggle 语义与 owner、默认设备切换监听与安全恢复）。
+    - 交互：`MusicPlayer.swift` 状态胶囊区分精确/整数倍/独占/共享输出，窗口关闭先同步停音频再恢复 HAL 设备状态（实际 DAC 独占效果仍待真实硬件验收）。
+11. **杜比视界（DV L1/L2/L8 Target Trim + P7 FEL 12-bit 重建）与多窗口 HDR10+**（Commit `3ad1c89` / `14e693c`）
+    - 内核：`DolbyVision.swift`、`DolbyRPUParser.swift`、`DoviELDecoder.swift`、`NativeVTDecoder.swift`、`HDR10Plus.swift`（1–3 窗口，含原生 VT 像素坐标归一化与多窗峰值/混合规则）、`video.metal`、`VideoRenderer.swift`、`PlayerEngine.swift`。
+    - 支持基于 RPU L1/L2/L8 的 Target Trim 插值（含 `msWeight`/`clipTrim` 与中性透传）、按规范码值数学重建 P7 FEL `LINEAR_DZ`（严格区分 FEL 与 MEL，EL 解码从参数集推导分辨率并有界等待配对；真实 P7 FEL 片源与硬件 EDR 对比仍待实机验收）。
+12. **蓝光（HDMV IGS / BD-J）与纯 Swift DVD 交互菜单引擎**（Commit `df87c4e` / `30795d4` / `14e693c`）
+    - 内核：`DiscMenuEngine.swift`、`BlurayMenuSource.swift`（`libbluray` 顺序事件泵、回调生命周期屏障与 PG/IG 独立叠加层）、`DVDMenuSource.swift`（纯 Swift DVD PCI NAV 有界解析 + DVD-Video 规范 VM 状态机 + 3 纹理环形缓冲 Metal 叠加层，零外部下载），经 `DirectSequentialInput` 旁路预读避免假 EOF。
+    - 交互：`PlayerController`、`PlayerInteractionView`、`AdvancedOptionsPanel` 支持鼠标悬停/点击（含旋转翻转逆变换）、键盘方向/确认/返回、光盘菜单遥控面板及节目切换管线重置（完整真实蓝光 BD-J/DVD 盘片导航仍待实机盘片验收）。
 13. **IINA 级 JS 插件系统**（Commit `14e693c`）
-    - 内核：`App/FreeFuse/Plugins/{PluginManifest,PluginRuntime,PluginManager}.swift`（原生 `JavaScriptCore` 沙盒、`manifest.json` 权限模型、`ff.core` / `ff.event` / `ff.osd` / `ff.menu` / `ff.preferences` / `ff.http` / `ff.console` 与定时器）。
-    - 界面：设置页“插件”面板支持重载/安装/打开目录/查看控制台日志，首次启动在 `~/Library/Application Support/FreeFuse/Plugins/` 生成 2 个默认启用的示例脚本开关文件夹（`auto-speed-by-genre`、`chapter-skip-helper`）。
+    - 内核：`App/FreeFuse/Plugins/{PluginManifest,PluginRuntime,PluginManager}.swift`（独立串行 `jsQueue` 持有的 `JavaScriptCore` 沙盒、500 ms 超时保护与递归限制、细粒度权限审批与 SHA-256 哈希绑定、`ff.http` 仅 HTTPS 与逐跳 DNS/私网 SSRF 拦截、同卷原子替换安装）。
+    - 界面：设置页“插件”面板支持明确人工授权并启用/重载/安装/打开目录/查看控制台日志，首次启动在 `~/Library/Application Support/FreeFuse/Plugins/` 生成 2 个默认停用（`defaultEnabled: false`）的示例脚本（`auto-speed-by-genre`、`chapter-skip-helper`）。
 14. **国内网盘与 NAS 专协议直连**（Commit `5f4a1d7` / `14e693c`）
-    - 内核：`Packages/MediaSources` 新增夸克网盘（Quark）、天翼云盘（Tianyi 189，`.cookieSession` 凭据存 Keychain）以及飞牛影视（`FnOSClient`）、极空间（`ZSpaceClient`）专连适配器。
-    - 界面：`CloudShareForm`、`AddShareSheet`、`FilesViews`、`Components.swift` 补齐对应表单与图标配色。
+    - 内核：`Packages/MediaSources` 新增夸克网盘（Cookie 仅限授权官方域、跨源剥离）、天翼云盘（分片/短页分页与 `checkBatchTask` 轮询，`.cookieSession` 凭据存 Keychain）以及飞牛影视（`FnOSClient`）、极空间（`ZSpaceClient`）专连适配器（合并并发登录、`itemsPage` 完整性校验防误删、默认 HTTPS）。
+    - 界面：`CloudShareForm`、`AddShareSheet`、`FilesViews`、`Components.swift` 补齐对应表单（HTTP 明文连接需显式勾选局域网开关）与图标配色（真实固件接口兼容性仍待授权真机验收）。
 
 ### 最新验证结果
-- `swift test --filter FuseCoreTests`：**119 项执行，1 项预置缺失跳过（`SubtitleSyncTests.testAlignerOnRealDialogue`），0 失败**（涵盖 `ShaderAndHiFiTests` 5/5、`DolbyVisionFullTests` 5/5、`ProcessingTests` 11/11、`DiscMenuTests` 4/4、`DisplayPipelineTests` 等全部核心测试）。
+- `swift test --filter FuseCoreTests`：**128 项执行，1 项预置缺失跳过（`SubtitleSyncTests.testAlignerOnRealDialogue`），0 失败**（涵盖 `ShaderAndHiFiTests` 7/7、`DolbyVisionFullTests` 8/8、`ProcessingTests` 12/12、`DiscMenuTests` 7/7、`ColorMathTests` 5/5、`StaticHDRMetadataTests` 3/3 等全部核心测试）。
 - `swift test --filter BackendTests`：**22 项执行，2 项预置测试服务跳过，0 失败**。
-- `(cd Packages/MediaSources && swift test)`：**7 项 XCTest + 89 项 Swift Testing 全部通过，0 失败**（包含 `CloudTests` 与 `ChinaServerTests`）。
+- `(cd Packages/MediaSources && swift test)`：**7 项 XCTest + 96 项 Swift Testing 全部通过，0 失败**（包含 `CloudTests` 与 `ChinaServerTests`）。
 - `./scripts/build_app.sh`：Debug 签名版 `FreeFuse.app` 编译成功（0 错误），静默无声启动冒烟通过（macOS 输出保持静音，示例插件目录成功生成）。
 
 ---

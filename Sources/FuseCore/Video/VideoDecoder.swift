@@ -19,6 +19,9 @@ public final class VideoDecoder: @unchecked Sendable {
     public let output: FrameQueue<VideoFrame>
     private let input: PacketQueue
     private var native: NativeVTDecoder?
+    public var dolbyVisionFELEnabled: Bool = true {
+        didSet { native?.dolbyVisionFELEnabled = dolbyVisionFELEnabled }
+    }
     private let preference: DecoderPreference
     private let diagnosticsLock = NSLock()
     private var storedFailure: Error?

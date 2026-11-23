@@ -10,8 +10,8 @@ struct VSOut {
 struct PostUniforms {
     float strength;
     float passIndex;
-    float reserved0;
-    float reserved1;
+    float lumaScale;
+    float colorSpaceMode;
 };
 
 vertex VSOut postQuadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {
@@ -36,6 +36,14 @@ vertex VSOut postQuadVertex(uint vid [[vertex_id]], constant float4 &rect [[buff
 
 static inline float luma709(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+static inline float lumaP3(float3 rgb) {
+    return dot(rgb, float3(0.228975, 0.691739, 0.079287));
+}
+
+static inline float computeLuma(float3 rgb, float colorSpaceMode) {
+    return (colorSpaceMode > 0.5) ? lumaP3(rgb) : luma709(rgb);
 }
 
 static inline float hash12(float2 p) {
@@ -75,7 +83,8 @@ fragment float4 debandFragment(
 
     float3 sum = float3(0.0);
     float maxDiff = 0.0;
-    float threshold = mix(0.012, 0.045, s);
+    float scale = max(u.lumaScale, 1.0);
+    float threshold = mix(0.012, 0.045, s) * scale;
 
     for (int i = 0; i < 4; ++i) {
         float2 offset = dirs[i] * texel * radius;
@@ -89,11 +98,13 @@ fragment float4 debandFragment(
     float weight = 1.0 - smoothstep(threshold * 0.5, threshold, maxDiff);
     float3 result = mix(center, avg, weight * 0.75 * s);
 
-    // Subtle triangular-PDF dither to break residual 8-bit quantization steps
-    float n1 = hash12(in.uv * dims + float2(17.0, 31.0));
-    float n2 = hash12(in.uv * dims + float2(59.0, 83.0));
-    float triNoise = (n1 - n2) * (s / 255.0);
-    result = max(result + triNoise, float3(0.0));
+    if (u.colorSpaceMode <= 0.5) {
+        // Subtle triangular-PDF dither to break residual 8-bit quantization steps
+        float n1 = hash12(in.uv * dims + float2(17.0, 31.0));
+        float n2 = hash12(in.uv * dims + float2(59.0, 83.0));
+        float triNoise = (n1 - n2) * (s / 255.0);
+        result = max(result + triNoise, float3(0.0));
+    }
 
     return float4(result, 1.0);
 }
@@ -119,9 +130,9 @@ fragment float4 anime4kFastFragment(
     float3 bc = tex.sample(samp, in.uv + float2(  0.0,  px.y)).rgb;
     float3 br = tex.sample(samp, in.uv + float2( px.x,  px.y)).rgb;
 
-    float lTL = luma709(tl), lTC = luma709(tc), lTR = luma709(tr);
-    float lML = luma709(ml), lMC = luma709(mc), lMR = luma709(mr);
-    float lBL = luma709(bl), lBC = luma709(bc), lBR = luma709(br);
+    float lTL = computeLuma(tl, u.colorSpaceMode), lTC = computeLuma(tc, u.colorSpaceMode), lTR = computeLuma(tr, u.colorSpaceMode);
+    float lML = computeLuma(ml, u.colorSpaceMode), lMC = computeLuma(mc, u.colorSpaceMode), lMR = computeLuma(mr, u.colorSpaceMode);
+    float lBL = computeLuma(bl, u.colorSpaceMode), lBC = computeLuma(bc, u.colorSpaceMode), lBR = computeLuma(br, u.colorSpaceMode);
 
     // Sobel gradient
     float gx = (lTR + 2.0 * lMR + lBR) - (lTL + 2.0 * lML + lBL);
@@ -133,8 +144,8 @@ fragment float4 anime4kFastFragment(
     float3 bwd = tex.sample(samp, clamp(in.uv - dir * px, float2(0.0), float2(1.0))).rgb;
 
     // Push toward the darker side along gradient for crisp line thinning & restoration
-    float lFwd = luma709(fwd);
-    float lBwd = luma709(bwd);
+    float lFwd = computeLuma(fwd, u.colorSpaceMode);
+    float lBwd = computeLuma(bwd, u.colorSpaceMode);
     float3 lineTarget = (lFwd < lBwd) ? fwd : bwd;
 
     float edgeWeight = clamp(grad * 1.5, 0.0, 1.0);
@@ -167,8 +178,8 @@ fragment float4 anime4kRefineFragment(
     float3 ml = tex.sample(samp, in.uv + float2(-px.x,   0.0)).rgb;
     float3 mr = tex.sample(samp, in.uv + float2( px.x,   0.0)).rgb;
 
-    float lTC = luma709(tc), lBC = luma709(bc);
-    float lML = luma709(ml), lMR = luma709(mr);
+    float lTC = computeLuma(tc, u.colorSpaceMode), lBC = computeLuma(bc, u.colorSpaceMode);
+    float lML = computeLuma(ml, u.colorSpaceMode), lMR = computeLuma(mr, u.colorSpaceMode);
 
     float2 grad = float2(lMR - lML, lBC - lTC);
     float gMag = length(grad);
@@ -197,11 +208,16 @@ fragment float4 casFragment(
     float2 dims = float2(tex.get_width(), tex.get_height());
     float2 px = 1.0 / max(dims, float2(1.0));
 
+    float3 e = tex.sample(samp, in.uv).rgb;
+    float s = clamp(u.strength, 0.0, 1.0);
+    if (s <= 1e-4) {
+        return float4(e, 1.0);
+    }
+
     float3 a = tex.sample(samp, in.uv + float2(-px.x, -px.y)).rgb;
     float3 b = tex.sample(samp, in.uv + float2(  0.0, -px.y)).rgb;
     float3 c = tex.sample(samp, in.uv + float2( px.x, -px.y)).rgb;
     float3 d = tex.sample(samp, in.uv + float2(-px.x,   0.0)).rgb;
-    float3 e = tex.sample(samp, in.uv).rgb;
     float3 f = tex.sample(samp, in.uv + float2( px.x,   0.0)).rgb;
     float3 g = tex.sample(samp, in.uv + float2(-px.x,  px.y)).rgb;
     float3 h = tex.sample(samp, in.uv + float2(  0.0,  px.y)).rgb;
@@ -216,13 +232,13 @@ fragment float4 casFragment(
     float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
     mxRGB = 0.5 * (mxRGB + mxRGB2);
 
-    // Luma-weighted contrast adaptation (safe for both SDR [0,1] and HDR >1.0)
-    float lMin = luma709(mnRGB);
-    float lMax = max(luma709(mxRGB), 1e-5);
+    // Luma-weighted contrast adaptation normalized by lumaScale for SDR [0,1] and EDR >1.0
+    float scale = max(u.lumaScale, 1.0);
+    float lMin = computeLuma(mnRGB, u.colorSpaceMode) / scale;
+    float lMax = max(computeLuma(mxRGB, u.colorSpaceMode) / scale, 1e-5);
     float amp = clamp(min(lMin, max(0.0, 2.0 - lMax)) / lMax, 0.0, 1.0);
     amp = sqrt(amp);
 
-    float s = clamp(u.strength, 0.0, 1.0);
     float peak = -1.0 / mix(8.0, 5.0, s);
     float w = amp * peak;
 

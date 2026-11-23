@@ -29,16 +29,29 @@ public struct HDR10PlusWindow: Sendable {
 public struct HDR10PlusMetadata: Sendable {
     public let windows: [HDR10PlusWindow]
 
-    public var peak: Double { windows[0].peak }
-    public var kneeX: Double { windows[0].kneeX }
-    public var kneeY: Double { windows[0].kneeY }
-    public var anchors: [Double] { windows[0].anchors }
+    public var peak: Double { windows.first?.peak ?? 1000 }
+    public var kneeX: Double { windows.first?.kneeX ?? 0.5 }
+    public var kneeY: Double { windows.first?.kneeY ?? 0.5 }
+    public var anchors: [Double] { windows.first?.anchors ?? [] }
 
     public init(windows: [HDR10PlusWindow]) {
         self.windows = windows
     }
 
-    init?(_ metadata: AVDynamicHDRPlus) {
+    public init?(validatingWindows windows: [HDR10PlusWindow]) {
+        guard !windows.isEmpty else { return nil }
+        for w in windows {
+            guard w.peak > 0, w.kneeX > 0, w.kneeX < 1, w.kneeY > 0, w.kneeY < 1,
+                  w.anchors.count <= 15,
+                  w.anchors.allSatisfy({ $0 >= 0 && $0 <= 1 }),
+                  zip(w.anchors, w.anchors.dropFirst()).allSatisfy({ $0 <= $1 }) else {
+                return nil
+            }
+        }
+        self.windows = windows
+    }
+
+    init?(_ metadata: AVDynamicHDRPlus, frameSize: CGSize? = nil) {
         let count = min(3, Int(metadata.num_windows))
         guard count >= 1 else { return nil }
         let rawParams = [metadata.params.0, metadata.params.1, metadata.params.2]
@@ -46,7 +59,7 @@ public struct HDR10PlusMetadata: Sendable {
         for idx in 0..<count {
             let window = rawParams[idx]
             guard window.tone_mapping_flag != 0, window.num_bezier_curve_anchors <= 15 else {
-                if idx == 0 { return nil } else { continue }
+                continue
             }
             let peak = max(window.maxscl.0.double, window.maxscl.1.double, window.maxscl.2.double) * 10000
             let kneeX = window.knee_point_x.double
@@ -59,14 +72,26 @@ public struct HDR10PlusMetadata: Sendable {
             guard peak > 0, kneeX > 0, kneeX < 1, kneeY > 0, kneeY < 1,
                   anchors.allSatisfy({ $0 >= 0 && $0 <= 1 }),
                   zip(anchors, anchors.dropFirst()).allSatisfy({ $0 <= $1 }) else {
-                if idx == 0 { return nil } else { continue }
+                continue
             }
             var x0 = Float(window.window_upper_left_corner_x.double)
             var y0 = Float(window.window_upper_left_corner_y.double)
             var x1 = Float(window.window_lower_right_corner_x.double)
             var y1 = Float(window.window_lower_right_corner_y.double)
+            if max(x0, y0, x1, y1) > 1.0 {
+                if let frameSize, frameSize.width > 0, frameSize.height > 0 {
+                    let w = Float(frameSize.width)
+                    let h = Float(frameSize.height)
+                    x0 = min(1, max(0, x0 / w))
+                    y0 = min(1, max(0, y0 / h))
+                    x1 = min(1, max(0, x1 / w))
+                    y1 = min(1, max(0, y1 / h))
+                } else {
+                    if parsed.isEmpty { x0 = 0; y0 = 0; x1 = 1; y1 = 1 } else { continue }
+                }
+            }
             if x1 <= x0 || y1 <= y0 {
-                if idx == 0 { x0 = 0; y0 = 0; x1 = 1; y1 = 1 } else { continue }
+                if parsed.isEmpty { x0 = 0; y0 = 0; x1 = 1; y1 = 1 } else { continue }
             }
             let satWeight: Float = window.color_saturation_mapping_flag != 0
                 ? Float(window.color_saturation_weight.double)
@@ -97,11 +122,11 @@ public struct HDR10PlusMetadata: Sendable {
         return kneeY + (1 - kneeY) * points[0]
     }
 
-    static func fromHEVC(_ units: [Data]) -> HDR10PlusMetadata? {
+    static func fromHEVC(_ units: [Data], frameSize: CGSize? = nil) -> HDR10PlusMetadata? {
         guard let payload = t35Payload(fromHEVC: units) else { return nil }
         var metadata = AVDynamicHDRPlus()
         let status = payload.dropFirst(6).withContiguousStorageIfAvailable { av_dynamic_hdr_plus_from_t35(&metadata, $0.baseAddress!, $0.count) } ?? -1
-        return status >= 0 ? HDR10PlusMetadata(metadata) : nil
+        return status >= 0 ? HDR10PlusMetadata(metadata, frameSize: frameSize) : nil
     }
 
     /// Preserve all processing windows for the system renderer, even when the Metal subset cannot render them.

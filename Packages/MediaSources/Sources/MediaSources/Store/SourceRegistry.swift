@@ -171,8 +171,15 @@ public actor SourceRegistry {
         guard let i = configurations.firstIndex(where: { $0.id == config.id }) else {
             throw MediaSourceError.notFound(config.id.uuidString)
         }
-        if let password { try keychain.setPassword(password, for: config.id); try? keychain.delete(.session, for: config.id) }
+        if let password { try keychain.setPassword(password, for: config.id) }
         if let token { try keychain.setString(token, .plexToken, for: config.id) }
+        let existing = configurations[i]
+        let originChanged = existing.url?.scheme?.lowercased() != config.url?.scheme?.lowercased()
+            || existing.url?.host?.lowercased() != config.url?.host?.lowercased()
+            || existing.url?.port != config.url?.port
+        if password != nil || originChanged {
+            try keychain.delete(.session, for: config.id)
+        }
         configurations[i] = config
         live[config.id] = nil
         try save()
@@ -205,9 +212,15 @@ public actor SourceRegistry {
             throw MediaSourceError.invalidConfiguration("cloud source needs provider")
         }
         if let url = config.url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-            let secrets: Set<String> = ["token", "apikey", "api_key", "x-plex-token", "access_token"]
-            if parts.user != nil || parts.password != nil || parts.queryItems?.contains(where: { secrets.contains($0.name.lowercased()) }) == true {
-                throw MediaSourceError.invalidConfiguration("Pass credentials separately; source URLs must not contain secrets")
+            if config.kind.isMediaServer {
+                if parts.user != nil || parts.password != nil || parts.query != nil || parts.fragment != nil {
+                    throw MediaSourceError.invalidConfiguration("Media server URLs must not contain credentials, query parameters, or fragments")
+                }
+            } else {
+                let secrets: Set<String> = ["token", "apikey", "api_key", "x-plex-token", "access_token"]
+                if parts.user != nil || parts.password != nil || parts.queryItems?.contains(where: { secrets.contains($0.name.lowercased()) }) == true {
+                    throw MediaSourceError.invalidConfiguration("Pass credentials separately; source URLs must not contain secrets")
+                }
             }
         }
         if config.kind.isMediaServer, let existing = configuration(id: config.id), existing.username != config.username {

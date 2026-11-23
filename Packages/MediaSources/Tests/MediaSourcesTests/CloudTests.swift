@@ -84,7 +84,7 @@ struct CloudTests {
                 return (200, #"{"code":0,"data":{"fileList":[{"fileId":9,"filename":"video.mkv","type":0,"size":42}],"lastFileId":-1}}"#)
             case .quark:
                 #expect(req.value(forHTTPHeaderField: "Cookie") == "access")
-                if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://cdn.example/video"}]}"#) }
+                if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn/video"}]}"#) }
                 return (200, #"{"status":200,"code":0,"data":{"list":[{"fid":"f","file_name":"video.mkv","dir":false,"size":42}]},"metadata":{"_total":1}}"#)
             case .tianyi189:
                 #expect(req.value(forHTTPHeaderField: "Cookie") == "access")
@@ -468,7 +468,7 @@ struct CloudTests {
             if req.url!.host == "drive-pc.quark.cn" {
                 if path.hasSuffix("account/info") { return (200, #"{"status":200,"code":0,"data":{"nickname":"QuarkUser"}}"#) }
                 if path.hasSuffix("file/sort") { return (200, "{\"status\":200,\"code\":0,\"data\":{\"list\":[{\"fid\":\"q1\",\"file_name\":\"\(quarkName.get())\",\"dir\":false,\"size\":1024}]},\"metadata\":{\"_total\":1}}") }
-                if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://cdn.quark.example/movie.mkv"}]}"#) }
+                if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn/movie.mkv"}]}"#) }
                 if path.hasSuffix("file/rename") {
                     quarkName.set("renamed.mkv")
                     actions.update { $0.append("quark:rename") }
@@ -484,7 +484,8 @@ struct CloudTests {
                     actions.update { $0.append("189:rename") }
                     return (200, #"{"res_code":0}"#)
                 }
-                if path.hasSuffix("createBatchTask.action") { actions.update { $0.append("189:delete") }; return (200, #"{"res_code":0}"#) }
+                if path.hasSuffix("createBatchTask.action") { actions.update { $0.append("189:delete") }; return (200, #"{"res_code":0,"taskId":"task-1"}"#) }
+                if path.hasSuffix("checkBatchTask.action") { return (200, #"{"res_code":0,"taskStatus":4}"#) }
             }
             return (404, "{}")
         }
@@ -511,5 +512,165 @@ struct CloudTests {
         try await tianyiSource.delete(tRenamed)
 
         #expect(actions.get() == ["quark:rename", "quark:delete", "189:rename", "189:delete"])
+    }
+
+    @Test func quarkCookieOriginPolicyAndRedirectStripping() async throws {
+        let keys = KeychainStore(service: "test.freefuse.quark.cookie.\(UUID())")
+        defer { try? keys.deleteEverything() }
+        let cookie = "secret=cookie-value"
+        let cfg = SourceConfiguration.cloud(.quark)
+        try CloudOAuth.cookieToken(cookie).save(source: cfg.id, keychain: keys)
+
+        final class RedirectStub: URLProtocol, @unchecked Sendable {
+            static let seenCookies = Locked<[String: String]>([:])
+            static let seenRequests = Locked<Set<String>>([])
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let host = url.host ?? ""
+                let key = host + url.path
+                Self.seenRequests.update { $0.insert(key) }
+                if let cookie = request.value(forHTTPHeaderField: "Cookie") {
+                    Self.seenCookies.update { $0[key] = cookie }
+                }
+                if host == "drive-pc.quark.cn" {
+                    let body: String
+                    if url.path.hasSuffix("file/sort") {
+                        body = #"{"status":200,"code":0,"data":{"list":[{"fid":"q1","file_name":"movie.mkv","dir":false,"size":100},{"fid":"q2","file_name":"movie.srt","dir":false,"size":50}]},"metadata":{"_total":2}}"#
+                    } else if url.path.hasSuffix("file/download") {
+                        let bodyData: Data? = request.httpBody ?? request.httpBodyStream.map { stream in
+                            stream.open(); defer { stream.close() }
+                            var data = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+                            while stream.hasBytesAvailable {
+                                let n = stream.read(&buf, maxLength: buf.count)
+                                if n <= 0 { break }
+                                data.append(buf, count: n)
+                            }
+                            return data
+                        }
+                        let reqBody = bodyData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                        if reqBody.contains("q2") {
+                            body = #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn/sub.srt"}]}"#
+                        } else {
+                            body = #"{"status":200,"code":0,"data":[{"download_url":"https://thirdparty-cdn.example/movie.mkv"}]}"#
+                        }
+                    } else {
+                        body = #"{"status":200,"code":0}"#
+                    }
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(body.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                if host == "dl-pc.quark.cn", url.path == "/sub.srt" {
+                    let target = URL(string: "https://thirdparty-cdn.example/sub.srt")!
+                    let resp = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+                    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: resp)
+                    return
+                }
+                if host == "thirdparty-cdn.example", url.path == "/sub.srt" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data("1\n00:00:00,000 --> 00:00:01,000\nHi\n".utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        RedirectStub.seenCookies.set([:])
+        RedirectStub.seenRequests.set([])
+        let cfgSession = URLSessionConfiguration.ephemeral
+        cfgSession.protocolClasses = [RedirectStub.self]
+        let session = URLSession(configuration: cfgSession)
+        defer { session.invalidateAndCancel() }
+
+        let api = try CloudDrives.make(.quark, sourceID: cfg.id, keychain: keys, session: session)
+        let source = CloudDriveSource(id: cfg.id, api: api, session: session)
+        let entries = try await source.list(path: "/")
+        let video = try #require(entries.first { $0.name == "movie.mkv" })
+        let playable = try await source.playable(for: video)
+        // Third-party initial download host must NOT receive Cookie.
+        #expect(playable.url.host == "thirdparty-cdn.example")
+        #expect(playable.headers["Cookie"] == nil)
+        #expect(playable.headers["Referer"] == "https://pan.quark.cn/")
+        // Sidecar subtitle started on authorized dl-pc.quark.cn (with Cookie) and redirected cross-origin (without Cookie).
+        #expect(playable.externalSubtitles.count == 1)
+        let seen = RedirectStub.seenCookies.get()
+        let requests = RedirectStub.seenRequests.get()
+        #expect(requests.contains("dl-pc.quark.cn/sub.srt"))
+        #expect(requests.contains("thirdparty-cdn.example/sub.srt"))
+        #expect(seen["dl-pc.quark.cn/sub.srt"] == cookie)
+        #expect(seen["thirdparty-cdn.example/sub.srt"] == nil)
+    }
+
+    @Test func quarkAndTianyiRequireIdentityAndValidateCookies() async throws {
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("") }
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("   \n  ") }
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("a=1\nb=2") }
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("a=1\r\nb=2") }
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("a=1\u{0007}") }
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("no-equals-sign") }
+        #expect(throws: (any Error).self) { _ = try CloudOAuth.cookieToken("a=" + String(repeating: "x", count: 16_500)) }
+        #expect(try CloudOAuth.cookieToken("sid=abc; uid=1").accessToken == "sid=abc; uid=1")
+
+        let session = CloudStub.session { req in
+            if req.url!.host == "drive-pc.quark.cn" {
+                return (200, #"{"status":200,"code":0,"data":{}}"#)
+            }
+            return (200, #"{"res_code":0}"#)
+        }
+        defer { session.invalidateAndCancel() }
+
+        let qAuth = auth(.quark, session: session)
+        let qAPI = try CloudDrives.make(.quark, auth: qAuth, token: await qAuth.token, credential: qAuth.credential, session: session)
+        await #expect(throws: MediaSourceError.self) { _ = try await qAPI.accountName() }
+
+        let tAuth = auth(.tianyi189, session: session)
+        let tAPI = try CloudDrives.make(.tianyi189, auth: tAuth, token: await tAuth.token, credential: tAuth.credential, session: session)
+        await #expect(throws: MediaSourceError.self) { _ = try await tAPI.accountName() }
+    }
+
+    @Test func tianyiPaginationAndBatchDeletePolling() async throws {
+        let pollCount = Locked(0)
+        let session = CloudStub.session { req in
+            let path = req.url!.path
+            if path.hasSuffix("listFiles.action") {
+                let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "pageNum" }?.value
+                if page == "1" {
+                    // Short page: 2 items returned even though pageSize=100, count=3 indicates 1 more item remains.
+                    return (200, #"{"res_code":0,"fileListAO":{"count":3,"folderList":[],"fileList":[{"id":"1","name":"a.mkv","size":10},{"id":"2","name":"b.mkv","size":20}]}}"#)
+                }
+                return (200, #"{"res_code":0,"fileListAO":{"count":3,"folderList":[],"fileList":[{"id":"3","name":"c.mkv","size":30}]}}"#)
+            }
+            if path.hasSuffix("createBatchTask.action") {
+                return (200, #"{"res_code":0,"taskId":"t-batch"}"#)
+            }
+            if path.hasSuffix("checkBatchTask.action") {
+                let n = pollCount.update { $0 += 1; return $0 }
+                if n == 1 { return (200, #"{"res_code":0,"taskStatus":1}"#) }
+                return (200, #"{"res_code":0,"taskStatus":2,"failedCount":1}"#)
+            }
+            return (404, "{}")
+        }
+        defer { session.invalidateAndCancel() }
+
+        let tAuth = auth(.tianyi189, session: session)
+        let tAPI = try CloudDrives.make(.tianyi189, auth: tAuth, token: await tAuth.token, credential: tAuth.credential, session: session)
+        let p1 = try await tAPI.list(folder: nil, marker: nil)
+        #expect(p1.items.count == 2 && p1.next != nil)
+        let p2 = try await tAPI.list(folder: nil, marker: p1.next)
+        #expect(p2.items.count == 1 && p2.next == nil)
+
+        await #expect(throws: MediaSourceError.self) {
+            try await tAPI.delete(CloudItem(id: "1", name: "a.mkv", isFolder: false))
+        }
+        #expect(pollCount.get() == 2)
     }
 }

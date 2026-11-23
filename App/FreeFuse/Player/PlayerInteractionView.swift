@@ -316,7 +316,7 @@ final class PlayerInteractionView: NSView {
             let pItem = NSMenuItem(title: "插件", action: nil, keyEquivalent: "")
             let pMenu = NSMenu(title: "插件")
             for item in pluginItems {
-                pMenu.addItem(makeItem(item.title) { PluginManager.shared.triggerMenuItem(id: item.id) })
+                pMenu.addItem(makeItem(item.title) { PluginManager.shared.triggerMenuItem(id: item.id, targetPlayer: player) })
             }
             pItem.submenu = pMenu
             menu.addItem(pItem)
@@ -336,9 +336,21 @@ final class PlayerInteractionView: NSView {
         let vr = player.videoView.videoRect
         let rectPts = CGRect(x: vr.minX / scale, y: vr.minY / scale, width: vr.width / scale, height: vr.height / scale)
         guard rectPts.width > 1, rectPts.height > 1, rectPts.contains(p) else { return nil }
-        let nx = (p.x - rectPts.minX) / rectPts.width
-        let ny = 1.0 - (p.y - rectPts.minY) / rectPts.height
-        return CGPoint(x: min(1, max(0, nx)), y: min(1, max(0, ny)))
+        var nx = min(1.0, max(0.0, (p.x - rectPts.minX) / rectPts.width))
+        var ny = min(1.0, max(0.0, 1.0 - (p.y - rectPts.minY) / rectPts.height))
+        if player.flipHorizontal { nx = 1.0 - nx }
+        if player.flipVertical { ny = 1.0 - ny }
+        let rot = ((player.userRotation % 360) + 360) % 360
+        switch rot {
+        case 90:
+            return CGPoint(x: ny, y: 1.0 - nx)
+        case 180:
+            return CGPoint(x: 1.0 - nx, y: 1.0 - ny)
+        case 270:
+            return CGPoint(x: 1.0 - ny, y: nx)
+        default:
+            return CGPoint(x: nx, y: ny)
+        }
     }
 
     private func makeItem(_ title: String, checked: Bool = false, action: @escaping @MainActor () -> Void) -> NSMenuItem {

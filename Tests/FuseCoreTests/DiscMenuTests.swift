@@ -40,6 +40,20 @@ final class DiscMenuTests: XCTestCase {
             )
         }
         XCTAssertGreaterThan(countLitPixels(img), 100)
+        XCTAssertEqual(overlay.ringIndex, 1)
+
+        // Subsequent updates advance through the 3-texture ring buffer (1 -> 2 -> 0 -> 1).
+        overlay.updateCanvas(width: w, height: h, rgba: Data(rgba))
+        _ = try offscreen.render(vf, size: CGSize(width: 160, height: 120)) { enc, cfg in
+            overlay.encodeOverlay(encoder: enc, target: cfg, viewport: CGSize(width: 160, height: 120), videoRect: CGRect(x: 0, y: 0, width: 160, height: 120), time: 0)
+        }
+        XCTAssertEqual(overlay.ringIndex, 2)
+
+        overlay.updateCanvas(width: w, height: h, rgba: Data(rgba))
+        _ = try offscreen.render(vf, size: CGSize(width: 160, height: 120)) { enc, cfg in
+            overlay.encodeOverlay(encoder: enc, target: cfg, viewport: CGSize(width: 160, height: 120), videoRect: CGRect(x: 0, y: 0, width: 160, height: 120), time: 0)
+        }
+        XCTAssertEqual(overlay.ringIndex, 0)
 
         overlay.clear()
         XCTAssertTrue(overlay.isEmpty)
@@ -160,35 +174,122 @@ final class DiscMenuTests: XCTestCase {
     func testDVDVMInterpreterInstructions() {
         let vm = DVDVMInterpreter()
 
-        // 1. SetGPRM: GPRM[1] = 42 (opType=7, direct=1, assign=1 -> 0xF1; dst=1; imm=0x002A)
-        let assignCmd: [UInt8] = [0xF1, 0x00, 0x00, 0x01, 0x00, 0x2A, 0x00, 0x00]
+        // 1. SetGPRM: GPRM[1] = 42 (opType=3, direct=1, assign=1 -> 0x71; dst=1; imm=0x002A)
+        let assignCmd: [UInt8] = [0x71, 0x00, 0x00, 0x01, 0x00, 0x2A, 0x00, 0x00]
         XCTAssertEqual(vm.execute(assignCmd), .none)
         XCTAssertEqual(vm.gprm(1), 42)
 
-        // 2. SetGPRM: GPRM[1] += 8 (assign=3 -> 0xF3; dst=1; imm=0x0008)
-        let addCmd: [UInt8] = [0xF3, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00]
+        // 2. SetGPRM: GPRM[1] += 8 (opType=3, direct=1, add=3 -> 0x73; dst=1; imm=0x0008)
+        let addCmd: [UInt8] = [0x73, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x00]
         XCTAssertEqual(vm.execute(addCmd), .none)
         XCTAssertEqual(vm.gprm(1), 50)
 
         // 3. Conditional JumpTT: if GPRM[1] == 99 -> JumpTT 2 (false -> .none)
-        // opType=1, JumpTT=2 -> 0x22; cmp_imm(0x80) | eq(0x02) -> 0x82; reg1=1; title=2; rhs=99(0x0063)
-        let condJumpFalse: [UInt8] = [0x22, 0x82, 0x01, 0x00, 0x00, 0x02, 0x00, 0x63]
+        // opType=1, jump=1, eq=2 -> 0x32; cmp_imm(0x80) | JumpTT(0x02) -> 0x82; reg1=1; title=2; rhs=99(0x0063)
+        let condJumpFalse: [UInt8] = [0x32, 0x82, 0x01, 0x00, 0x00, 0x02, 0x00, 0x63]
         XCTAssertEqual(vm.execute(condJumpFalse), .none)
 
         // 4. Conditional JumpTT: if GPRM[1] == 50 -> JumpTT 2 (true -> .jumpTitle(2))
-        let condJumpTrue: [UInt8] = [0x22, 0x82, 0x01, 0x00, 0x00, 0x02, 0x00, 0x32]
+        let condJumpTrue: [UInt8] = [0x32, 0x82, 0x01, 0x00, 0x00, 0x02, 0x00, 0x32]
         XCTAssertEqual(vm.execute(condJumpTrue), .jumpTitle(2))
 
-        // 5. SetSTN: audio=2 (0x82), subtitle=5 (0x85)
-        // opType=3, SetSTN=1 -> 0x61
-        let setSTNCmd: [UInt8] = [0x61, 0x00, 0x00, 0x82, 0x85, 0x00, 0x00, 0x00]
+        // 5. JumpVTS_TT: vts=2, title=3 (opType=1, jump=1 -> 0x30; subOp=3 -> 0x03)
+        let jumpVTSCmd: [UInt8] = [0x30, 0x03, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00]
+        XCTAssertEqual(vm.execute(jumpVTSCmd), .jumpVTSTitle(vts: 2, title: 3))
+
+        // 6. JumpSS: domain=2 (VMGM/VTSM), id=1 (opType=1, jump=1 -> 0x30; subOp=6 -> 0x06)
+        let jumpSSCmd: [UInt8] = [0x30, 0x06, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00]
+        XCTAssertEqual(vm.execute(jumpSSCmd), .jumpMenu(domain: 2, id: 1))
+
+        // 7. SetSTN: audio=2 (0x82), subtitle=5 (0x85) (opType=2, direct=1 -> 0x50; SetSTN=1 -> 0x01)
+        let setSTNCmd: [UInt8] = [0x50, 0x01, 0x00, 0x82, 0x85, 0x00, 0x00, 0x00]
         XCTAssertEqual(vm.execute(setSTNCmd), .setStreams(audio: 2, subtitle: 5))
         XCTAssertEqual(vm.sprm(1), 2)
         XCTAssertEqual(vm.sprm(2), 5)
 
-        // 6. LinkPGCN: PGCN=7 (opType=2, LinkPGCN=4 -> 0x44; pgcn=7 in bytes 6..7)
-        let linkPGCNCmd: [UInt8] = [0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07]
+        // 8. LinkPGCN: PGCN=7 (opType=1, link=0 -> 0x20; LinkPGCN=4 -> 0x04; pgcn=7 in bytes 6..7)
+        let linkPGCNCmd: [UInt8] = [0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07]
         XCTAssertEqual(vm.execute(linkPGCNCmd), .linkPGCN(7))
+    }
+
+    func testDVDNavPackParserBoundsToPESLength() {
+        var packet = [UInt8](repeating: 0, count: 512)
+        packet[0] = 0x00
+        packet[1] = 0x00
+        packet[2] = 0x01
+        packet[3] = 0xBF
+        // PES length is too small to hold even 1 button (0x8E + 18 = 160), so button 1 must be rejected.
+        packet[4] = 0x00
+        packet[5] = 0x90 // 144 bytes (< 142 + 18)
+        packet[6] = 0x00
+
+        let pciStart = 7
+        let hliStart = pciStart + 0x60
+        packet[hliStart] = 0x00
+        packet[hliStart + 1] = 0x01
+        packet[hliStart + 17] = 0x01
+
+        XCTAssertTrue(DVDNavPackParser.parse(packet: Data(packet)).isEmpty)
+    }
+
+    func testBlurayCallbackBoxWaitsForInFlightAndBlocksAfterClose() {
+        let box = BlurayCallbackBox(owner: nil)
+        let entered = DispatchSemaphore(value: 0)
+        let releaseCallback = DispatchSemaphore(value: 0)
+        let closeFinished = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global().async {
+            box.perform { _ in
+                entered.signal()
+                releaseCallback.wait()
+            }
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+
+        DispatchQueue.global().async {
+            box.markClosedAndWait()
+            closeFinished.signal()
+        }
+        // Close must wait while callback is in flight.
+        XCTAssertEqual(closeFinished.wait(timeout: .now() + 0.05), .timedOut)
+
+        releaseCallback.signal()
+        XCTAssertEqual(closeFinished.wait(timeout: .now() + 2), .success)
+
+        // Once closed, perform must not invoke body.
+        var calledAfterClose = false
+        box.perform { _ in calledAfterClose = true }
+        XCTAssertFalse(calledAfterClose)
+    }
+
+    func testInteractiveStreamDoesNotLatchPermanentEOFInCachingInput() throws {
+        final class MockInteractiveSource: ByteSource, DiscMenuController, @unchecked Sendable {
+            let overlay = DiscMenuOverlay()
+            var isInMenu: Bool { true }
+            var hasInteractiveMenus: Bool { true }
+            var menuStatusText: String { "Mock" }
+            var onProgramChange: ((DiscNavigationAction) -> Void)?
+            var size: Int64? { nil }
+            private var reads = 0
+            func read(at offset: Int64, count: Int) throws -> Data {
+                reads += 1
+                return reads == 1 ? Data() : Data([0x47, 0x40, 0x00, 0x10])
+            }
+            func cancel() {}
+            func sendKey(_ key: DiscMenuKey) {}
+            func mouseMoved(normalizedX: Double, normalizedY: Double) {}
+            func mouseClicked(normalizedX: Double, normalizedY: Double) {}
+            func openTopMenu() {}
+            func openPopupMenu() {}
+        }
+
+        let src = MockInteractiveSource()
+        XCTAssertTrue(src.isInteractiveStream)
+        let ci = CachingInput(source: src, configuration: .init(mode: .memoryOnly, memoryMB: 1), chunkSize: 1024)
+        defer { ci.close() }
+        // Give prefetchLoop a moment to observe empty first read without latching eofOffset.
+        usleep(50_000)
+        XCTAssertNil(ci.lastError)
     }
 
     // MARK: - Helpers

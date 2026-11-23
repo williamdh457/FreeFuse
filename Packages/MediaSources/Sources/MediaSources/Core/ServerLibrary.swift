@@ -160,6 +160,17 @@ public struct PlaybackReport: Sendable, Hashable {
     }
 }
 
+public struct ServerItemPage: Sendable {
+    public let items: [ServerItem]
+    public let isComplete: Bool
+    public let nextOffset: Int?
+    public init(items: [ServerItem], isComplete: Bool, nextOffset: Int? = nil) {
+        self.items = items
+        self.isComplete = isComplete
+        self.nextOffset = nextOffset
+    }
+}
+
 /// Direct Mode: browse a media server by its own metadata instead of folders.
 public protocol ServerLibrary: MediaSource {
     /// Sign in (if needed) and cache the session token. Called implicitly by the other methods.
@@ -167,6 +178,7 @@ public protocol ServerLibrary: MediaSource {
     func libraries() async throws -> [ServerLibraryInfo]
     /// Top-level items of a library (movies, or shows for TV libraries).
     func items(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> [ServerItem]
+    func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage
     func seasons(ofShow showID: String) async throws -> [ServerItem]
     /// Episodes of a season (pass the show id too, Jellyfin needs it).
     func episodes(ofShow showID: String, season seasonID: String?) async throws -> [ServerItem]
@@ -200,6 +212,61 @@ public extension ServerLibrary {
 
     func items(in library: ServerLibraryInfo) async throws -> [ServerItem] {
         try await items(in: library, offset: 0, limit: 500)
+    }
+
+    func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage {
+        let page = try await items(in: library, offset: offset, limit: limit)
+        let isComplete = page.count < max(1, limit)
+        return ServerItemPage(items: page, isComplete: isComplete, nextOffset: isComplete ? nil : offset + page.count)
+    }
+}
+
+enum NASServerValidation {
+    static func validateURL(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            throw MediaSourceError.invalidConfiguration("服务器地址无效")
+        }
+        guard url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
+            throw MediaSourceError.invalidConfiguration("服务器地址不能包含凭据、查询参数或片段")
+        }
+        if scheme == "http" && !isPrivateOrLoopbackHost(host) {
+            throw MediaSourceError.invalidConfiguration("公网地址禁止使用明文 HTTP，请改用 HTTPS")
+        }
+    }
+
+    static func isPrivateOrLoopbackHost(_ rawHost: String) -> Bool {
+        let host = rawHost.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if host == "localhost" || host.hasSuffix(".local") { return true }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let addr = UInt32(bigEndian: ipv4.s_addr)
+            let b0 = (addr >> 24) & 0xff
+            let b1 = (addr >> 16) & 0xff
+            if b0 == 127 { return true } // 127.0.0.0/8 loopback
+            if b0 == 10 { return true } // 10.0.0.0/8 private
+            if b0 == 172 && (16...31).contains(b1) { return true } // 172.16.0.0/12 private
+            if b0 == 192 && b1 == 168 { return true } // 192.168.0.0/16 private
+            if b0 == 169 && b1 == 254 { return true } // 169.254.0.0/16 link-local
+            return false
+        }
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            let bytes = withUnsafeBytes(of: ipv6) { Array($0) }
+            if bytes.prefix(15).allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true } // ::1
+            if (bytes[0] & 0xfe) == 0xfc { return true } // fc00::/7 ULA
+            if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return true } // fe80::/10 link-local
+            return false
+        }
+        return false
+    }
+
+    static func sanitizeErrorMessage(_ raw: String?, maxLength: Int = 160) -> String {
+        guard let raw, !raw.isEmpty else { return "" }
+        let scalars = raw.unicodeScalars.map { CharacterSet.controlCharacters.contains($0) ? " " : String($0) }.joined()
+        let collapsed = scalars.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        if collapsed.count <= maxLength { return collapsed }
+        return String(collapsed.prefix(maxLength)) + "…"
     }
 }
 

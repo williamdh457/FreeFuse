@@ -5,6 +5,7 @@ import simd
 /// Per-target-display Dolby Vision L2/L8 trim parameters (normalized, 0 = neutral).
 public struct DoviTrimPass: Equatable, Sendable {
     public let targetPeakNits: Double
+    public let level: Int
     public let slope: Float
     public let offset: Float
     public let power: Float
@@ -14,10 +15,11 @@ public struct DoviTrimPass: Equatable, Sendable {
     public let midContrast: Float
     public let clipTrim: Float
 
-    public init(targetPeakNits: Double, slope: Float = 0, offset: Float = 0, power: Float = 0,
+    public init(targetPeakNits: Double, level: Int = 2, slope: Float = 0, offset: Float = 0, power: Float = 0,
                 chromaWeight: Float = 0, saturationGain: Float = 0, msWeight: Float = 0,
                 midContrast: Float = 0, clipTrim: Float = 0) {
         self.targetPeakNits = targetPeakNits
+        self.level = level
         self.slope = slope
         self.offset = offset
         self.power = power
@@ -28,34 +30,59 @@ public struct DoviTrimPass: Equatable, Sendable {
         self.clipTrim = clipTrim
     }
 
-    /// PQ-domain linear interpolation across trim levels sorted by `targetPeakNits`.
+    public var isNeutral: Bool {
+        abs(slope) < 1e-5 && abs(offset) < 1e-5 && abs(power) < 1e-5 &&
+        abs(chromaWeight) < 1e-5 && abs(saturationGain) < 1e-5 &&
+        abs(msWeight) < 1e-5 && abs(midContrast) < 1e-5 && abs(clipTrim) < 1e-5
+    }
+
+    /// PQ-domain linear interpolation across trim levels sorted by `targetPeakNits`,
+    /// preferring L8 over L2 at the same target peak and returning `nil` for neutral trims.
     public static func interpolated(from trims: [DoviTrimPass], targetPeakNits: Double) -> DoviTrimPass? {
         guard !trims.isEmpty else { return nil }
-        let sorted = trims.sorted { $0.targetPeakNits < $1.targetPeakNits }
-        if targetPeakNits <= sorted[0].targetPeakNits { return sorted[0] }
-        if targetPeakNits >= sorted[sorted.count - 1].targetPeakNits { return sorted[sorted.count - 1] }
-        for i in 0..<(sorted.count - 1) {
-            let lo = sorted[i], hi = sorted[i + 1]
-            if targetPeakNits >= lo.targetPeakNits && targetPeakNits <= hi.targetPeakNits {
-                let pqLo = ColorMath.pqOETF(lo.targetPeakNits)
-                let pqHi = ColorMath.pqOETF(hi.targetPeakNits)
-                let pqT = ColorMath.pqOETF(targetPeakNits)
-                let t = Float(max(0, min(1, (pqT - pqLo) / max(1e-9, pqHi - pqLo))))
-                func lerp(_ a: Float, _ b: Float) -> Float { a + (b - a) * t }
-                return DoviTrimPass(
-                    targetPeakNits: targetPeakNits,
-                    slope: lerp(lo.slope, hi.slope),
-                    offset: lerp(lo.offset, hi.offset),
-                    power: lerp(lo.power, hi.power),
-                    chromaWeight: lerp(lo.chromaWeight, hi.chromaWeight),
-                    saturationGain: lerp(lo.saturationGain, hi.saturationGain),
-                    msWeight: lerp(lo.msWeight, hi.msWeight),
-                    midContrast: lerp(lo.midContrast, hi.midContrast),
-                    clipTrim: lerp(lo.clipTrim, hi.clipTrim)
-                )
+        var deduped: [DoviTrimPass] = []
+        for trim in trims.sorted(by: { $0.targetPeakNits < $1.targetPeakNits }) {
+            if let last = deduped.last, abs(last.targetPeakNits - trim.targetPeakNits) < 0.5 {
+                if trim.level == 8 && last.level != 8 {
+                    deduped[deduped.count - 1] = trim
+                }
+            } else {
+                deduped.append(trim)
             }
         }
-        return sorted.last
+        let result: DoviTrimPass
+        if targetPeakNits <= deduped[0].targetPeakNits {
+            result = deduped[0]
+        } else if targetPeakNits >= deduped[deduped.count - 1].targetPeakNits {
+            result = deduped[deduped.count - 1]
+        } else {
+            var matched = deduped[deduped.count - 1]
+            for i in 0..<(deduped.count - 1) {
+                let lo = deduped[i], hi = deduped[i + 1]
+                if targetPeakNits >= lo.targetPeakNits && targetPeakNits <= hi.targetPeakNits {
+                    let pqLo = ColorMath.pqOETF(lo.targetPeakNits)
+                    let pqHi = ColorMath.pqOETF(hi.targetPeakNits)
+                    let pqT = ColorMath.pqOETF(targetPeakNits)
+                    let t = Float(max(0, min(1, (pqT - pqLo) / max(1e-9, pqHi - pqLo))))
+                    func lerp(_ a: Float, _ b: Float) -> Float { a + (b - a) * t }
+                    matched = DoviTrimPass(
+                        targetPeakNits: targetPeakNits,
+                        level: max(lo.level, hi.level),
+                        slope: lerp(lo.slope, hi.slope),
+                        offset: lerp(lo.offset, hi.offset),
+                        power: lerp(lo.power, hi.power),
+                        chromaWeight: lerp(lo.chromaWeight, hi.chromaWeight),
+                        saturationGain: lerp(lo.saturationGain, hi.saturationGain),
+                        msWeight: lerp(lo.msWeight, hi.msWeight),
+                        midContrast: lerp(lo.midContrast, hi.midContrast),
+                        clipTrim: lerp(lo.clipTrim, hi.clipTrim)
+                    )
+                    break
+                }
+            }
+            result = matched
+        }
+        return result.isNeutral ? nil : result
     }
 }
 
@@ -63,16 +90,16 @@ public struct DoviTrimPass: Equatable, Sendable {
 public struct DoviNLQParams: Equatable, Sendable {
     public let enabled: Bool
     public let elBitDepth: Int
-    public let offset: SIMD3<Float>
+    public let offsetCode: SIMD3<Float>
     public let vdrInMax: SIMD3<Float>
     public let linearDeadzoneSlope: SIMD3<Float>
     public let linearDeadzoneThreshold: SIMD3<Float>
 
-    public init(enabled: Bool, elBitDepth: Int = 10, offset: SIMD3<Float>, vdrInMax: SIMD3<Float>,
+    public init(enabled: Bool, elBitDepth: Int = 10, offsetCode: SIMD3<Float>, vdrInMax: SIMD3<Float>,
                 linearDeadzoneSlope: SIMD3<Float> = .zero, linearDeadzoneThreshold: SIMD3<Float> = .zero) {
         self.enabled = enabled
         self.elBitDepth = elBitDepth
-        self.offset = offset
+        self.offsetCode = offsetCode
         self.vdrInMax = vdrInMax
         self.linearDeadzoneSlope = linearDeadzoneSlope
         self.linearDeadzoneThreshold = linearDeadzoneThreshold
@@ -226,7 +253,10 @@ struct DoviParams {
         func norm12(_ v: UInt16) -> Float { Float((Double(v) - 2048.0) / 2048.0) }
         func normMS(_ v: Int16) -> Float { v < 0 ? 0 : Float((Double(v) - 2048.0) / 2048.0) }
         // Standard Dolby Vision target_display_index -> peak nits mapping when L10 is absent
-        let l8DefaultNits: [UInt8: Double] = [0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800]
+        let l8DefaultNits: [UInt8: Double] = [
+            0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800,
+            16: 100, 18: 600, 21: 1000, 27: 2000, 28: 4000, 37: 100, 38: 600, 42: 1000, 48: 1000, 49: 600
+        ]
         var l10Targets: [UInt8: Double] = [:]
         var trims: [DoviTrimPass] = []
         let count = Int(md.pointee.num_ext_blocks)
@@ -243,6 +273,7 @@ struct DoviParams {
                 if targetNits > 0 {
                     trims.append(DoviTrimPass(
                         targetPeakNits: targetNits,
+                        level: 2,
                         slope: norm12(ext.l2.trim_slope),
                         offset: norm12(ext.l2.trim_offset),
                         power: norm12(ext.l2.trim_power),
@@ -255,6 +286,7 @@ struct DoviParams {
                 let targetNits = l10Targets[ext.l8.target_display_index] ?? l8DefaultNits[ext.l8.target_display_index] ?? 100.0
                 trims.append(DoviTrimPass(
                     targetPeakNits: targetNits,
+                    level: 8,
                     slope: norm12(ext.l8.trim_slope),
                     offset: norm12(ext.l8.trim_offset),
                     power: norm12(ext.l8.trim_power),
@@ -267,21 +299,23 @@ struct DoviParams {
             }
         }
 
-        let isFEL = hdr.disable_residual_flag == 0 && map.nlq_method_idc == AV_DOVI_NLQ_LINEAR_DZ
-        var nlqParams: DoviNLQParams?
-        if isFEL {
-            let elBits = Int(hdr.el_bit_depth)
-            let elMax = Float((1 << max(8, elBits)) - 1)
-            let n0 = map.nlq.0, n1 = map.nlq.1, n2 = map.nlq.2
-            nlqParams = DoviNLQParams(
-                enabled: true,
-                elBitDepth: elBits,
-                offset: SIMD3<Float>(Float(n0.nlq_offset) / elMax, Float(n1.nlq_offset) / elMax, Float(n2.nlq_offset) / elMax),
-                vdrInMax: SIMD3<Float>(Float(Double(n0.vdr_in_max) / denom), Float(Double(n1.vdr_in_max) / denom), Float(Double(n2.vdr_in_max) / denom)),
-                linearDeadzoneSlope: SIMD3<Float>(Float(Double(n0.linear_deadzone_slope) / denom), Float(Double(n1.linear_deadzone_slope) / denom), Float(Double(n2.linear_deadzone_slope) / denom)),
-                linearDeadzoneThreshold: SIMD3<Float>(Float(Double(n0.linear_deadzone_threshold) / denom), Float(Double(n1.linear_deadzone_threshold) / denom), Float(Double(n2.linear_deadzone_threshold) / denom))
-            )
-        }
+        let n0 = map.nlq.0, n1 = map.nlq.1, n2 = map.nlq.2
+        let elBits = hdr.el_bit_depth >= 8 ? Int(hdr.el_bit_depth) : 10
+        let offsetCode = SIMD3<Float>(Float(n0.nlq_offset), Float(n1.nlq_offset), Float(n2.nlq_offset))
+        let vdrInMax = SIMD3<Float>(Float(Double(n0.vdr_in_max) / denom), Float(Double(n1.vdr_in_max) / denom), Float(Double(n2.vdr_in_max) / denom))
+        let dzSlope = SIMD3<Float>(Float(Double(n0.linear_deadzone_slope) / denom), Float(Double(n1.linear_deadzone_slope) / denom), Float(Double(n2.linear_deadzone_slope) / denom))
+        let dzThresh = SIMD3<Float>(Float(Double(n0.linear_deadzone_threshold) / denom), Float(Double(n1.linear_deadzone_threshold) / denom), Float(Double(n2.linear_deadzone_threshold) / denom))
+        let hasVdrMax = vdrInMax.x > 0 || vdrInMax.y > 0 || vdrInMax.z > 0
+        let hasDz = dzSlope.x > 0 || dzSlope.y > 0 || dzSlope.z > 0 || dzThresh.x > 0 || dzThresh.y > 0 || dzThresh.z > 0
+        let isFEL = hdr.disable_residual_flag == 0 && map.nlq_method_idc == AV_DOVI_NLQ_LINEAR_DZ && hasVdrMax && hasDz
+        let nlqParams: DoviNLQParams? = isFEL ? DoviNLQParams(
+            enabled: true,
+            elBitDepth: elBits,
+            offsetCode: offsetCode,
+            vdrInMax: vdrInMax,
+            linearDeadzoneSlope: dzSlope,
+            linearDeadzoneThreshold: dzThresh
+        ) : nil
         return DoviRenderMetadata(
             shaderBytes: shaderBytes,
             maximumNits: l1Max.map { min($0, staticMax) } ?? staticMax,

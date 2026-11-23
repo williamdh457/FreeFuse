@@ -104,14 +104,17 @@ final class DolbyRPUParser {
                    let pq = (l10["target_max_pq"] as? NSNumber)?.doubleValue, pq > 0 {
                     l10Targets[idx] = ColorMath.pqEOTF(pq / 4095.0)
                 }
-                for v in dict.values { collectExtBlocks(v) }
+                for key in dict.keys.sorted() { collectExtBlocks(dict[key]) }
             } else if let arr = node as? [Any] {
                 for v in arr { collectExtBlocks(v) }
             }
         }
         collectExtBlocks(color)
 
-        let l8DefaultNits: [Int: Double] = [0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800]
+        let l8DefaultNits: [Int: Double] = [
+            0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800,
+            16: 100, 18: 600, 21: 1000, 27: 2000, 28: 4000, 37: 100, 38: 600, 42: 1000, 48: 1000, 49: 600
+        ]
         func parseExtBlocks(_ node: Any?) {
             if let dict = node as? [String: Any] {
                 if let l1 = dict["Level1"] as? [String: Any] {
@@ -124,6 +127,7 @@ final class DolbyRPUParser {
                     let targetNits = ColorMath.pqEOTF(targetPQ / 4095.0)
                     trims.append(DoviTrimPass(
                         targetPeakNits: targetNits,
+                        level: 2,
                         slope: normalizeTrim(l2, "trim_slope"),
                         offset: normalizeTrim(l2, "trim_offset"),
                         power: normalizeTrim(l2, "trim_power"),
@@ -138,6 +142,7 @@ final class DolbyRPUParser {
                         ?? l10Targets[idx] ?? l8DefaultNits[idx] ?? 100.0
                     trims.append(DoviTrimPass(
                         targetPeakNits: targetNits,
+                        level: 8,
                         slope: normalizeTrim(l8, "trim_slope"),
                         offset: normalizeTrim(l8, "trim_offset"),
                         power: normalizeTrim(l8, "trim_power"),
@@ -148,7 +153,7 @@ final class DolbyRPUParser {
                         clipTrim: normalizeTrim(l8, "clip_trim")
                     ))
                 }
-                for v in dict.values { parseExtBlocks(v) }
+                for key in dict.keys.sorted() { parseExtBlocks(dict[key]) }
             } else if let arr = node as? [Any] {
                 for v in arr { parseExtBlocks(v) }
             }
@@ -157,29 +162,37 @@ final class DolbyRPUParser {
 
         // NLQ / FEL extraction
         let disableResidual = (header["disable_residual_flag"] as? Bool) ?? (number(header, "disable_residual_flag") != 0)
-        let elBitDepth = Int(number(header, "el_bit_depth_minus8")) + 8
-        let elMax = Float((1 << max(8, elBitDepth)) - 1)
+        let elBitDepth = max(8, Int(number(header, "el_bit_depth_minus8")) + 8)
+        let nlqMethodIsLinearDZ: Bool
+        if let methodStr = mapping["nlq_method_idc"] as? String {
+            let upper = methodStr.uppercased()
+            nlqMethodIsLinearDZ = upper == "LINEAR_DZ" || upper == "LINEARDEADZONE"
+        } else if let methodNum = mapping["nlq_method_idc"] as? NSNumber {
+            nlqMethodIsLinearDZ = methodNum.intValue == 0
+        } else {
+            nlqMethodIsLinearDZ = true
+        }
         var nlqParams: DoviNLQParams?
         if let nlqDict = mapping["nlq"] as? [String: Any] {
-            func vec3(_ intKey: String, _ fracKey: String, scale: Double = 1.0) -> SIMD3<Float> {
+            func vec3(_ intKey: String, _ fracKey: String) -> SIMD3<Float> {
                 let ints = nlqDict[intKey] as? [NSNumber]
                 let fracs = nlqDict[fracKey] as? [NSNumber]
                 return SIMD3<Float>(
-                    Float(((ints?[safe: 0]?.doubleValue ?? 0) + (fracs?[safe: 0]?.doubleValue ?? 0) / denominator) / scale),
-                    Float(((ints?[safe: 1]?.doubleValue ?? 0) + (fracs?[safe: 1]?.doubleValue ?? 0) / denominator) / scale),
-                    Float(((ints?[safe: 2]?.doubleValue ?? 0) + (fracs?[safe: 2]?.doubleValue ?? 0) / denominator) / scale)
+                    Float((ints?[safe: 0]?.doubleValue ?? 0) + (fracs?[safe: 0]?.doubleValue ?? 0) / denominator),
+                    Float((ints?[safe: 1]?.doubleValue ?? 0) + (fracs?[safe: 1]?.doubleValue ?? 0) / denominator),
+                    Float((ints?[safe: 2]?.doubleValue ?? 0) + (fracs?[safe: 2]?.doubleValue ?? 0) / denominator)
                 )
             }
             let offsets = nlqDict["nlq_offset"] as? [NSNumber]
             let offVec = SIMD3<Float>(
-                Float(offsets?[safe: 0]?.doubleValue ?? 0) / elMax,
-                Float(offsets?[safe: 1]?.doubleValue ?? 0) / elMax,
-                Float(offsets?[safe: 2]?.doubleValue ?? 0) / elMax
+                Float(offsets?[safe: 0]?.doubleValue ?? 0),
+                Float(offsets?[safe: 1]?.doubleValue ?? 0),
+                Float(offsets?[safe: 2]?.doubleValue ?? 0)
             )
             nlqParams = DoviNLQParams(
                 enabled: !disableResidual,
                 elBitDepth: elBitDepth,
-                offset: offVec,
+                offsetCode: offVec,
                 vdrInMax: vec3("vdr_in_max_int", "vdr_in_max"),
                 linearDeadzoneSlope: vec3("linear_deadzone_slope_int", "linear_deadzone_slope"),
                 linearDeadzoneThreshold: vec3("linear_deadzone_threshold_int", "linear_deadzone_threshold")
@@ -191,13 +204,23 @@ final class DolbyRPUParser {
             nlqParams = DoviNLQParams(
                 enabled: !disableResidual,
                 elBitDepth: elBitDepth,
-                offset: SIMD3(Float(number(nlqArr[0], "nlq_offset")) / elMax, Float(number(nlqArr[1], "nlq_offset")) / elMax, Float(number(nlqArr[2], "nlq_offset")) / elMax),
+                offsetCode: SIMD3(Float(number(nlqArr[0], "nlq_offset")), Float(number(nlqArr[1], "nlq_offset")), Float(number(nlqArr[2], "nlq_offset"))),
                 vdrInMax: SIMD3(comp(0, "vdr_in_max_int", "vdr_in_max"), comp(1, "vdr_in_max_int", "vdr_in_max"), comp(2, "vdr_in_max_int", "vdr_in_max")),
                 linearDeadzoneSlope: SIMD3(comp(0, "linear_deadzone_slope_int", "linear_deadzone_slope"), comp(1, "linear_deadzone_slope_int", "linear_deadzone_slope"), comp(2, "linear_deadzone_slope_int", "linear_deadzone_slope")),
                 linearDeadzoneThreshold: SIMD3(comp(0, "linear_deadzone_threshold_int", "linear_deadzone_threshold"), comp(1, "linear_deadzone_threshold_int", "linear_deadzone_threshold"), comp(2, "linear_deadzone_threshold_int", "linear_deadzone_threshold"))
             )
         }
-        let isFEL = !disableResidual && (nlqParams?.enabled == true)
+        let hasValidNLQ: Bool
+        if let p = nlqParams {
+            let hasVdrMax = p.vdrInMax.x > 0 || p.vdrInMax.y > 0 || p.vdrInMax.z > 0
+            let hasDz = p.linearDeadzoneSlope.x > 0 || p.linearDeadzoneSlope.y > 0 || p.linearDeadzoneSlope.z > 0 ||
+                        p.linearDeadzoneThreshold.x > 0 || p.linearDeadzoneThreshold.y > 0 || p.linearDeadzoneThreshold.z > 0
+            hasValidNLQ = hasVdrMax && hasDz
+        } else {
+            hasValidNLQ = false
+        }
+        let isFEL = !disableResidual && nlqMethodIsLinearDZ && hasValidNLQ
+        if !isFEL { nlqParams = nil }
         let resolvedMax = min(maximum, l1MaxNits ?? dynamicPeak(color) ?? maximum)
         return DoviRenderMetadata(
             shaderBytes: bytes,

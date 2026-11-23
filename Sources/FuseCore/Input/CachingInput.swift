@@ -50,7 +50,7 @@ public final class CachingInput: @unchecked Sendable {
     }
     public init(source: ByteSource, configuration: StreamingCacheConfiguration, chunkSize: Int = 2 << 20) {
         self.source = source; self.configuration = configuration
-        eofOffset = source.size
+        eofOffset = source.isInteractiveStream ? nil : source.size
         // Configured limits are hard bounds. Clamp pathological public input before shifting/allocating.
         let memory = Int64(min(2048, max(1, configuration.memoryMB))) << 20
         self.chunkSize = min(max(1, chunkSize), Int(memory))
@@ -130,7 +130,7 @@ public final class CachingInput: @unchecked Sendable {
                 }
                 cond.lock()
                 if stopped { cond.unlock(); return }
-                if data.count < chunkSize { eofOffset = index * Int64(chunkSize) + Int64(data.count) }
+                if !source.isInteractiveStream, data.count < chunkSize { eofOffset = index * Int64(chunkSize) + Int64(data.count) }
                 fetched += Int64(data.count)
                 let elapsed = Date().timeIntervalSince(rateWindow.start)
                 if elapsed > 1 { rate = Double(fetched - rateWindow.bytes) / elapsed; rateWindow = (Date(), fetched) }

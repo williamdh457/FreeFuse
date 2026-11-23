@@ -303,6 +303,15 @@ struct QuarkAPI: CloudDriveAPI {
         return CloudPage(items: items, next: hasMore ? "\(page + 1)" : nil)
     }
 
+    static func isAuthorizedDownloadHost(_ host: String) -> Bool {
+        let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalized.isEmpty else { return false }
+        let allowed = ["quark.cn", "uc.cn", "ucweb.com"]
+        return allowed.contains { domain in
+            normalized == domain || normalized.hasSuffix("." + domain)
+        }
+    }
+
     func link(for file: CloudItem) async throws -> ResolvedLink {
         let json = try await http.json("POST", url("\(Self.base)/file/download"),
                                        query: ["pr": "ucpro", "fr": "pc"],
@@ -311,18 +320,20 @@ struct QuarkAPI: CloudDriveAPI {
         guard let dlink = J.string(first["download_url"]).flatMap(J.downloadURL) else {
             throw MediaSourceError.decoding("夸克网盘 download_url")
         }
-        let cookie = try await auth.accessToken()
-        return ResolvedLink(
-            url: dlink,
-            headers: ["Cookie": cookie, "Referer": Self.referer, "User-Agent": Self.userAgent],
-            expires: Date().addingTimeInterval(3600)
-        )
+        var headers = ["Referer": Self.referer, "User-Agent": Self.userAgent]
+        if let host = dlink.host, Self.isAuthorizedDownloadHost(host) {
+            headers["Cookie"] = try await auth.accessToken()
+        }
+        return ResolvedLink(url: dlink, headers: headers, expires: Date().addingTimeInterval(3600))
     }
     var linksRedirectCrossOrigin: Bool { true }
 
     func accountName() async throws -> String {
         let json = try await http.json("GET", url("\(Self.base)/account/info"), query: ["pr": "ucpro", "fr": "pc"])
-        return J.string(J.dict(json["data"])["nickname"]) ?? J.string(json["nickname"]) ?? "夸克网盘"
+        let raw = J.string(J.dict(json["data"])["nickname"]) ?? J.string(json["nickname"])
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { throw MediaSourceError.authenticationFailed }
+        return trimmed
     }
 
     var supportsFileOperations: Bool { true }
@@ -368,7 +379,9 @@ struct Tianyi189API: CloudDriveAPI {
     }
 
     func list(folder: CloudItem?, marker: String?) async throws -> CloudPage {
-        let page = max(1, Int(marker ?? "1") ?? 1)
+        let parts = (marker ?? "1").split(separator: ":")
+        let page = max(1, Int(parts.first ?? "1") ?? 1)
+        let priorCount = parts.count > 1 ? max(0, Int(parts[1]) ?? 0) : (page - 1) * Self.pageSize
         let json = try await http.json("GET", url("\(Self.base)/file/listFiles.action"), query: [
             "folderId": folder?.id ?? "-11",
             "pageNum": "\(page)",
@@ -391,9 +404,15 @@ struct Tianyi189API: CloudDriveAPI {
                              modified: J.date(e["lastOpTime"] ?? e["createDate"]))
         }
         let items = folders + files
+        let fetched = priorCount + items.count
         let total = Int(J.number(data["count"]) ?? 0)
-        let hasMore = total > 0 && page * Self.pageSize < total && !items.isEmpty
-        return CloudPage(items: items, next: hasMore ? "\(page + 1)" : nil)
+        let hasMore: Bool
+        if total > 0 {
+            hasMore = fetched < total && !items.isEmpty
+        } else {
+            hasMore = items.count >= Self.pageSize
+        }
+        return CloudPage(items: items, next: hasMore ? "\(page + 1):\(fetched)" : nil)
     }
 
     func link(for file: CloudItem) async throws -> ResolvedLink {
@@ -408,7 +427,10 @@ struct Tianyi189API: CloudDriveAPI {
 
     func accountName() async throws -> String {
         let json = try await http.json("GET", url("\(Self.base)/user/getUserInfoForPortal.action"))
-        return J.string(json["loginName"]) ?? J.string(json["userAccount"]) ?? J.string(J.dict(json["data"])["loginName"]) ?? "天翼云盘"
+        let raw = J.string(json["loginName"]) ?? J.string(json["userAccount"]) ?? J.string(J.dict(json["data"])["loginName"])
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { throw MediaSourceError.authenticationFailed }
+        return trimmed
     }
 
     var supportsFileOperations: Bool { true }
@@ -424,8 +446,27 @@ struct Tianyi189API: CloudDriveAPI {
     }
     func delete(_ item: CloudItem) async throws {
         let payload = try JSONSerialization.data(withJSONObject: [["fileId": item.id, "fileName": item.name, "isFolder": item.isFolder ? 1 : 0]])
-        _ = try await http.json("POST", url("\(Self.base)/batch/createBatchTask.action"),
-                                body: .form(["type": "DELETE", "taskInfos": String(decoding: payload, as: UTF8.self), "targetFolderId": ""]))
+        let created = try await http.json("POST", url("\(Self.base)/batch/createBatchTask.action"),
+                                          body: .form(["type": "DELETE", "taskInfos": String(decoding: payload, as: UTF8.self), "targetFolderId": ""]))
+        let taskID = J.string(created["taskId"]) ?? J.string(J.dict(created["data"])["taskId"])
+        guard let taskID, !taskID.isEmpty else {
+            throw MediaSourceError.decoding("天翼云盘批量删除 taskId 缺失")
+        }
+        for attempt in 0..<10 {
+            try Task.checkCancellation()
+            let status = try await http.json("POST", url("\(Self.base)/batch/checkBatchTask.action"),
+                                             body: .form(["type": "DELETE", "taskId": taskID]))
+            let taskStatus = J.number(status["taskStatus"]) ?? J.number(J.dict(status["data"])["taskStatus"])
+            let failedCount = J.number(status["failedCount"]) ?? J.number(J.dict(status["data"])["failedCount"]) ?? 0
+            if failedCount > 0 || taskStatus == 2 || taskStatus == 3 || taskStatus == -1 {
+                throw MediaSourceError.unsupported("天翼云盘删除任务失败")
+            }
+            if taskStatus == 4 { return }
+            if attempt < 9 {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        throw MediaSourceError.unsupported("天翼云盘删除任务超时")
     }
 }
 

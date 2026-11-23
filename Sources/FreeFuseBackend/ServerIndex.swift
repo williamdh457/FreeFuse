@@ -40,15 +40,25 @@ extension FreeFuseBackend {
         var summary = ScanSummary()
         for library in libraries {
             try Task.checkCancellation()
-            var items: [ServerItem] = []; var seen = Set<String>(); var offset = 0
+            var items: [ServerItem] = []; var seen = Set<String>(); var offset = 0; var isComplete = false
             while true {
-                let page = try await server.items(in: library, offset: offset, limit: 200)
-                guard !page.isEmpty else { break }
-                let fresh = page.filter { seen.insert($0.id).inserted }
+                let page = try await server.itemsPage(in: library, offset: offset, limit: 200)
+                if page.items.isEmpty {
+                    guard page.isComplete else { throw BackendError.invalidResource }
+                    isComplete = true
+                    break
+                }
+                let fresh = page.items.filter { seen.insert($0.id).inserted }
                 guard !fresh.isEmpty else { throw BackendError.invalidResource } // Server ignored pagination; don't confirm deletion.
-                items += fresh; offset += page.count
-                if page.count < 200 { break }
+                items += fresh
+                if page.isComplete {
+                    isComplete = true
+                    break
+                }
+                guard let next = page.nextOffset, next > offset else { throw BackendError.invalidResource }
+                offset = next
             }
+            guard isComplete else { throw BackendError.invalidResource }
             var expanded: [ServerItem] = []
             for item in items {
                 try Task.checkCancellation()

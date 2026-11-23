@@ -11,6 +11,8 @@ public actor FnOSClient: ServerLibrary {
     private let password: String?
     private let keychain: KeychainStore?
     private let http: HTTPClient
+    private var inFlightLogin: Task<Void, Error>?
+    private var observedMaxPageSize: Int?
     public private(set) var accessToken: String?
     public private(set) var userID: String?
 
@@ -42,11 +44,36 @@ public actor FnOSClient: ServerLibrary {
     }
 
     public func authenticate() async throws {
+        try NASServerValidation.validateURL(serverURL)
         if accessToken != nil { return }
-        try await login()
+        try await coalescedLogin(staleToken: nil)
     }
 
     public func login() async throws {
+        try NASServerValidation.validateURL(serverURL)
+        try await coalescedLogin(staleToken: accessToken)
+    }
+
+    private func coalescedLogin(staleToken: String?) async throws {
+        if let staleToken, let current = accessToken, current != staleToken { return }
+        if staleToken == nil, accessToken != nil { return }
+        if let inFlightLogin {
+            try await inFlightLogin.value
+            return
+        }
+        let task = Task { try await self.performLogin() }
+        inFlightLogin = task
+        do {
+            try await task.value
+            inFlightLogin = nil
+        } catch {
+            inFlightLogin = nil
+            throw error
+        }
+    }
+
+    private func performLogin() async throws {
+        try NASServerValidation.validateURL(serverURL)
         guard let password else {
             throw MediaSourceError.invalidConfiguration("未配置飞牛影视密码或有效会话")
         }
@@ -65,7 +92,7 @@ public actor FnOSClient: ServerLibrary {
         let uid = FnOSMapper.string(payload["uid"] ?? payload["user_id"] ?? payload["userId"])
         accessToken = token
         userID = uid
-        try? keychain?.setSession(KeychainStore.ServerSession(token: token, userID: uid), for: id)
+        try keychain?.setSession(KeychainStore.ServerSession(token: token, userID: uid), for: id)
     }
 
     public func testConnection() async throws {
@@ -88,9 +115,45 @@ public actor FnOSClient: ServerLibrary {
     }
 
     public func items(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> [ServerItem] {
-        let pageSize = max(1, limit)
-        let page = (max(0, offset) / pageSize) + 1
-        return try await items(libraryID: library.id, page: page, pageSize: pageSize)
+        try await itemsPage(in: library, offset: offset, limit: limit).items
+    }
+
+    public func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage {
+        let effectiveLimit = min(max(1, limit), observedMaxPageSize ?? max(1, limit))
+        let page = (max(0, offset) / effectiveLimit) + 1
+        let body = try JSONSerialization.data(withJSONObject: [
+            "parent_guid": library.id,
+            "page": page,
+            "page_size": effectiveLimit,
+        ])
+        let root = try await requestJSON("/v/api/v1/item/list", method: "POST", body: body)
+        let pageData = try FnOSMapper.extractListPage(root["data"], root: root)
+        var decoded: [ServerItem] = []
+        decoded.reserveCapacity(pageData.rows.count)
+        for row in pageData.rows {
+            guard let item = FnOSMapper.item(row, base: serverURL) else {
+                throw MediaSourceError.decoding("FnOS item row invalid")
+            }
+            decoded.append(item)
+        }
+        if pageData.hasMore == true {
+            guard !decoded.isEmpty else { throw MediaSourceError.decoding("FnOS empty page with has_more=true") }
+            if decoded.count < effectiveLimit {
+                observedMaxPageSize = min(observedMaxPageSize ?? decoded.count, decoded.count)
+            }
+            return ServerItemPage(items: decoded, isComplete: false, nextOffset: offset + decoded.count)
+        }
+        if let total = pageData.total, offset + decoded.count < total {
+            guard !decoded.isEmpty else { throw MediaSourceError.decoding("FnOS empty page before total") }
+            if decoded.count < effectiveLimit {
+                observedMaxPageSize = min(observedMaxPageSize ?? decoded.count, decoded.count)
+            }
+            return ServerItemPage(items: decoded, isComplete: false, nextOffset: offset + decoded.count)
+        }
+        if pageData.hasMore == false || pageData.total != nil || decoded.count < effectiveLimit {
+            return ServerItemPage(items: decoded, isComplete: true, nextOffset: nil)
+        }
+        return ServerItemPage(items: decoded, isComplete: false, nextOffset: offset + decoded.count)
     }
 
     public func items(libraryID: String, page: Int = 1, pageSize: Int = 100) async throws -> [ServerItem] {
@@ -100,8 +163,13 @@ public actor FnOSClient: ServerLibrary {
             "page_size": max(1, pageSize),
         ])
         let root = try await requestJSON("/v/api/v1/item/list", method: "POST", body: body)
-        let list = FnOSMapper.extractList(root["data"])
-        return list.compactMap { FnOSMapper.item($0, base: serverURL) }
+        let pageData = try FnOSMapper.extractListPage(root["data"], root: root)
+        return try pageData.rows.map { row in
+            guard let item = FnOSMapper.item(row, base: serverURL) else {
+                throw MediaSourceError.decoding("FnOS item row invalid")
+            }
+            return item
+        }
     }
 
     public func seasons(ofShow showID: String) async throws -> [ServerItem] {
@@ -159,22 +227,49 @@ public actor FnOSClient: ServerLibrary {
     public func playable(for item: ServerItem, version: ServerMediaVersion?) async throws -> PlayableItem {
         try await authenticate()
         let chosen = version ?? item.versions.first
-        var payloadObj: [String: Any] = ["item_guid": item.id]
-        if let chosen { payloadObj["media_guid"] = chosen.id }
-        let body = try JSONSerialization.data(withJSONObject: payloadObj)
-        let root = try await requestJSON("/v/api/v1/play/info", method: "POST", body: body)
-        let data = (root["data"] as? [String: Any]) ?? root
-        let rawURL = FnOSMapper.string(data["direct_url"] ?? data["url"] ?? data["stream_url"])
-            ?? "/v/api/v1/stream/\(chosen?.id ?? item.id)"
-        let streamURL = try ServerStreamURL.resolve(rawURL, base: serverURL)
+        let link = try await resolveStreamLink(for: item, version: chosen)
+        let itemCopy = item
+        let chosenCopy = chosen
         return PlayableItem(
-            url: streamURL,
-            headers: authHeaders(),
+            url: link.url,
+            headers: link.headers,
             title: item.title,
             itemID: item.id,
             mediaSourceID: chosen?.id,
-            resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil
+            resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil,
+            linkRefresher: LinkRefresher(expires: link.expires) {
+                try await self.resolveStreamLink(for: itemCopy, version: chosenCopy)
+            }
         )
+    }
+
+    public func negotiatePlayback(for item: ServerItem, version: ServerMediaVersion? = nil,
+                                  options: ServerPlaybackOptions = .init()) async throws -> ServerPlaybackSession {
+        try options.validate()
+        guard options.mode == .original else { throw MediaSourceError.unsupported("server transcoding") }
+        let playable = try await playable(for: item, version: version)
+        let isHLS = playable.url.pathExtension.lowercased() == "m3u8"
+        return ServerPlaybackSession(
+            sourceID: id,
+            playable: playable,
+            playMethod: isHLS ? .directStream : .directPlay,
+            requestedStartTime: options.startTime,
+            streamKind: isHLS ? .hls : .file
+        )
+    }
+
+    private func resolveStreamLink(for item: ServerItem, version: ServerMediaVersion?) async throws -> ResolvedLink {
+        var payloadObj: [String: Any] = ["item_guid": item.id]
+        if let version { payloadObj["media_guid"] = version.id }
+        let body = try JSONSerialization.data(withJSONObject: payloadObj)
+        let root = try await requestJSON("/v/api/v1/play/info", method: "POST", body: body)
+        let data = (root["data"] as? [String: Any]) ?? root
+        guard let rawURL = FnOSMapper.string(data["direct_url"] ?? data["url"] ?? data["stream_url"]),
+              !rawURL.isEmpty else {
+            throw MediaSourceError.decoding("FnOS play URL missing")
+        }
+        let streamURL = try ServerStreamURL.resolve(rawURL, base: serverURL)
+        return ResolvedLink(url: streamURL, headers: authHeaders(), expires: Date().addingTimeInterval(300))
     }
 
     public func playback(itemID: String, options: ServerPlaybackOptions = .init()) async throws -> ServerPlaybackSession {
@@ -272,23 +367,33 @@ public actor FnOSClient: ServerLibrary {
 
     private func requestJSON(_ path: String, method: String = "GET",
                              query: [String: String?] = [:], body: Data? = nil) async throws -> [String: Any] {
+        try NASServerValidation.validateURL(serverURL)
         try await authenticate()
-        let req = makeRequest(path, method: method, token: accessToken, query: query, body: body)
-        let data = try await sendAuthed(req)
-        return try decodeEnvelope(data, context: path)
+        let usedToken = accessToken
+        let req = makeRequest(path, method: method, token: usedToken, query: query, body: body)
+        let (data, resp) = try await http.raw(req)
+        if resp.statusCode == 401 {
+            return try await retryWithFreshLogin(path: path, method: method, query: query, body: body, staleToken: usedToken)
+        }
+        try HTTPClient.check(resp, data: data, url: req.url)
+        do {
+            return try decodeEnvelope(data, context: path)
+        } catch MediaSourceError.authenticationFailed {
+            return try await retryWithFreshLogin(path: path, method: method, query: query, body: body, staleToken: usedToken)
+        }
     }
 
-    private func sendAuthed(_ request: URLRequest) async throws -> Data {
-        let (data, resp) = try await http.raw(request)
-        if resp.statusCode == 401, password != nil {
-            accessToken = nil
-            try await login()
-            var retry = request
-            if let token = accessToken { retry.setValue(token, forHTTPHeaderField: "Authorization") }
-            return try await http.send(retry)
+    private func retryWithFreshLogin(path: String, method: String, query: [String: String?], body: Data?,
+                                     staleToken: String?) async throws -> [String: Any] {
+        guard password != nil else { throw MediaSourceError.authenticationFailed }
+        try await coalescedLogin(staleToken: staleToken)
+        let retryReq = makeRequest(path, method: method, token: accessToken, query: query, body: body)
+        let (retryData, retryResp) = try await http.raw(retryReq)
+        if retryResp.statusCode == 401 || retryResp.statusCode == 403 {
+            throw MediaSourceError.authenticationFailed
         }
-        try HTTPClient.check(resp, data: data, url: request.url)
-        return data
+        try HTTPClient.check(retryResp, data: retryData, url: retryReq.url)
+        return try decodeEnvelope(retryData, context: path)
     }
 
     private func decodeEnvelope(_ data: Data, context: String) throws -> [String: Any] {
@@ -298,7 +403,8 @@ public actor FnOSClient: ServerLibrary {
         }
         if let code = FnOSMapper.int(obj["code"]), code != 0 {
             if code == 401 || code == 403 { throw MediaSourceError.authenticationFailed }
-            throw MediaSourceError.unsupported("飞牛影视错误 \(code): \(FnOSMapper.string(obj["msg"] ?? obj["message"]) ?? "")")
+            let msg = NASServerValidation.sanitizeErrorMessage(FnOSMapper.string(obj["msg"] ?? obj["message"]))
+            throw MediaSourceError.unsupported("飞牛影视错误 \(code)\(msg.isEmpty ? "" : ": \(msg)")")
         }
         return obj
     }
@@ -346,6 +452,22 @@ private enum FnOSMapper {
             return dicts(dict["list"] ?? dict["items"] ?? dict["records"])
         }
         return []
+    }
+
+    static func extractListPage(_ v: Any?, root: [String: Any]) throws -> (rows: [[String: Any]], total: Int?, hasMore: Bool?) {
+        if let arr = v as? [[String: Any]] {
+            return (arr, int(root["total"]), bool(root["has_more"] ?? root["hasMore"]))
+        }
+        if let dict = v as? [String: Any] {
+            let rawList = dict["list"] ?? dict["items"] ?? dict["records"]
+            guard let rows = rawList as? [[String: Any]] else {
+                throw MediaSourceError.decoding("FnOS list envelope invalid")
+            }
+            let total = int(dict["total"] ?? dict["total_count"] ?? dict["totalCount"] ?? root["total"])
+            let hasMore = bool(dict["has_more"] ?? dict["hasMore"] ?? root["has_more"] ?? root["hasMore"])
+            return (rows, total, hasMore)
+        }
+        throw MediaSourceError.decoding("FnOS list envelope invalid")
     }
 
     static func libraryKind(_ raw: String?) -> ServerLibraryInfo.Kind {

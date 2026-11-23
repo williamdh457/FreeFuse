@@ -154,6 +154,7 @@ public final class VideoRenderer: @unchecked Sendable {
         var trim1: SIMD4<Float> = .zero
         var trim2: SIMD4<Float> = .zero
         var hdr10pMeta: SIMD4<Float> = .zero
+        var hdr10pWinPeaks: SIMD4<Float> = .zero
         var hdr10pWin1Bounds: SIMD4<Float> = .zero
         var hdr10pWin1Knee: SIMD4<Float> = .zero
         var hdr10pWin1Anchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
@@ -219,50 +220,55 @@ public final class VideoRenderer: @unchecked Sendable {
             eq0: SIMD4(min(0.5, max(-0.5, eq.brightness)), min(1.5, max(0.5, eq.contrast)), min(2.0, max(0.0, eq.saturation)), min(2.0, max(0.5, eq.gamma))),
             eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, 0))
         var ext = DoviHDR10ExtUniforms()
-        if let hdr = frame.hdr10Plus, doviBytes == nil {
+        if let hdr = frame.hdr10Plus, doviBytes == nil, let w0 = hdr.windows.first {
             func packAnchors(_ list: [Double]) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
                 let a = list.map(Float.init) + [Float](repeating: 0, count: max(0, 16 - list.count))
                 return (SIMD4(a[0], a[1], a[2], a[3]), SIMD4(a[4], a[5], a[6], a[7]),
                         SIMD4(a[8], a[9], a[10], a[11]), SIMD4(a[12], a[13], a[14], a[15]))
             }
-            u.hdrKnee = SIMD4(Float(hdr.kneeX), Float(hdr.kneeY), Float(hdr.anchors.count), 1)
-            u.hdrAnchors = packAnchors(hdr.anchors)
-            ext.hdr10pMeta = SIMD4(Float(min(3, hdr.windows.count)), 0, 0, 0)
-            if hdr.windows.count > 1 {
-                let w1 = hdr.windows[1]
+            let w1 = hdr.windows.count > 1 ? hdr.windows[1] : nil
+            let w2 = hdr.windows.count > 2 ? hdr.windows[2] : nil
+            u.hdrKnee = SIMD4(Float(w0.kneeX), Float(w0.kneeY), Float(w0.anchors.count), 1)
+            u.hdrAnchors = packAnchors(w0.anchors)
+            ext.hdr10pMeta = SIMD4(
+                Float(min(3, hdr.windows.count)),
+                Float(w1?.overlapProcessOption ?? 0),
+                Float(w2?.overlapProcessOption ?? 0),
+                w0.colorSaturationWeight
+            )
+            ext.hdr10pWinPeaks = SIMD4(Float(w0.peak), Float(w1?.peak ?? 0), Float(w2?.peak ?? 0), 0)
+            if let w1 {
                 ext.hdr10pWin1Bounds = w1.bounds
                 ext.hdr10pWin1Knee = SIMD4(Float(w1.kneeX), Float(w1.kneeY), Float(w1.anchors.count), w1.colorSaturationWeight)
                 ext.hdr10pWin1Anchors = packAnchors(w1.anchors)
             }
-            if hdr.windows.count > 2 {
-                let w2 = hdr.windows[2]
+            if let w2 {
                 ext.hdr10pWin2Bounds = w2.bounds
                 ext.hdr10pWin2Knee = SIMD4(Float(w2.kneeX), Float(w2.kneeY), Float(w2.anchors.count), w2.colorSaturationWeight)
                 ext.hdr10pWin2Anchors = packAnchors(w2.anchors)
             }
         }
         var elTextures: [MTLTexture] = [textures[0], textures[min(1, textures.count - 1)]]
-        if reconstructDovi, doviBytes != nil, settings.dolbyVisionFEL, let elPB = frame.elPixelBuffer,
+        if reconstructDovi, doviBytes != nil, settings.dolbyVisionFEL,
+           let nlq = doviMeta?.nlq, nlq.enabled,
+           let elPB = frame.elPixelBuffer,
            let (elTex, elKeep, elBits, elMsb, _) = hwTextures(elPB), elTex.count >= 2 {
             let elScale: Float = elBits > 8
                 ? Float(elMsb ? 65535.0 / Double(((1 << elBits) - 1) << (16 - elBits)) : 65535.0 / Double((1 << elBits) - 1))
                 : 1.0
-            ext.elParams = SIMD4(1.0, elScale, 0, 0)
-            if let nlq = doviMeta?.nlq {
-                ext.nlqOffset = SIMD4(nlq.offset, 0)
-                ext.nlqVdrInMax = SIMD4(nlq.vdrInMax, 0)
-                ext.nlqDzSlope = SIMD4(nlq.linearDeadzoneSlope, 0)
-                ext.nlqDzThresh = SIMD4(nlq.linearDeadzoneThreshold, 0)
-            } else {
-                ext.nlqOffset = SIMD4(0.5, 0.5, 0.5, 0)
-                ext.nlqVdrInMax = SIMD4(1.0, 1.0, 1.0, 0)
-            }
+            let elMax = Float((1 << max(8, nlq.elBitDepth)) - 1)
+            ext.elParams = SIMD4(1.0, elScale, elMax, 0)
+            ext.nlqOffset = SIMD4(nlq.offsetCode, 0)
+            ext.nlqVdrInMax = SIMD4(nlq.vdrInMax, 0)
+            ext.nlqDzSlope = SIMD4(nlq.linearDeadzoneSlope, 0)
+            ext.nlqDzThresh = SIMD4(nlq.linearDeadzoneThreshold, 0)
             elTextures = [elTex[0], elTex[1]]
             keep.append(contentsOf: elKeep)
         }
         if reconstructDovi, doviBytes != nil, settings.dolbyVisionTrims,
            let trims = doviMeta?.trims, !trims.isEmpty,
-           let trim = DoviTrimPass.interpolated(from: trims, targetPeakNits: dstPeak) {
+           let trim = DoviTrimPass.interpolated(from: trims, targetPeakNits: dstPeak),
+           !trim.isNeutral {
             ext.trim0 = SIMD4(1.0, trim.slope, trim.offset, trim.power)
             ext.trim1 = SIMD4(trim.chromaWeight, trim.saturationGain, trim.msWeight, trim.midContrast)
             ext.trim2 = SIMD4(trim.clipTrim, 0, 0, 0)

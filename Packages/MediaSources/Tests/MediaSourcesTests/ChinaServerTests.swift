@@ -181,4 +181,153 @@ struct ChinaServerTests {
         #expect(try keys.session(for: sourceID)?.token == "zs-tok-456")
         #expect(events.get() == ["login", "progress", "watched"])
     }
+
+    @Test func shortPageContinuationAndMalformedRejection() async throws {
+        let keys = KeychainStore(service: "test.freefuse.nas.paging.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        let fnosSession = ChinaServerStub.session { req in
+            let path = req.url!.path
+            if path == "/v/api/v1/item/list" {
+                let bodyData: Data? = req.httpBody ?? req.httpBodyStream.map { stream in
+                    stream.open(); defer { stream.close() }
+                    var data = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let n = stream.read(&buf, maxLength: buf.count)
+                        if n <= 0 { break }
+                        data.append(buf, count: n)
+                    }
+                    return data
+                }
+                let body = bodyData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                let page = body["page"] as? Int ?? 1
+                switch page {
+                case 1:
+                    // Server caps page size to 2 even when limit=10; total=5 means more remain.
+                    return (200, #"{"code":0,"data":{"total":5,"list":[{"guid":"m1","title":"Movie 1","type":"movie"},{"guid":"m2","title":"Movie 2","type":"movie"}]}}"#)
+                case 2:
+                    return (200, #"{"code":0,"data":{"total":5,"list":[{"guid":"m3","title":"Movie 3","type":"movie"},{"guid":"m4","title":"Movie 4","type":"movie"}]}}"#)
+                default:
+                    return (200, #"{"code":0,"data":{"total":5,"list":[{"guid":"m5","title":"Movie 5","type":"movie"}]}}"#)
+                }
+            }
+            return (404, "{}")
+        }
+        let fnos = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", keychain: keys, session: fnosSession)
+        let lib = ServerLibraryInfo(id: "lib1", name: "Movies", kind: .movies)
+
+        var collected: [ServerItem] = []
+        var offset = 0
+        while true {
+            let page = try await fnos.itemsPage(in: lib, offset: offset, limit: 10)
+            collected += page.items
+            if page.isComplete { break }
+            offset = try #require(page.nextOffset)
+        }
+        fnosSession.invalidateAndCancel()
+        #expect(collected.map(\.id) == ["m1", "m2", "m3", "m4", "m5"])
+
+        // Unknown envelope must throw decoding error instead of returning [].
+        let badEnvelopeSession = ChinaServerStub.session { _ in (200, #"{"code":0,"data":{"unexpected":true}}"#) }
+        let fnosBadEnv = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", session: badEnvelopeSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await fnosBadEnv.itemsPage(in: lib, offset: 0, limit: 10) }
+        badEnvelopeSession.invalidateAndCancel()
+
+        // Non-empty array with malformed row must throw instead of silently dropping rows.
+        let badRowSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"list":[{"id":"ok","title":"Valid"},{"broken":true}]}}"#)
+        }
+        let zspaceBadRow = ZSpaceClient(serverURL: URL(string: "http://zspace.local:5055")!, username: "u", accessToken: "t", session: badRowSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await zspaceBadRow.itemsPage(in: lib, offset: 0, limit: 10) }
+        badRowSession.invalidateAndCancel()
+    }
+
+    @Test func concurrent401AndBusinessAuthCoalescesLogin() async throws {
+        let keys = KeychainStore(service: "test.freefuse.nas.coalesce.\(UUID())")
+        defer { try? keys.deleteEverything() }
+        let loginCalls = Locked(0)
+
+        let session = ChinaServerStub.session { req in
+            let path = req.url!.path
+            if path == "/v/api/v1/login" {
+                let n = loginCalls.update { $0 += 1; return $0 }
+                return (200, #"{"code":0,"data":{"token":"fresh-tok-\#(n)","uid":"u1"}}"#)
+            }
+            if path == "/v/api/v1/mediadb/list" {
+                let auth = req.value(forHTTPHeaderField: "Authorization")
+                if auth == "stale-tok" {
+                    return (401, #"{"code":401}"#)
+                }
+                if auth == "biz-stale" {
+                    // HTTP 200 with business auth error code 401.
+                    return (200, #"{"code":401,"msg":"token expired"}"#)
+                }
+                return (200, #"{"code":0,"data":[{"guid":"lib1","name":"Movies","type":"movies"}]}"#)
+            }
+            return (404, "{}")
+        }
+        defer { session.invalidateAndCancel() }
+
+        let client = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", password: "pw", accessToken: "stale-tok", keychain: keys, session: session)
+        try await withThrowingTaskGroup(of: [ServerLibraryInfo].self) { group in
+            for _ in 0..<5 {
+                group.addTask { try await client.libraries() }
+            }
+            for try await libs in group {
+                #expect(libs.count == 1)
+            }
+        }
+        #expect(loginCalls.get() == 1)
+
+        // HTTP 200 business-auth error code also retries once and succeeds.
+        let bizClient = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", password: "pw", accessToken: "biz-stale", keychain: keys, session: session)
+        let libs = try await bizClient.libraries()
+        #expect(libs.count == 1)
+        #expect(loginCalls.get() == 2)
+    }
+
+    @Test func missingPlayURLThrowsAndM3U8RoutesToHLS() async throws {
+        let missingSession = ChinaServerStub.session { _ in (200, #"{"code":0,"data":{}}"#) }
+        let fnosMissing = FnOSClient(serverURL: URL(string: "http://nas.local:5666")!, username: "u", accessToken: "t", session: missingSession)
+        let item = ServerItem(id: "m1", kind: .movie, title: "Test")
+        await #expect(throws: MediaSourceError.self) { _ = try await fnosMissing.playable(for: item, version: nil) }
+        missingSession.invalidateAndCancel()
+
+        let hlsSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"url":"/zspace/api/movie/hls/master.m3u8"}}"#)
+        }
+        let zspace = ZSpaceClient(serverURL: URL(string: "http://zspace.local:5055")!, username: "u", accessToken: "t", session: hlsSession)
+        let playbackSession = try await zspace.negotiatePlayback(for: item, version: nil, options: .init())
+        hlsSession.invalidateAndCancel()
+        #expect(playbackSession.streamKind == .hls)
+        #expect(playbackSession.requiresReopenForSeek)
+        #expect(playbackSession.playable.linkRefresher != nil)
+    }
+
+    @Test func sourceRegistrySanitizesURLsAndClearsSessionOnOriginChange() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "test.freefuse.nas.reg.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let badQuery = SourceConfiguration.fnos(URL(string: "https://nas.local:5666/?foo=bar")!, username: "alice")
+        await #expect(throws: MediaSourceError.self) { try await registry.add(badQuery, password: "pw") }
+        let badFrag = SourceConfiguration.zspace(URL(string: "https://zspace.local:5055/#frag")!, username: "bob")
+        await #expect(throws: MediaSourceError.self) { try await registry.add(badFrag, password: "pw") }
+
+        // Public plaintext HTTP rejected by client validation.
+        let publicHTTP = FnOSClient(serverURL: URL(string: "http://public.example.com:5666")!, username: "alice", password: "pw")
+        await #expect(throws: MediaSourceError.self) { try await publicHTTP.authenticate() }
+
+        // Origin change clears old Keychain .session.
+        var cfg = SourceConfiguration.fnos(URL(string: "https://nas.local:5666")!, username: "alice")
+        try await registry.add(cfg, password: "pw")
+        try keys.setSession(KeychainStore.ServerSession(token: "old-session", userID: "u1"), for: cfg.id)
+        #expect(try keys.session(for: cfg.id)?.token == "old-session")
+
+        cfg.url = URL(string: "https://nas.local:5667")!
+        try await registry.update(cfg)
+        #expect(try keys.session(for: cfg.id) == nil)
+    }
 }
