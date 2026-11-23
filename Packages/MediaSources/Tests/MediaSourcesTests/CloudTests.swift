@@ -83,7 +83,7 @@ struct CloudTests {
                 if path.hasSuffix("download_info") { return (200, #"{"code":0,"data":{"downloadUrl":"https://cdn.example/video"}}"#) }
                 return (200, #"{"code":0,"data":{"fileList":[{"fileId":9,"filename":"video.mkv","type":0,"size":42}],"lastFileId":-1}}"#)
             case .quark:
-                #expect(req.value(forHTTPHeaderField: "Cookie") == "access")
+                #expect(req.value(forHTTPHeaderField: "Cookie") == "__pus=access; _ga=tracker")
                 if path.hasSuffix("file/download") { return (200, #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn/video"}]}"#) }
                 return (200, #"{"status":200,"code":0,"data":{"list":[{"fid":"f","file_name":"video.mkv","dir":false,"size":42}]},"metadata":{"_total":1}}"#)
             case .tianyi189:
@@ -94,7 +94,7 @@ struct CloudTests {
             }
         }
         defer { session.invalidateAndCancel() }
-        let a = auth(p, session: session)
+        let a = auth(p, session: session, token: p == .quark ? OAuthToken(accessToken: "__pus=access; _ga=tracker", refreshToken: "refresh") : nil)
         let api = try CloudDrives.make(p, auth: a, token: await a.token, credential: a.credential, session: session)
         let page = try await api.list(folder: nil, marker: nil)
         let file = try #require(page.items.first { !$0.isFolder })
@@ -103,7 +103,7 @@ struct CloudTests {
         #expect(link.url.scheme == "https")
         if p == .googleDrive || p == .box { #expect(link.headers["Authorization"] == "Bearer access") }
         if p == .quark {
-            #expect(link.headers["Cookie"] == "access")
+            #expect(link.headers["Cookie"] == "__pus=access")
             #expect(link.headers["Referer"] == "https://pan.quark.cn/")
             #expect(link.headers["User-Agent"]?.isEmpty == false)
         }
@@ -446,7 +446,7 @@ struct CloudTests {
             _ = try CloudOAuth.authorizationRequest(.quark, credential: CloudAppCredential(clientID: ""))
         }
 
-        let cookie = "secret-session-cookie=xyz"
+        let cookie = "__pus=secret-session-cookie; _ga=tracking-value"
         let token = try CloudOAuth.cookieToken(cookie)
         let quarkCfg = SourceConfiguration.cloud(.quark)
         let tianyiCfg = SourceConfiguration.cloud(.tianyi189)
@@ -497,7 +497,7 @@ struct CloudTests {
         let qEntries = try await quarkSource.list(path: "/")
         let qFile = try #require(qEntries.first)
         let qPlay = try await quarkSource.playable(for: qFile)
-        #expect(qPlay.headers["Cookie"] == cookie && qPlay.headers["Referer"] == "https://pan.quark.cn/")
+        #expect(qPlay.headers["Cookie"] == "__pus=secret-session-cookie" && qPlay.headers["Referer"] == "https://pan.quark.cn/")
         let qRenamed = try await quarkSource.rename(qFile, to: "renamed.mkv")
         try await quarkSource.delete(qRenamed)
 
@@ -517,7 +517,7 @@ struct CloudTests {
     @Test func quarkCookieOriginPolicyAndRedirectStripping() async throws {
         let keys = KeychainStore(service: "test.freefuse.quark.cookie.\(UUID())")
         defer { try? keys.deleteEverything() }
-        let cookie = "secret=cookie-value"
+        let cookie = "__pus=cookie-value; __puus=puus-value; _ga=tracker"
         let cfg = SourceConfiguration.cloud(.quark)
         try CloudOAuth.cookieToken(cookie).save(source: cfg.id, keychain: keys)
 
@@ -606,7 +606,7 @@ struct CloudTests {
         let requests = RedirectStub.seenRequests.get()
         #expect(requests.contains("dl-pc.quark.cn/sub.srt"))
         #expect(requests.contains("thirdparty-cdn.example/sub.srt"))
-        #expect(seen["dl-pc.quark.cn/sub.srt"] == cookie)
+        #expect(seen["dl-pc.quark.cn/sub.srt"] == "__pus=cookie-value; __puus=puus-value")
         #expect(seen["thirdparty-cdn.example/sub.srt"] == nil)
     }
 
@@ -898,5 +898,109 @@ struct CloudTests {
         let t8 = Tianyi189API(auth: auth(.tianyi189, session: invalidCountSession), session: invalidCountSession)
         await #expect(throws: MediaSourceError.self) { _ = try await t8.list(folder: nil, marker: nil) }
         invalidCountSession.invalidateAndCancel()
+    }
+
+    @Test func quarkStrictHostCanonicalizationAndMinimalDownloadCookie() async throws {
+        // Trailing/leading dots and whitespace in host are strictly rejected (no dot trimming).
+        #expect(!QuarkAPI.isAuthorizedDownloadHost("dl-pc.quark.cn."))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost(".dl-pc.quark.cn"))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost(" dl-pc.quark.cn"))
+        #expect(!QuarkAPI.isAuthorizedDownloadHost("dl-pc.quark.cn "))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://dl-pc.quark.cn./movie.mkv")!))
+        #expect(!QuarkAPI.isAuthorizedDownloadOrigin(URL(string: "https://.dl-pc.quark.cn/movie.mkv")!))
+
+        // Full cookie: extracts only essential Quark auth keys and drops tracking/unrelated keys.
+        let fullRaw = "_ga=GA1.2.1; __pus=pus1; cna=track1; __puus=puus2; __kps=kps3; isg=track2; __kp=kp4; __uid=uid5; b-user-id=b6; tfstk=track3"
+        #expect(QuarkAPI.minimalDownloadCookie(from: fullRaw) == "__pus=pus1; __puus=puus2; __kps=kps3; __kp=kp4; __uid=uid5; b-user-id=b6")
+
+        // Partial user-entered cookie (1-2 whitelisted keys + tracking keys): keeps only whitelisted keys.
+        let partialRaw = "tracker=xyz; __pus=only-pus; __puus=only-puus; other=abc"
+        #expect(QuarkAPI.minimalDownloadCookie(from: partialRaw) == "__pus=only-pus; __puus=only-puus")
+
+        // No known Quark auth keys at all: returns empty string and omits Cookie header on download link.
+        #expect(QuarkAPI.minimalDownloadCookie(from: "_ga=123; sid=unknown; tracker=abc") == "")
+        #expect(QuarkAPI.minimalDownloadCookie(from: "access") == "")
+
+        let dlSession = CloudStub.session { _ in
+            (200, #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn/movie.mkv"}]}"#)
+        }
+        defer { dlSession.invalidateAndCancel() }
+        let noAuthKeyAuth = auth(.quark, session: dlSession, token: OAuthToken(accessToken: "_ga=123; sid=unknown"))
+        let noAuthKeyAPI = QuarkAPI(auth: noAuthKeyAuth, session: dlSession)
+        let noCookieLink = try await noAuthKeyAPI.link(for: CloudItem(id: "f1", name: "movie.mkv", isFolder: false))
+        #expect(noCookieLink.headers["Cookie"] == nil)
+
+        let trailingDotSession = CloudStub.session { _ in
+            (200, #"{"status":200,"code":0,"data":[{"download_url":"https://dl-pc.quark.cn./movie.mkv"}]}"#)
+        }
+        defer { trailingDotSession.invalidateAndCancel() }
+        let dotAuth = auth(.quark, session: trailingDotSession, token: OAuthToken(accessToken: "__pus=pus1"))
+        let dotAPI = QuarkAPI(auth: dotAuth, session: trailingDotSession)
+        let dotLink = try await dotAPI.link(for: CloudItem(id: "f1", name: "movie.mkv", isFolder: false))
+        #expect(dotLink.headers["Cookie"] == nil)
+    }
+
+    @Test func cloudJSONRejectsCFBooleanAndFractionalDecimalsAndTianyiDeduplicatesUniqueIDs() async throws {
+        // CFBoolean & fractional decimals must be rejected by CloudJSON.number / CloudJSON.integer.
+        let jsonObj = try #require(JSONSerialization.jsonObject(with: Data(#"{"boolTrue":true,"boolFalse":false,"frac":1.5,"negFrac":-2.3,"exactInt":42,"strInt":"99","strFrac":"1.5","strBool":"true"}"#.utf8)) as? [String: Any])
+        #expect(CloudJSON.number(jsonObj["boolTrue"]) == nil)
+        #expect(CloudJSON.number(jsonObj["boolFalse"]) == nil)
+        #expect(CloudJSON.integer(jsonObj["boolTrue"]) == nil)
+        #expect(CloudJSON.integer(jsonObj["boolFalse"]) == nil)
+        #expect(CloudJSON.number(jsonObj["frac"]) == nil)
+        #expect(CloudJSON.number(jsonObj["negFrac"]) == nil)
+        #expect(CloudJSON.integer(jsonObj["frac"]) == nil)
+        #expect(CloudJSON.number(jsonObj["exactInt"]) == 42)
+        #expect(CloudJSON.integer(jsonObj["exactInt"]) == 42)
+        #expect(CloudJSON.number(jsonObj["strInt"]) == 99)
+        #expect(CloudJSON.number(jsonObj["strFrac"]) == nil)
+        #expect(CloudJSON.number(jsonObj["strBool"]) == nil)
+
+        // Tianyi rejects boolean or fractional count in listFiles.action.
+        let boolCountSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":true,"folderList":[],"fileList":[]}}"#)
+        }
+        let tBool = Tianyi189API(auth: auth(.tianyi189, session: boolCountSession), session: boolCountSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await tBool.list(folder: nil, marker: nil) }
+        boolCountSession.invalidateAndCancel()
+
+        let fracCountSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":2.5,"folderList":[],"fileList":[{"id":"1","name":"a.mkv","size":10},{"id":"2","name":"b.mkv","size":20}]}}"#)
+        }
+        let tFrac = Tianyi189API(auth: auth(.tianyi189, session: fracCountSession), session: fracCountSession)
+        await #expect(throws: MediaSourceError.self) { _ = try await tFrac.list(folder: nil, marker: nil) }
+        fracCountSession.invalidateAndCancel()
+
+        // Tianyi list() accumulates by unique ID across pages: overlapping page 2 must not terminate early.
+        let overlapSession = CloudStub.session { req in
+            let page = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "pageNum" }?.value
+            switch page {
+            case "1":
+                return (200, #"{"res_code":0,"fileListAO":{"count":4,"folderList":[],"fileList":[{"id":"1","name":"a.mkv","size":10},{"id":"2","name":"b.mkv","size":20}]}}"#)
+            case "2":
+                // Repeats id=2 alongside new id=3 -> only 3 unique items so far (< 4), must continue!
+                return (200, #"{"res_code":0,"fileListAO":{"count":4,"folderList":[],"fileList":[{"id":"2","name":"b.mkv","size":20},{"id":"3","name":"c.mkv","size":30}]}}"#)
+            default:
+                return (200, #"{"res_code":0,"fileListAO":{"count":4,"folderList":[],"fileList":[{"id":"4","name":"d.mkv","size":40}]}}"#)
+            }
+        }
+        let tOverlap = Tianyi189API(auth: auth(.tianyi189, session: overlapSession), session: overlapSession)
+        let op1 = try await tOverlap.list(folder: nil, marker: nil)
+        #expect(op1.items.map(\.id) == ["1", "2"] && op1.next != nil)
+        let op2 = try await tOverlap.list(folder: nil, marker: op1.next)
+        #expect(op2.items.map(\.id) == ["3"] && op2.next != nil)
+        let op3 = try await tOverlap.list(folder: nil, marker: op2.next)
+        #expect(op3.items.map(\.id) == ["4"] && op3.next == nil)
+        overlapSession.invalidateAndCancel()
+
+        // Pure duplicate page before total throws instead of silently stopping or looping.
+        let stuckDupSession = CloudStub.session { _ in
+            (200, #"{"res_code":0,"fileListAO":{"count":4,"folderList":[],"fileList":[{"id":"1","name":"a.mkv","size":10},{"id":"2","name":"b.mkv","size":20}]}}"#)
+        }
+        let tStuck = Tianyi189API(auth: auth(.tianyi189, session: stuckDupSession), session: stuckDupSession)
+        let sp1 = try await tStuck.list(folder: nil, marker: nil)
+        #expect(sp1.next != nil)
+        await #expect(throws: MediaSourceError.self) { _ = try await tStuck.list(folder: nil, marker: sp1.next) }
+        stuckDupSession.invalidateAndCancel()
     }
 }

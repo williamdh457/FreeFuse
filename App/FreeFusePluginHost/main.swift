@@ -52,9 +52,18 @@ private final class PluginHostProcess: @unchecked Sendable {
         capacity: PluginIPCLimits.preferenceIPCMaxBurst,
         refillPerSecond: PluginIPCLimits.preferenceIPCRefillPerSecond
     )
+    private var menuBucket = PluginIPCTokenBucket(
+        capacity: PluginIPCLimits.menuIPCMaxBurst,
+        refillPerSecond: PluginIPCLimits.menuIPCRefillPerSecond
+    )
     private var lastControlThrottleNoticeNs: UInt64 = 0
     private var lastLogThrottleNoticeNs: UInt64 = 0
     private var lastPreferenceThrottleNoticeNs: UInt64 = 0
+    private var lastMenuThrottleNoticeNs: UInt64 = 0
+    private var lastSentMenuItems: [PluginIPCMenuItem]?
+
+    // 仅在 jsQueue 上访问：短时间重复 menuUpdated 合并定时器
+    private var pendingMenuUpdateWork: DispatchWorkItem?
 
     private var httpClient: PinnedHTTPSClient?
     private var sigtermSource: DispatchSourceSignal?
@@ -125,23 +134,30 @@ private final class PluginHostProcess: @unchecked Sendable {
     // MARK: - Resource Limits
 
     private func applyResourceLimits() {
-        // 禁止写文件与 core dump
-        applySingleLimit(RLIMIT_FSIZE, name: "RLIMIT_FSIZE", limit: rlimit(rlim_cur: 0, rlim_max: 0))
-        applySingleLimit(RLIMIT_CORE, name: "RLIMIT_CORE", limit: rlimit(rlim_cur: 0, rlim_max: 0))
+        // 禁止写文件与 core dump（RLIMIT_FSIZE 为强制沙盒底线，失败直接报错并以非 0 退出）
+        applySingleLimit(RLIMIT_FSIZE, name: "RLIMIT_FSIZE", limit: rlimit(rlim_cur: 0, rlim_max: 0), required: true)
+        applySingleLimit(RLIMIT_CORE, name: "RLIMIT_CORE", limit: rlimit(rlim_cur: 0, rlim_max: 0), required: false)
 
-        // 限制文件描述符上限（保留 stdin/stdout/stderr + 少量 NWConnection socket）
-        applySingleLimit(RLIMIT_NOFILE, name: "RLIMIT_NOFILE", limit: rlimit(rlim_cur: 128, rlim_max: 128))
+        // 限制文件描述符上限（保留 stdin/stdout/stderr + 少量 NWConnection socket；失败直接报错并以非 0 退出）
+        applySingleLimit(RLIMIT_NOFILE, name: "RLIMIT_NOFILE", limit: rlimit(rlim_cur: 128, rlim_max: 128), required: true)
 
         // 限制单进程累计 CPU 时间上限（macOS 上 RLIMIT_RSS 等价于 RLIMIT_AS，XNU 因 JSC Gigacage 虚拟地址空间会返回 EINVAL）
-        applySingleLimit(RLIMIT_CPU, name: "RLIMIT_CPU", limit: rlimit(rlim_cur: 300, rlim_max: 300))
+        applySingleLimit(RLIMIT_CPU, name: "RLIMIT_CPU", limit: rlimit(rlim_cur: 300, rlim_max: 300), required: false)
     }
 
-    private func applySingleLimit(_ resource: Int32, name: String, limit: rlimit) {
+    private func applySingleLimit(_ resource: Int32, name: String, limit: rlimit, required: Bool) {
         var current = rlimit()
         var target = limit
         if getrlimit(resource, &current) == 0 {
             target.rlim_max = min(target.rlim_max, current.rlim_max)
             target.rlim_cur = min(target.rlim_cur, target.rlim_max)
+        } else if required {
+            let errCode = errno
+            let errText = String(cString: strerror(errCode))
+            let message = "getrlimit(\(name)) 失败：errno=\(errCode) (\(errText))，终止沙盒进程"
+            fputs("[FreeFusePluginHost] \(message)\n", stderr)
+            fflush(stderr)
+            Darwin._exit(71)
         }
         if setrlimit(resource, &target) != 0 {
             let errCode = errno
@@ -149,6 +165,9 @@ private final class PluginHostProcess: @unchecked Sendable {
             let message = "setrlimit(\(name)) 失败：errno=\(errCode) (\(errText))"
             fputs("[FreeFusePluginHost] \(message)\n", stderr)
             fflush(stderr)
+            if required {
+                Darwin._exit(71)
+            }
             send(.log(.init(level: "error", message: message)))
         }
     }
@@ -209,6 +228,9 @@ private final class PluginHostProcess: @unchecked Sendable {
 
         for timer in intervals.values { timer.cancel() }
         intervals.removeAll()
+
+        pendingMenuUpdateWork?.cancel()
+        pendingMenuUpdateWork = nil
 
         httpCallbacks.removeAll()
         httpClient?.cancelAll()
@@ -549,14 +571,14 @@ private final class PluginHostProcess: @unchecked Sendable {
             }
             self.menuCallbacks[scopedID] = callback
             self.registeredMenuItems.append(PluginIPCMenuItem(id: scopedID, pluginID: self.pluginID, title: title))
-            self.send(.menuUpdated(self.registeredMenuItems))
+            self.scheduleMenuUpdate()
         }
 
         let clearItems: @convention(block) () -> Void = { [weak self] in
             guard let self, !self.isShutDown, self.requirePermission("ui", action: "清空菜单项") else { return }
             self.menuCallbacks.removeAll()
             self.registeredMenuItems.removeAll()
-            self.send(.menuUpdated([]))
+            self.scheduleMenuUpdate()
         }
 
         obj.setObject(unsafeBitCast(addItem, to: AnyObject.self), forKeyedSubscript: "addItem" as NSString)
@@ -801,6 +823,20 @@ private final class PluginHostProcess: @unchecked Sendable {
         send(.log(.init(level: level, message: message)))
     }
 
+    private func scheduleMenuUpdate() {
+        guard !isShutDown else { return }
+        if pendingMenuUpdateWork != nil {
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            self.pendingMenuUpdateWork = nil
+            self.send(.menuUpdated(self.registeredMenuItems))
+        }
+        pendingMenuUpdateWork = work
+        jsQueue.asyncAfter(deadline: .now() + .milliseconds(PluginIPCLimits.menuUpdateCoalesceMs), execute: work)
+    }
+
     private func sendControl(_ action: PluginControlAction) {
         send(.control(.init(
             instanceID: instanceID,
@@ -841,7 +877,23 @@ private final class PluginHostProcess: @unchecked Sendable {
                 }
                 return
             }
-        case .initialized, .ack, .menuUpdated, .timerBusy, .timerIdle:
+        case .menuUpdated(let items):
+            if lastSentMenuItems == items {
+                return
+            }
+            guard menuBucket.consume(nowNs: now) else {
+                if lastMenuThrottleNoticeNs == 0 || now &- lastMenuThrottleNoticeNs >= PluginIPCLimits.ipcThrottleNoticeIntervalNs {
+                    lastMenuThrottleNoticeNs = now
+                    writeLocked(.log(.init(level: "warn", message: "菜单更新过快，Helper 端已限流丢弃多余请求")))
+                }
+                return
+            }
+            lastSentMenuItems = items
+        case .initialized(let payload):
+            if payload.ok {
+                lastSentMenuItems = payload.menuItems
+            }
+        case .ack, .timerBusy, .timerIdle:
             break
         }
 

@@ -100,6 +100,19 @@ public final class PlayerEngine: @unchecked Sendable {
     private let controlKey = DispatchSpecificKey<Bool>()
     private let stateLock = NSLock()
     private var _state: PlayerState = .idle
+    private var _renderEpoch: UInt64 = 0
+    /// Monotonically increases across open/close/seek/disc-program-switch so late GPU completion handlers cannot pollute a newer playback epoch.
+    public var renderEpoch: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _renderEpoch
+    }
+    private func advanceRenderEpoch(resetFEL: Bool = true) {
+        stateLock.lock()
+        _renderEpoch &+= 1
+        if resetFEL { _lastFrameFELApplied = false }
+        stateLock.unlock()
+    }
     private var _lastFrameFELApplied = false
     /// True only when the most recently rendered Metal frame actually completed P7 FEL EL decode + NLQ reconstruction.
     public var lastFrameFELApplied: Bool {
@@ -110,6 +123,13 @@ public final class PlayerEngine: @unchecked Sendable {
     public func setLastFrameFELApplied(_ applied: Bool) {
         stateLock.lock()
         _lastFrameFELApplied = applied
+        stateLock.unlock()
+    }
+    public func setLastFrameFELApplied(_ applied: Bool, forEpoch epoch: UInt64) {
+        stateLock.lock()
+        if _renderEpoch == epoch {
+            _lastFrameFELApplied = applied
+        }
         stateLock.unlock()
     }
     private var lastOpenRequest: OpenRequest?
@@ -171,6 +191,7 @@ public final class PlayerEngine: @unchecked Sendable {
 
     private func _open(_ req: OpenRequest) throws {
         close()
+        advanceRenderEpoch()
         lastOpenRequest = req
         decoderPreference = req.hardwareDecoding ? req.decoderPreference : .software; fallbackReason = nil
         compressedAudioRejected = false
@@ -181,15 +202,30 @@ public final class PlayerEngine: @unchecked Sendable {
         audioCapabilities = .current(); audioRouteReason = ""; videoRouteReason = ""
         setState(.opening)
         do {
-            let opts = req.options
-            let d = try Demuxer(url: req.url, options: opts)
+            let d: Demuxer
+            if req.options.discInteractiveMenus {
+                do {
+                    d = try Demuxer(url: req.url, options: req.options)
+                } catch let menuError {
+                    req.options.source?.cancel()
+                    var fallbackOpts = req.options
+                    fallbackOpts.discInteractiveMenus = false
+                    fallbackOpts.source = nil
+                    fallbackOpts.formatHint = nil
+                    fallbackReason = "disc-menu-open-fallback: \(menuError)"
+                    d = try Demuxer(url: req.url, options: fallbackOpts)
+                }
+            } else {
+                d = try Demuxer(url: req.url, options: req.options)
+            }
             demuxer = d; info = d.info
             let menu = d.discMenu
             lastDiscProgramGeneration = menu?.programGeneration ?? 0
             stateLock.lock(); _discMenu = menu; stateLock.unlock()
-            menu?.onProgramChange = { [weak self] action in
-                self?.control.async { [weak self] in
-                    self?.handleDiscProgramChange(action)
+            menu?.onProgramChange = { [weak self, weak menu] action in
+                self?.control.async { [weak self, weak menu] in
+                    guard let self, let menu else { return }
+                    self.handleDiscProgramChange(action, from: menu)
                 }
             }
             let ctx = d.ctx!
@@ -308,7 +344,7 @@ public final class PlayerEngine: @unchecked Sendable {
         clock.pause(); audioOutput?.flush(serial: 0)
         presenter.attach(nil)
         videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil; lastOpenRequest = nil
-        stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; _lastFrameFELApplied = false; stateLock.unlock()
+        stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; _renderEpoch &+= 1; _lastFrameFELApplied = false; stateLock.unlock()
         tracks = PlayerTracks()
         setState(.idle)
     }
@@ -348,6 +384,7 @@ public final class PlayerEngine: @unchecked Sendable {
     private func _seek(to t: Double, precise: Bool = true) {
         guard let d = demuxer else { return }
         let target = max(0, min(t, max(0, duration - 0.05)))
+        advanceRenderEpoch()
         seekGeneration += 1
         let gen = seekGeneration
         clock.pause()
@@ -604,13 +641,18 @@ public final class PlayerEngine: @unchecked Sendable {
         return nil
     }
 
-    private func handleDiscProgramChange(_ action: DiscNavigationAction) {
+    private func handleDiscProgramChange(_ action: DiscNavigationAction, from menu: DiscMenuController) {
+        guard let currentMenu = discMenu, currentMenu === menu else { return }
         switch action {
-        case .selectAudio(let rawIndex):
+        case .selectAudio(let rawIndex, let generation):
+            if generation < lastDiscProgramGeneration { return }
+            if let menu = discMenu, generation < menu.programGeneration { return }
             if let resolved = resolveDiscAudioStreamIndex(rawIndex) {
                 _selectAudio(resolved)
             }
-        case .selectSubtitle(let rawIndex):
+        case .selectSubtitle(let rawIndex, let generation):
+            if generation < lastDiscProgramGeneration { return }
+            if let menu = discMenu, generation < menu.programGeneration { return }
             guard let rawIndex, rawIndex != 0xfff else {
                 try? attachSubtitle(nil, refresh: true)
                 return
@@ -665,7 +707,7 @@ public final class PlayerEngine: @unchecked Sendable {
         // Release every owner of the old Demuxer so its AVIO is fully closed before mutating activeSource.
         videoDecoder = nil; audioDecoder = nil; demuxer = nil; info = nil
         tracks = PlayerTracks()
-        setLastFrameFELApplied(false)
+        advanceRenderEpoch()
         setState(.buffering)
 
         // Prepare the retained disc menu source AFTER stopping and releasing the old demuxer so
@@ -721,9 +763,10 @@ public final class PlayerEngine: @unchecked Sendable {
     ) throws {
         demuxer = d; info = d.info
         stateLock.lock(); _discMenu = activeMenu; stateLock.unlock()
-        activeMenu?.onProgramChange = { [weak self] action in
-            self?.control.async { [weak self] in
-                self?.handleDiscProgramChange(action)
+        activeMenu?.onProgramChange = { [weak self, weak activeMenu] action in
+            self?.control.async { [weak self, weak activeMenu] in
+                guard let self, let activeMenu else { return }
+                self.handleDiscProgramChange(action, from: activeMenu)
             }
         }
         let ctx = d.ctx!

@@ -150,11 +150,11 @@ public actor SourceRegistry {
         live.removeAll()
     }
 
-    private func save() throws {
+    private func save(_ list: [SourceConfiguration]? = nil) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         enc.dateEncodingStrategy = .iso8601
-        let data = try enc.encode(FileFormat(version: 1, sources: configurations))
+        let data = try enc.encode(FileFormat(version: 1, sources: list ?? configurations))
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: fileURL, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
@@ -233,15 +233,19 @@ public actor SourceRegistry {
     public func remove(id: UUID) async throws {
         if let smb = live[id] as? SMBSource { try? await smb.unmount() }
         let existingRev = configuration(id: id)?.configRevision ?? 0
-        let storedRev = (try? keychain.configRevision(for: id)) ?? 0
+        let storedRev = try keychain.configRevision(for: id) ?? 0
         let tombstoneRev = max(existingRev, storedRev) + 1
-        configurations.removeAll { $0.id == id }
-        live[id] = nil
+        // 1) Write incremented configRevision tombstone first to close any concurrent login writeback window.
+        try keychain.setConfigRevision(tombstoneRev, for: id)
+        // 2) Delete all secret Keychain items (.session, .password, .plexToken, .oauthToken, .cloudCredential).
         for key in KeychainStore.Key.allCases where key != .configRevision {
             try keychain.delete(key, for: id)
         }
-        try keychain.setConfigRevision(tombstoneRev, for: id)
-        try save()
+        // 3) Persist updated configurations before mutating in-memory state so a save failure leaves memory intact.
+        let updated = configurations.filter { $0.id != id }
+        try save(updated)
+        configurations = updated
+        live[id] = nil
     }
 
     public func move(fromOffsets: IndexSet, toOffset: Int) throws {

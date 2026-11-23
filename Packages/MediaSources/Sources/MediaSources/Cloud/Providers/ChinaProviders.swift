@@ -317,10 +317,23 @@ struct QuarkAPI: CloudDriveAPI {
         return CloudPage(items: items, next: hasMore ? "\(page + 1)" : nil)
     }
 
+    static let essentialDownloadCookieKeys: Set<String> = [
+        "__pus",
+        "__puus",
+        "__kps",
+        "__kp",
+        "__uid",
+        "b-user-id",
+    ]
+
     static func isAuthorizedDownloadHost(_ host: String) -> Bool {
-        let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        guard !normalized.isEmpty else { return false }
-        return authorizedDownloadHosts.contains(normalized)
+        guard !host.isEmpty,
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              host.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return false
+        }
+        return authorizedDownloadHosts.contains(host.lowercased())
     }
 
     static func isAuthorizedDownloadOrigin(_ url: URL) -> Bool {
@@ -329,6 +342,24 @@ struct QuarkAPI: CloudDriveAPI {
         guard url.user == nil, url.password == nil else { return false }
         guard let host = url.host else { return false }
         return isAuthorizedDownloadHost(host)
+    }
+
+    /// Extracts only the minimal Quark authentication cookie keys required for direct download,
+    /// stripping unrelated/tracking cookies. Returns an empty string if no known auth keys exist.
+    static func minimalDownloadCookie(from rawCookie: String) -> String {
+        var kept: [String] = []
+        var seenKeys = Set<String>()
+        for segment in rawCookie.split(separator: ";") {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !value.isEmpty else { continue }
+            let lower = key.lowercased()
+            guard essentialDownloadCookieKeys.contains(lower), seenKeys.insert(lower).inserted else { continue }
+            kept.append("\(key)=\(value)")
+        }
+        return kept.joined(separator: "; ")
     }
 
     func link(for file: CloudItem) async throws -> ResolvedLink {
@@ -341,7 +372,10 @@ struct QuarkAPI: CloudDriveAPI {
         }
         var headers = ["Referer": Self.referer, "User-Agent": Self.userAgent]
         if Self.isAuthorizedDownloadOrigin(dlink) {
-            headers["Cookie"] = try await auth.accessToken()
+            let minimal = Self.minimalDownloadCookie(from: try await auth.accessToken())
+            if !minimal.isEmpty {
+                headers["Cookie"] = minimal
+            }
         }
         return ResolvedLink(url: dlink, headers: headers, expires: Date().addingTimeInterval(3600))
     }
@@ -372,8 +406,35 @@ struct QuarkAPI: CloudDriveAPI {
 // MARK: - 天翼云盘 (cloud.189.cn; cookie session)
 
 struct Tianyi189API: CloudDriveAPI {
+    private final class PaginationState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seenByToken: [String: Set<String>] = [:]
+
+        func record(token: String, keys: [String]) -> (uniqueCount: Int, freshCount: Int, freshIndices: [Int]) {
+            lock.withLock {
+                if seenByToken.count > 64, seenByToken[token] == nil {
+                    seenByToken.removeAll()
+                }
+                var set = seenByToken[token] ?? []
+                let before = set.count
+                var freshIndices: [Int] = []
+                freshIndices.reserveCapacity(keys.count)
+                for (idx, key) in keys.enumerated() where set.insert(key).inserted {
+                    freshIndices.append(idx)
+                }
+                seenByToken[token] = set
+                return (set.count, set.count - before, freshIndices)
+            }
+        }
+
+        func clear(token: String) {
+            lock.withLock { _ = seenByToken.removeValue(forKey: token) }
+        }
+    }
+
     let provider = CloudProvider.tianyi189
     let http: CloudHTTP
+    private let pagination = PaginationState()
     static let base = "https://cloud.189.cn/api/open"
     static let referer = "https://cloud.189.cn/"
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -425,6 +486,13 @@ struct Tianyi189API: CloudDriveAPI {
         let parts = (marker ?? "1").split(separator: ":")
         let page = max(1, Int(parts.first ?? "1") ?? 1)
         let priorCount = parts.count > 1 ? max(0, Int(parts[1]) ?? 0) : (page - 1) * Self.pageSize
+        let sessionToken: String? = if marker == nil {
+            UUID().uuidString
+        } else if parts.count >= 3 {
+            String(parts[2])
+        } else {
+            nil
+        }
         let json = try await http.json("GET", url("\(Self.base)/file/listFiles.action"), query: [
             "folderId": folder?.id ?? "-11",
             "pageNum": "\(page)",
@@ -460,31 +528,70 @@ struct Tianyi189API: CloudDriveAPI {
             files.append(CloudItem(id: id, name: name, isFolder: false, size: J.number(e["size"]),
                                    modified: J.date(e["lastOpTime"] ?? e["createDate"])))
         }
-        let items = folders + files
-        let fetched = priorCount + items.count
+        let rawItems = folders + files
+        let keys = rawItems.map { "\($0.isFolder ? "d" : "f"):\($0.id)" }
+        let items: [CloudItem]
+        let fetched: Int
+        let freshCount: Int
+        if let sessionToken {
+            let rec = pagination.record(token: sessionToken, keys: keys)
+            items = rec.freshIndices.map { rawItems[$0] }
+            fetched = rec.uniqueCount
+            freshCount = rec.freshCount
+        } else {
+            var seenInPage = Set<String>()
+            var unique: [CloudItem] = []
+            unique.reserveCapacity(rawItems.count)
+            for (item, key) in zip(rawItems, keys) where seenInPage.insert(key).inserted {
+                unique.append(item)
+            }
+            items = unique
+            fetched = priorCount + unique.count
+            freshCount = unique.count
+        }
         let rawCount = data["count"]
         let total: Int?
         if let rawCount, !(rawCount is NSNull) {
-            guard let parsed = J.number(rawCount), parsed >= 0 else {
+            guard let parsed = J.integer(rawCount), parsed >= 0 else {
                 throw MediaSourceError.decoding("Tianyi189 count invalid")
             }
-            total = Int(parsed)
+            total = parsed
         } else {
             total = nil
         }
         let hasMore: Bool
         if let total, total > 0 {
-            if fetched < total && items.isEmpty {
-                throw MediaSourceError.decoding("Tianyi189 empty page before total")
+            if fetched < total && (rawItems.isEmpty || freshCount == 0) {
+                if let sessionToken { pagination.clear(token: sessionToken) }
+                throw MediaSourceError.decoding("Tianyi189 empty or duplicate page before total")
             }
             hasMore = fetched < total
-        } else if total == 0, items.isEmpty {
+        } else if total == 0, rawItems.isEmpty {
             hasMore = false
         } else {
             // Missing count (or count == 0 with non-empty rows): never infer last page from a non-empty short page.
-            hasMore = !items.isEmpty
+            if rawItems.isEmpty {
+                hasMore = false
+            } else if freshCount == 0 {
+                if let sessionToken { pagination.clear(token: sessionToken) }
+                throw MediaSourceError.decoding("Tianyi189 duplicate page without progress")
+            } else {
+                hasMore = true
+            }
         }
-        return CloudPage(items: items, next: hasMore ? "\(page + 1):\(fetched)" : nil)
+        if !hasMore, let sessionToken {
+            pagination.clear(token: sessionToken)
+        }
+        let nextMarker: String? = if hasMore {
+            if let sessionToken {
+                "\(page + 1):\(fetched):\(sessionToken)"
+            } else {
+                "\(page + 1):\(fetched)"
+            }
+        } else {
+            nil
+        }
+        return CloudPage(items: items, next: nextMarker)
     }
 
     func link(for file: CloudItem) async throws -> ResolvedLink {

@@ -19,16 +19,17 @@ public enum DiscMenuKey: Sendable, Equatable {
 /// High-level navigation or stream selection event emitted by an interactive disc menu engine.
 public enum DiscNavigationAction: Sendable, Equatable {
     case programChanged(generation: UInt64)
-    case selectAudio(Int)
-    case selectSubtitle(Int?)
+    case selectAudio(Int, generation: UInt64 = 0)
+    case selectSubtitle(Int?, generation: UInt64 = 0)
     case jumpTitle(Int, generation: UInt64)
 
     public var programGeneration: UInt64? {
         switch self {
-        case .programChanged(let generation), .jumpTitle(_, let generation):
+        case .programChanged(let generation),
+             .jumpTitle(_, let generation),
+             .selectAudio(_, let generation),
+             .selectSubtitle(_, let generation):
             return generation
-        case .selectAudio, .selectSubtitle:
-            return nil
         }
     }
 }
@@ -138,6 +139,7 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
     private var textureRing: [TextureSlot] = Array(repeating: TextureSlot(), count: 3)
     private(set) var ringIndex: Int = 0
     private(set) var uploadedVersion: UInt64 = 0
+    public private(set) var lastPresentedVersion: UInt64 = 0
     private let slotSemaphore = DispatchSemaphore(value: 3)
     private let slotLock = NSLock()
     private var inFlightCounts: [Int] = [0, 0, 0]
@@ -273,6 +275,7 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
                 ringIndex = 0
                 uploadedVersion = 0
             }
+            lastPresentedVersion = ver
             return
         }
 
@@ -310,6 +313,7 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
                         )
                     }
                     uploadedVersion = ver
+                    lastPresentedVersion = ver
                 }
             } else {
                 // All 3 ring slots are still in flight on GPU: skip this upload without mutating
@@ -320,6 +324,8 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
                 }
                 skippedUploadCount += 1
             }
+        } else {
+            lastPresentedVersion = ver
         }
 
         let slotIdx = ringIndex

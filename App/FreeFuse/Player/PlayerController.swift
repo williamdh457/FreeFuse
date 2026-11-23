@@ -254,8 +254,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         container.layer?.backgroundColor = NSColor.black.cgColor
         videoView.autoresizingMask = [.width, .height]
         container.addSubview(videoView)
-        videoView.onPostProcessActiveChange = { [weak self] active in
-            self?.engine?.setPostProcessActive(active)
+        videoView.onPostProcessActiveChange = { [weak self] _ in
+            self?.syncPostProcessActive()
         }
         videoView.onCustomShaderStateChange = { [weak self] err in
             self?.customShaderError = err
@@ -507,6 +507,14 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         PlayerController.saveDockAnchor(dockAnchor)
     }
 
+    private var needsMetalPostProcessing: Bool {
+        upscale != .off || ambient != .off || postProcess.isActive
+    }
+
+    private func syncPostProcessActive(to targetEngine: PlayerEngine? = nil) {
+        (targetEngine ?? engine)?.setPostProcessActive(needsMetalPostProcessing)
+    }
+
     private func configureEngine(_ e: PlayerEngine) {
         var rs = prefs.renderSettings
         rs.userRotation = userRotation
@@ -532,10 +540,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         e.danmakuSettings = prefs.danmakuSettings
         e.danmakuOverlay.visible = danmakuVisible
         videoView.postProcess = postProcess
-        e.setPostProcessActive(postProcess.isActive)
+        syncPostProcessActive(to: e)
     }
 
     private func afterStart(_ s: any PlaybackDriver) async {
+        let capturedEpoch = playbackEpoch
+        let capturedToken = openToken
         let e = s.engine
         e.videoDecoder?.deinterlaceMode = deinterlace
         mediaInfo = e.info
@@ -544,13 +554,17 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         syncDiscOverlayTransform()
         isInDiscMenu = e.discMenu?.isInMenu ?? false
         isUsingSystemVideoLayer = (e.systemVideo != nil)
-        PluginManager.shared.registerSession(sessionID: sessionID, playbackEpoch: playbackEpoch, player: self)
+        PluginManager.shared.registerSession(sessionID: sessionID, playbackEpoch: capturedEpoch, player: self)
         PluginManager.shared.activePlayer = self
         let serverSegments = await s.mediaSegments()
+        guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
         skipCandidates = SkipCandidate.build(server: serverSegments, chapters: chapters)
-        playMethod = await s.playbackSnapshot().playMethod
+        let method = await s.playbackSnapshot().playMethod
+        guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
+        playMethod = method
         // Preview thumbnails from an independent demuxer (Infuse FCLivePreviewGenerator).
         let req = await s.currentPlayable.openRequest()
+        guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
         preview = PreviewGenerator(url: req.url, options: req.options)
         buildTrackLists()
         restoreViewMemory()
@@ -562,7 +576,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             }
         }
         autoSelectTracks()
-        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration], player: self)
+        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration], player: self, expectedEpoch: capturedEpoch)
         if MacPiPVideoController.isSupported { pip = MacPiPVideoController(owner: self) }
         updateSkipButton()
         hasPrevious = !history.isEmpty; hasNext = !queue.isEmpty
@@ -701,23 +715,29 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func tick() async {
         guard let s = session else { return }
+        let capturedEpoch = playbackEpoch
+        let capturedToken = openToken
         let e = s.engine
         if await s.isClosed {
             let final = await s.playbackSnapshot()
-            guard session === s else { return }
+            guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
             if let failure = final.failureMessage {
                 position = final.position; duration = final.duration
                 errorMessage = "播放失败：\(failure)"; isPlaying = false; isBuffering = false
                 return
             }
-            if !opening { await playbackEnded() }
+            if !opening { await playbackEnded(expectedEpoch: capturedEpoch) }
             return
         }
         let snap = await s.playbackSnapshot()
+        guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
         snapshot = snap
         if let output = externalOutput, let p = output.position {
             position = p; duration = snap.duration; isPlaying = output.isPlaying; isBuffering = output.isBuffering
-            if let id = output.externalPlaybackID { try? await s.updateExternalPlayback(id: id, position: p, duration: duration, paused: output.isPaused) }
+            if let id = output.externalPlaybackID {
+                try? await s.updateExternalPlayback(id: id, position: p, duration: duration, paused: output.isPaused)
+                guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
+            }
             updateSkipButton(); return
         }
         position = snap.position; duration = snap.duration
@@ -742,7 +762,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         let usingSystemLayer = (e.systemVideo != nil)
         if isUsingSystemVideoLayer != usingSystemLayer { isUsingSystemVideoLayer = usingSystemLayer }
         if tickCount % 5 == 0 {
-            PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration], player: self)
+            PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration], player: self, expectedEpoch: capturedEpoch)
         }
         pip?.invalidatePlaybackState()
     }
@@ -811,8 +831,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     func dismissUpNext() { dismissedUpNext = true; upNextTitle = nil; upNextCountdown = nil }
 
-    private func playbackEnded() async {
-        PluginManager.shared.emit("ended", player: self)
+    private func playbackEnded(expectedEpoch: UUID? = nil) async {
+        PluginManager.shared.emit("ended", player: self, expectedEpoch: expectedEpoch)
         if sleepTimer == .afterCurrent {
             sleepTimer = .off; sleepRemainingText = nil
             showToast("睡眠定时：本集结束，已暂停播放")
@@ -1183,8 +1203,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.verticalShift = clamped }
         }
     }
-    func setUpscale(_ u: UpscaleMode) { upscale = u; videoView.upscale = u }
-    func setAmbient(_ a: AmbientMode) { ambient = a; videoView.ambient = a }
+    func setUpscale(_ u: UpscaleMode) { upscale = u; videoView.upscale = u; syncPostProcessActive() }
+    func setAmbient(_ a: AmbientMode) { ambient = a; videoView.ambient = a; syncPostProcessActive() }
     func setDeinterlace(_ d: DeinterlaceMode) { deinterlace = d; engine?.videoDecoder?.deinterlaceMode = d }
 
     // MARK: - Anime4K / Post-Processing / Custom Metal Shaders
@@ -1193,6 +1213,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         postProcess.animeMode = mode
         var p = prefs; p.animeMode = mode.rawValue; prefs = p
         videoView.postProcess = postProcess
+        syncPostProcessActive()
         showOSD(symbol: "sparkles.tv", text: "二次元画质增强：\(mode.title)")
     }
 
@@ -1201,6 +1222,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         if let strength { postProcess.debandStrength = strength }
         var p = prefs; p.deband = enabled; p.debandStrength = Double(postProcess.debandStrength); prefs = p
         videoView.postProcess = postProcess
+        syncPostProcessActive()
     }
 
     func setSharpenCAS(_ enabled: Bool, strength: Float? = nil) {
@@ -1208,6 +1230,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         if let strength { postProcess.casStrength = strength }
         var p = prefs; p.sharpenCAS = enabled; p.casStrength = Double(postProcess.casStrength); prefs = p
         videoView.postProcess = postProcess
+        syncPostProcessActive()
     }
 
     func pickCustomShader() {
@@ -1220,6 +1243,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         postProcess.customShaderPath = url.path
         var p = prefs; p.customShaderPath = url.path; prefs = p
         videoView.postProcess = postProcess
+        syncPostProcessActive()
         showOSD(symbol: "wand.and.stars", text: "已挂载着色器：\(url.lastPathComponent)")
     }
 
@@ -1227,6 +1251,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         postProcess.customShaderPath = nil
         var p = prefs; p.customShaderPath = nil; prefs = p
         videoView.postProcess = postProcess
+        syncPostProcessActive()
         showOSD(symbol: "wand.and.stars", text: "已移除自定义着色器")
     }
 
@@ -1716,6 +1741,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         upscale = UpscaleMode(rawValue: p.upscale) ?? .auto; videoView.upscale = upscale
         ambient = AmbientMode(rawValue: p.ambient) ?? .off; videoView.ambient = ambient
         deinterlace = DeinterlaceMode(rawValue: p.deinterlace) ?? .bwdif
+        syncPostProcessActive()
         if let e = engine {
             e.setRenderSettings(p.renderSettings)
             e.setAudioOutputMode(AudioOutputMode(rawValue: p.audioOutputMode) ?? .automatic)

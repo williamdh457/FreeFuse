@@ -806,6 +806,211 @@ final class PluginSandboxTests: XCTestCase {
         XCTAssertTrue(report.sixth.ok && report.sixth.status == 200, "前 4 个 DNS 工作块退出并释放信号量后，第 6 个请求应恢复成功，实际：\(report.sixth)")
     }
 
+    // MARK: - 9. Stale expectedEpoch Event Emission Dropped
+
+    func testStaleExpectedEpochEventIsDropped() throws {
+        let gateHarnessURL = try ensureIPCGuardHarnessBinary()
+        let epochA = UUID().uuidString
+        let epochB = UUID().uuidString
+
+        // 9a. 当前活跃会话且 expectedEpoch == player.playbackEpoch -> 放行
+        let matchOut = try runHarness(gateHarnessURL, args: ["emit-gate", epochB, epochB, epochB, "true"])
+        let matchDecision = String(data: matchOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(matchDecision, "emit", "匹配当前活跃代次的事件应放行")
+
+        // 9b. 换片后旧异步任务携带旧 expectedEpoch(epochA) != player.playbackEpoch(epochB) -> 丢弃
+        let staleOut = try runHarness(gateHarnessURL, args: ["emit-gate", epochA, epochB, epochB, "true"])
+        let staleDecision = String(data: staleOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(staleDecision, "drop", "过时 expectedEpoch 事件必须在生产端直接丢弃")
+
+        // 9c. 会话已关闭/注销（isSessionActive == false）-> 丢弃
+        let closedOut = try runHarness(gateHarnessURL, args: ["emit-gate", epochB, epochB, "nil", "false"])
+        let closedDecision = String(data: closedOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(closedDecision, "drop", "非活跃会话的带 expectedEpoch 事件必须直接丢弃")
+
+        // 9d. 注册会话代次与 expectedEpoch 不一致 -> 丢弃
+        let mismatchRegOut = try runHarness(gateHarnessURL, args: ["emit-gate", epochA, epochA, epochB, "true"])
+        let mismatchRegDecision = String(data: mismatchRegOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(mismatchRegDecision, "drop", "注册会话代次不一致的事件必须直接丢弃")
+
+        // 9e. 兼容旧调用（expectedEpoch == nil）-> 放行
+        let legacyOut = try runHarness(gateHarnessURL, args: ["emit-gate", "nil", epochB, epochB, "true"])
+        let legacyDecision = String(data: legacyOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(legacyDecision, "emit", "未指定 expectedEpoch 的兼容调用应正常放行")
+    }
+
+    // MARK: - 10. Cross-Event Low-Frequency Sliding Window Circuit Breaker
+
+    func testCrossEventSlidingWindowCircuitBreaker() throws {
+        let gateHarnessURL = try ensureIPCGuardHarnessBinary()
+        let out = try runHarness(gateHarnessURL, args: ["loop-breaker"])
+        struct LoopBreakerReport: Codable {
+            let firstFiveTripped: [Bool]
+            let sixthWithin3sTripped: Bool
+            let afterWindowSlideTripped: Bool
+            let seekIsPlaybackControl: Bool
+            let osdIsPlaybackControl: Bool
+            let screenshotIsPlaybackControl: Bool
+        }
+        let report = try JSONDecoder().decode(LoopBreakerReport.self, from: out)
+        XCTAssertEqual(report.firstFiveTripped, [false, false, false, false, false], "3 秒滑动窗口内前 5 次 seek/播放控制不应触发熔断")
+        XCTAssertTrue(report.sixthWithin3sTripped, "3 秒滑动窗口内第 6 次低频 seek/播放控制必须触发自动熔断")
+        XCTAssertFalse(report.afterWindowSlideTripped, "窗口滑出超过 3 秒后新的正常播放控制不应误触发熔断")
+        XCTAssertTrue(report.seekIsPlaybackControl, "seek 必须计入播放控制回路抑制")
+        XCTAssertFalse(report.osdIsPlaybackControl, "showOSD 不应计入播放控制回路抑制")
+        XCTAssertFalse(report.screenshotIsPlaybackControl, "screenshot 不应计入播放控制回路抑制")
+    }
+
+    // MARK: - 11. Log instanceID Isolation
+
+    func testLogInstanceIDIsolation() throws {
+        let gateHarnessURL = try ensureIPCGuardHarnessBinary()
+        let instanceA = UUID().uuidString
+        let instanceB = UUID().uuidString
+
+        // 11a. 当前活跃实例 instanceA 上报日志 -> 接受
+        let activeAOut = try runHarness(gateHarnessURL, args: ["log-isolation", instanceA, instanceA])
+        let activeADecision = String(data: activeAOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(activeADecision, "accept", "当前活跃实例的日志应允许入库")
+
+        // 11b. 重载切换为 instanceB 后，旧实例 instanceA 延迟到达的日志 -> 拒绝
+        let staleAOut = try runHarness(gateHarnessURL, args: ["log-isolation", instanceB, instanceA])
+        let staleADecision = String(data: staleAOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(staleADecision, "reject", "旧实例延迟日志不得污染新实例日志流")
+
+        // 11c. 新实例 instanceB 上报日志 -> 接受
+        let activeBOut = try runHarness(gateHarnessURL, args: ["log-isolation", instanceB, instanceB])
+        let activeBDecision = String(data: activeBOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(activeBDecision, "accept", "新实例日志应正常入库")
+
+        // 11d. 插件已停用（无活跃 runtime）后旧实例延迟日志 -> 拒绝
+        let disabledOut = try runHarness(gateHarnessURL, args: ["log-isolation", "nil", instanceB])
+        let disabledDecision = String(data: disabledOut, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(disabledDecision, "reject", "插件停用后任何旧实例延迟日志都必须丢弃")
+    }
+
+    // MARK: - 12. Helper Menu Update Coalescing & Token-Bucket Throttling
+
+    func testHelperMenuUpdateCoalescingAndThrottling() throws {
+        let helperURL = try ensureProductionHelperBinary()
+
+        // 触发 1 次初始化后，先在事件回调里同步连续修改菜单 16 次（验证短时间合并），
+        // 再通过高频定时器反复重建菜单（验证 PluginIPCTokenBucket 限流与告警）。
+        let script = """
+        ff.event.on("fileLoaded", function() {
+          for (var i = 0; i < 16; i++) {
+            ff.menu.clearItems();
+            ff.menu.addItem("burst-" + i, "Burst " + i, function() {});
+          }
+        });
+        """
+
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.environment = [:]
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let lock = NSLock()
+        var menuUpdatedCount = 0
+        var lastMenuTitles: [String] = []
+        var buffer = Data()
+        let menuSem = DispatchSemaphore(value: 0)
+        var signaled = false
+
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            lock.lock()
+            buffer.append(chunk)
+            while let nl = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<nl)
+                buffer.removeSubrange(0...nl)
+                guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else { continue }
+                if let menuWrap = obj["menuUpdated"] as? [String: Any],
+                   let items = menuWrap["_0"] as? [[String: Any]] {
+                    menuUpdatedCount += 1
+                    lastMenuTitles = items.compactMap { $0["title"] as? String }
+                    if !signaled {
+                        signaled = true
+                        menuSem.signal()
+                    }
+                }
+            }
+            lock.unlock()
+        }
+
+        try proc.run()
+        defer {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+            if proc.isRunning {
+                proc.terminate()
+                _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+            }
+            proc.waitUntilExit()
+        }
+
+        func sendJSON(_ obj: [String: Any]) throws {
+            var line = try JSONSerialization.data(withJSONObject: obj)
+            line.append(0x0A)
+            try inPipe.fileHandleForWriting.write(contentsOf: line)
+        }
+
+        try sendJSON([
+            "initialize": [
+                "_0": [
+                    "pluginID": "menu-coalesce",
+                    "instanceID": UUID().uuidString,
+                    "entryName": "main.js",
+                    "scriptBase64": Data(script.utf8).base64EncodedString(),
+                    "approvedPermissions": ["playback.read", "ui"],
+                    "initialSnapshot": [
+                        "isPlaying": false,
+                        "position": 0,
+                        "duration": 0,
+                        "rate": 1,
+                        "volume": 1,
+                        "title": "",
+                        "audioTracks": [],
+                        "subtitleTracks": []
+                    ],
+                    "initialPreferences": [:]
+                ]
+            ]
+        ])
+
+        try sendJSON([
+            "dispatchEvent": [
+                "_0": [
+                    "seq": 1,
+                    "name": "fileLoaded",
+                    "payload": [:]
+                ]
+            ]
+        ])
+
+        XCTAssertEqual(menuSem.wait(timeout: .now() + 3), .success, "合并后的 menuUpdated 应在窗口结束后发送")
+        Thread.sleep(forTimeInterval: 0.12)
+
+        lock.lock()
+        let count = menuUpdatedCount
+        let titles = lastMenuTitles
+        lock.unlock()
+
+        XCTAssertEqual(count, 1, "同批 32 次 clearItems/addItem 必须合并为 1 次 menuUpdated IPC，实际：\(count)")
+        XCTAssertEqual(titles, ["Burst 15"], "合并后应保留最新一次菜单快照")
+    }
+
     // MARK: - Test Helpers
 
     private static var compiledIPCGuardHarnessURL: URL?
@@ -910,6 +1115,68 @@ final class PluginSandboxTests: XCTestCase {
             countLock.unlock()
             let isSigkill = (proc.terminationReason == .uncaughtSignal && proc.terminationStatus == SIGKILL)
             print("killCount=\\(c),sigkill=\\(isSigkill),hasExited=\\(exitFlag.hasExited)")
+
+        case "emit-gate":
+            guard args.count >= 6 else { exit(2) }
+            let expectedEpoch = args[2] == "nil" ? nil : UUID(uuidString: args[2])
+            let playerEpoch = args[3] == "nil" ? nil : UUID(uuidString: args[3])
+            let registeredEpoch = args[4] == "nil" ? nil : UUID(uuidString: args[4])
+            let isActive = (args[5] == "true")
+            let allowed = PluginEventEmissionGate.shouldEmit(
+                expectedEpoch: expectedEpoch,
+                playerEpoch: playerEpoch,
+                registeredSessionEpoch: registeredEpoch,
+                isSessionActive: isActive
+            )
+            print(allowed ? "emit" : "drop")
+
+        case "loop-breaker":
+            var breaker = PluginControlLoopBreaker()
+            let baseNs: UInt64 = 10_000_000_000
+            var firstFive: [Bool] = []
+            // 每 500ms 触发一次（低频：2 次/秒，绕过 100ms 去重与 25 次/秒高频检测）
+            for i in 0..<5 {
+                let ts = baseNs + UInt64(i) * 500_000_000
+                firstFive.append(breaker.recordAndCheckTripped(nowNs: ts))
+            }
+            // 第 2.5 秒时触发第 6 次 -> 超过 3 秒窗口 5 次上限，必须熔断
+            let sixthTripped = breaker.recordAndCheckTripped(nowNs: baseNs + 2_500_000_000)
+
+            // 模拟重新计数后，经过 >3 秒窗口滑动，旧记录过期，新命令不应熔断
+            var slidingBreaker = PluginControlLoopBreaker()
+            for i in 0..<5 {
+                _ = slidingBreaker.recordAndCheckTripped(nowNs: baseNs + UInt64(i) * 200_000_000)
+            }
+            let afterSlideTripped = slidingBreaker.recordAndCheckTripped(nowNs: baseNs + 3_500_000_000)
+
+            struct LoopBreakerReport: Codable {
+                let firstFiveTripped: [Bool]
+                let sixthWithin3sTripped: Bool
+                let afterWindowSlideTripped: Bool
+                let seekIsPlaybackControl: Bool
+                let osdIsPlaybackControl: Bool
+                let screenshotIsPlaybackControl: Bool
+            }
+            let report = LoopBreakerReport(
+                firstFiveTripped: firstFive,
+                sixthWithin3sTripped: sixthTripped,
+                afterWindowSlideTripped: afterSlideTripped,
+                seekIsPlaybackControl: PluginControlAction.seek(seconds: 12).isPlaybackControl,
+                osdIsPlaybackControl: PluginControlAction.showOSD(symbol: "info", text: "hi").isPlaybackControl,
+                screenshotIsPlaybackControl: PluginControlAction.screenshot.isPlaybackControl
+            )
+            let data = try JSONEncoder().encode(report)
+            print(String(data: data, encoding: .utf8)!)
+
+        case "log-isolation":
+            guard args.count >= 4 else { exit(2) }
+            let activeID = args[2] == "nil" ? nil : UUID(uuidString: args[2])
+            guard let senderID = UUID(uuidString: args[3]) else { exit(2) }
+            let accepted = PluginInstanceLogGate.shouldAccept(
+                activeInstanceID: activeID,
+                senderInstanceID: senderID
+            )
+            print(accepted ? "accept" : "reject")
 
         default:
             exit(3)

@@ -224,20 +224,22 @@ public final class Demuxer: @unchecked Sendable {
         probeDeadline = 0
         let timedOut = probeTimedOut
         lock.unlock()
-        if findResult < 0 {
-            if timedOut, let f = fmt {
-                let hasVideo = (0..<Int(f.pointee.nb_streams)).contains { i in
-                    f.pointee.streams[i]?.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO
-                }
-                if hasVideo {
-                    directInput?.clearError()
-                    discMenu?.resumeAfterProbeTimeout()
-                } else {
-                    throw FFError(code: ff_averror(ETIMEDOUT), context: "interactive disc probe timed out")
-                }
-            } else {
-                try check(findResult, "find_stream_info")
+        if timedOut, let f = fmt {
+            let hasVideo = (0..<Int(f.pointee.nb_streams)).contains { i in
+                f.pointee.streams[i]?.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO
             }
+            if findResult >= 0 || hasVideo {
+                directInput?.clearError()
+                if let pb = f.pointee.pb {
+                    pb.pointee.error = 0
+                    pb.pointee.eof_reached = 0
+                }
+                discMenu?.resumeAfterProbeTimeout()
+            } else {
+                throw FFError(code: ff_averror(ETIMEDOUT), context: "interactive disc probe timed out")
+            }
+        } else if findResult < 0 {
+            try check(findResult, "find_stream_info")
         }
         ctx = fmt
         info = Demuxer.buildInfo(fmt!, url: url)

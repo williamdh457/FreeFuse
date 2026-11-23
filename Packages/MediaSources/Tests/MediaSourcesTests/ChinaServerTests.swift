@@ -622,4 +622,79 @@ struct ChinaServerTests {
         #expect(!urlErr.contains("s888"))
         #expect(!urlErr.contains("dXNlcjpwYXNz"))
     }
+
+    @Test func removeDoesNotMutateMemoryOnSaveFailureAndNASUniqueCountAndVersionsAuthoritative() async throws {
+        // 1) SourceRegistry.remove writes tombstone & deletes secrets, and does NOT mutate memory if save() fails.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "test.freefuse.nas.remove.fail.\(UUID())")
+        defer { try? keys.deleteEverything() }
+
+        let fileURL = dir.appendingPathComponent("sources.json")
+        let registry = SourceRegistry(fileURL: fileURL, keychain: keys)
+        let cfg = SourceConfiguration.fnos(URL(string: "https://nas.local:5666")!, username: "alice")
+        try await registry.add(cfg, password: "pw1")
+        let rev1 = try #require(await registry.configuration(id: cfg.id)?.configRevision)
+        _ = try await registry.source(id: cfg.id) // populate live cache
+
+        // Replace sources.json with a directory so save() fails on atomic write.
+        try FileManager.default.removeItem(at: fileURL)
+        try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
+
+        await #expect(throws: (any Error).self) {
+            try await registry.remove(id: cfg.id)
+        }
+        // In-memory configuration must remain intact when save() failed.
+        #expect(await registry.configuration(id: cfg.id)?.id == cfg.id)
+        // Tombstone was already written first and secrets deleted.
+        let tombstoneRev = try #require(try keys.configRevision(for: cfg.id))
+        #expect(tombstoneRev > rev1)
+        #expect(try keys.password(for: cfg.id) == nil)
+        #expect(try keys.session(for: cfg.id) == nil)
+
+        // 2) Duplicate episode IDs in sublist do NOT satisfy total (uniqueCount < total -> authoritativeComplete == false).
+        let dupEpSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"total":2,"list":[{"guid":"ep1","title":"EP1","type":"episode","season_number":1,"episode_number":1},{"guid":"ep1","title":"EP1","type":"episode","season_number":1,"episode_number":1}]}}"#)
+        }
+        let fnosDup = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: dupEpSession)
+        let dupEpRes = try await fnosDup.episodesResult(ofShow: "s1", season: nil)
+        #expect(dupEpRes.items.count == 2 && dupEpRes.authoritativeComplete == false)
+        dupEpSession.invalidateAndCancel()
+
+        // 3) versionsAuthoritative: missing total/flag or uniqueVersionCount < totalVersions -> false; explicit match -> true.
+        let versionsSession = ChinaServerStub.session { req in
+            let q = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "guid" }?.value
+            switch q {
+            case "missing-flag":
+                return (200, #"{"code":0,"data":{"guid":"m1","title":"M1","type":"movie","media_list":[{"guid":"v1"}]}}"#)
+            case "truncated":
+                return (200, #"{"code":0,"data":{"guid":"m2","title":"M2","type":"movie","total_versions":2,"media_list":[{"guid":"v1"}]}}"#)
+            case "dup-versions":
+                return (200, #"{"code":0,"data":{"guid":"m3","title":"M3","type":"movie","total_versions":2,"media_list":[{"guid":"v1"},{"guid":"v1"}]}}"#)
+            case "complete-total":
+                return (200, #"{"code":0,"data":{"guid":"m4","title":"M4","type":"movie","total_versions":2,"media_list":[{"guid":"v1"},{"guid":"v2"}]}}"#)
+            default:
+                return (200, #"{"code":0,"data":{"guid":"m5","title":"M5","type":"movie","versions_complete":true,"media_list":[{"guid":"v1"}]}}"#)
+            }
+        }
+        let fnosVer = try FnOSClient(serverURL: URL(string: "https://nas.local:5666")!, username: "u", accessToken: "t", session: versionsSession)
+        #expect(try await fnosVer.item(id: "missing-flag").versionsAuthoritative == false)
+        #expect(try await fnosVer.item(id: "truncated").versionsAuthoritative == false)
+        #expect(try await fnosVer.item(id: "dup-versions").versionsAuthoritative == false)
+        #expect(try await fnosVer.item(id: "complete-total").versionsAuthoritative == true)
+        #expect(try await fnosVer.item(id: "complete-flag").versionsAuthoritative == true)
+        versionsSession.invalidateAndCancel()
+
+        // 4) ZSpace versionsAuthoritative & Codable backwards compatibility (missing versionsAuthoritative decodes as true).
+        let zsVerSession = ChinaServerStub.session { _ in
+            (200, #"{"code":0,"data":{"id":"zm1","title":"ZM1","type":"movie","totalVersions":2,"files":[{"id":"zf1"}]}}"#)
+        }
+        let zsVer = try ZSpaceClient(serverURL: URL(string: "https://zspace.local:5055")!, username: "u", accessToken: "t", session: zsVerSession)
+        #expect(try await zsVer.item(id: "zm1").versionsAuthoritative == false)
+        zsVerSession.invalidateAndCancel()
+
+        let legacyJSON = #"{"id":"old","kind":"movie","title":"Legacy","genres":[],"isPlayed":false,"playbackPosition":0,"playCount":0,"versions":[]}"#
+        let decodedLegacy = try JSONDecoder().decode(ServerItem.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.versionsAuthoritative == true)
+    }
 }

@@ -1,3 +1,4 @@
+import CFFmpeg
 import CoreAudio
 import CoreGraphics
 import Metal
@@ -822,30 +823,60 @@ final class ShaderAndHiFiTests: XCTestCase {
         let ctx = MetalContext.shared
         let renderer = VideoRenderer()
         let enhancer = VideoEnhancer()
-        // Frame with empty/invalid AVFrame (width=0, format=AV_PIX_FMT_NONE) -> makeTextures returns nil -> didEncode == false
-        let emptyAV = Frame()
-        let invalidFrame = VideoFrame(frame: emptyAV, pts: 0, duration: 1 / 24.0, serial: 1, streamColor: ColorInfo())
+        // Non-zero 64x64 frame with invalid pixel format (AV_PIX_FMT_NONE) so VideoEnhancer.upscale
+        // passes the sw/sh > 0 guard and actually exercises the pre-render encodeStatus !didEncode branch.
+        let invalidAV = Frame()
+        invalidAV.ptr.pointee.width = 64
+        invalidAV.ptr.pointee.height = 64
+        invalidAV.ptr.pointee.format = AV_PIX_FMT_NONE.rawValue
+        let invalidFrame = VideoFrame(frame: invalidAV, pts: 0, duration: 1 / 24.0, serial: 1, streamColor: ColorInfo())
+        XCTAssertEqual(renderer.effectiveDisplaySize(for: invalidFrame), CGSize(width: 64, height: 64))
+
         let cfg = OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
         let caps = DisplayCapabilities(headroom: 1.0, edrAllowed: false)
 
-        let dst = try makeTestTexture(device: ctx.device, format: .bgra8Unorm, width: 32, height: 32)
+        let dst = try makeTestTexture(device: ctx.device, format: .bgra8Unorm, width: 64, height: 64)
         let cb = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+
+        var keep: [Any] = []
+        let upTex = enhancer.upscale(invalidFrame, renderer: renderer, cfg: cfg, caps: caps, target: CGSize(width: 128, height: 128), cb: cb, keep: &keep)
+        XCTAssertNil(upTex, "VideoEnhancer.upscale must return nil when non-zero frame pre-render didEncode == false")
+        XCTAssertTrue(keep.isEmpty)
+        XCTAssertFalse(renderer.lastEncodeFELApplied)
+
+        let ambTex = enhancer.ambientSource(invalidFrame, renderer: renderer, cfg: cfg, caps: caps, cb: cb, keep: &keep)
+        XCTAssertNil(ambTex, "VideoEnhancer.ambientSource must return nil when pre-render didEncode == false")
+
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = dst
         rpd.colorAttachments[0].loadAction = .clear
         rpd.colorAttachments[0].storeAction = .store
         let enc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rpd))
         let status = try renderer.encodeStatus(invalidFrame, encoder: enc, target: cfg, display: caps, rect: SIMD4(-1, -1, 1, 1))
-        enc.endEncoding()
         XCTAssertFalse(status.didEncode)
         XCTAssertTrue(status.keep.isEmpty)
         XCTAssertFalse(renderer.lastEncodeFELApplied)
 
-        var keep: [Any] = []
-        let upTex = enhancer.upscale(invalidFrame, renderer: renderer, cfg: cfg, caps: caps, target: CGSize(width: 128, height: 128), cb: cb, keep: &keep)
-        XCTAssertNil(upTex, "VideoEnhancer.upscale must return nil when pre-render didEncode == false")
+        // Verify VideoEnhancer.drawTexture returns true on valid pipeline and false when pipeline creation fails.
+        let sampleTex = try makeTestTexture(device: ctx.device, format: .bgra8Unorm, width: 32, height: 32)
+        XCTAssertTrue(
+            enhancer.drawTexture(sampleTex, encoder: enc, format: .bgra8Unorm, rect: SIMD4(-1, -1, 1, 1), gain: 1.0),
+            "drawTexture must return true when overlayPipeline succeeds"
+        )
+        XCTAssertFalse(
+            enhancer.drawTexture(sampleTex, encoder: enc, format: .invalid, rect: SIMD4(-1, -1, 1, 1), gain: 1.0),
+            "drawTexture must return false for .invalid pixel format"
+        )
+        enhancer.overlayPipelineProvider = { _ in throw NSError(domain: "Test", code: 1) }
+        XCTAssertFalse(
+            enhancer.drawTexture(sampleTex, encoder: enc, format: .bgra8Unorm, rect: SIMD4(-1, -1, 1, 1), gain: 1.0),
+            "drawTexture must return false when overlayPipeline creation throws"
+        )
+        enhancer.overlayPipelineProvider = nil
+        enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
+        XCTAssertEqual(cb.status, .completed)
     }
 }
 

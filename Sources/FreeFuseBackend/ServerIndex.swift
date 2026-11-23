@@ -86,10 +86,14 @@ extension FreeFuseBackend {
                     for var season in seasons { season.seriesID = item.id; expanded.append(season) }
                     for var episode in episodes {
                         episode.seriesID = item.id
-                        expanded.append(episode.versions.isEmpty ? try await server.item(id: episode.id) : episode)
+                        var full = episode.versions.isEmpty ? try await server.item(id: episode.id) : episode
+                        if full.seriesID == nil { full.seriesID = item.id }
+                        if !full.versionsAuthoritative { sublistsAuthoritative = false }
+                        expanded.append(full)
                     }
                 } else if item.isPlayable {
                     let full = item.versions.isEmpty ? try await server.item(id: item.id) : item
+                    if !full.versionsAuthoritative { sublistsAuthoritative = false }
                     // Servers without online metadata list "Extras/Featurettes" clips as movies; the local scanner treats them as extras.
                     if item.kind == .movie, let path = full.versions.first?.path, FilenameParser.parse(path: path).kind == .extra { continue }
                     expanded.append(full)

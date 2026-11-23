@@ -22,7 +22,14 @@ enum PluginIPCLimits {
     static let logIPCRefillPerSecond: Double = 30
     static let preferenceIPCMaxBurst = 20
     static let preferenceIPCRefillPerSecond: Double = 20
+    static let menuIPCMaxBurst = 10
+    static let menuIPCRefillPerSecond: Double = 5
+    static let menuUpdateCoalesceMs = 50
     static let ipcThrottleNoticeIntervalNs: UInt64 = 1_000_000_000
+
+    // 低频跨事件回路抑制（3 秒滑动窗口内同一插件超过 5 次 seek/播放控制即自动熔断）
+    static let crossEventLoopWindowNs: UInt64 = 3_000_000_000
+    static let crossEventLoopMaxControls = 5
 }
 
 /// 轻量令牌桶限流器（用于 Helper 端 IPC 发送前配额控制）。
@@ -87,6 +94,69 @@ enum PluginPlaybackSessionGate {
     }
 }
 
+/// 事件生产端代次校验（供 `PluginManager.emit(..., expectedEpoch:)` 与沙盒测试共享）。
+enum PluginEventEmissionGate {
+    static func shouldEmit(
+        expectedEpoch: UUID?,
+        playerEpoch: UUID?,
+        registeredSessionEpoch: UUID?,
+        isSessionActive: Bool
+    ) -> Bool {
+        guard let expectedEpoch else {
+            return true
+        }
+        guard isSessionActive, let playerEpoch else {
+            return false
+        }
+        guard expectedEpoch == playerEpoch else {
+            return false
+        }
+        if let registeredSessionEpoch, registeredSessionEpoch != expectedEpoch {
+            return false
+        }
+        return true
+    }
+}
+
+/// 低频跨事件回路抑制器：3 秒滑动窗口内同一插件触发超过 5 次 `seek`/播放控制即自动熔断。
+struct PluginControlLoopBreaker: Sendable {
+    let windowNs: UInt64
+    let maxCommandsInWindow: Int
+    private var timestamps: [UInt64] = []
+
+    init(
+        windowNs: UInt64 = PluginIPCLimits.crossEventLoopWindowNs,
+        maxCommandsInWindow: Int = PluginIPCLimits.crossEventLoopMaxControls
+    ) {
+        self.windowNs = windowNs
+        self.maxCommandsInWindow = max(1, maxCommandsInWindow)
+    }
+
+    /// 记录一次播放控制命令；返回 `true` 表示超过滑动窗口上限、应立即熔断。
+    mutating func recordAndCheckTripped(
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        timestamps.removeAll { nowNs >= $0 && nowNs &- $0 > windowNs }
+        timestamps.append(nowNs)
+        return timestamps.count > maxCommandsInWindow
+    }
+
+    mutating func reset() {
+        timestamps.removeAll(keepingCapacity: false)
+    }
+}
+
+/// 插件实例日志隔离校验（供 `PluginManager.appendLog(pluginID:instanceID:...)` 与沙盒测试共享）。
+enum PluginInstanceLogGate {
+    static func shouldAccept(
+        activeInstanceID: UUID?,
+        senderInstanceID: UUID
+    ) -> Bool {
+        guard let activeInstanceID else { return false }
+        return activeInstanceID == senderInstanceID
+    }
+}
+
 /// 线程安全的子进程退出标记：由 `Process.terminationHandler` 置位，消除延迟 `SIGKILL` 时的 PID 复用风险。
 final class PluginProcessExitFlag: @unchecked Sendable {
     private let lock = NSLock()
@@ -103,9 +173,19 @@ final class PluginProcessExitFlag: @unchecked Sendable {
         _hasExited = true
         lock.unlock()
     }
+
+    /// 在退出状态锁保护下执行临界区；若子进程已标记退出则直接返回 `false`。
+    @discardableResult
+    func withUnexitedLock(_ body: () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !_hasExited else { return false }
+        body()
+        return true
+    }
 }
 
-/// 安全的子进程终止与延迟强杀：只检查 `!exitFlag.hasExited && proc.isRunning`，绝不使用 `kill(pid, 0)`。
+/// 安全的子进程终止与延迟强杀：在锁保护下联合检查 `!exitFlag.hasExited && proc.isRunning` 与 `waitpid(..., WNOHANG) == 0`，绝不使用 `kill(pid, 0)`。
 enum PluginProcessTermination {
     static func terminateAndForceKill(
         _ proc: Process,
@@ -115,13 +195,22 @@ enum PluginProcessTermination {
         graceMs: Int = PluginIPCLimits.sigkillGraceMs,
         killHandler: @escaping @Sendable (Int32, Int32) -> Int32 = { Darwin.kill($0, $1) }
     ) {
-        guard pid > 0, !exitFlag.hasExited else { return }
-        if proc.isRunning {
-            proc.terminate()
+        guard pid > 0 else { return }
+        let initiated = exitFlag.withUnexitedLock {
+            if proc.isRunning {
+                proc.terminate()
+            }
         }
+        guard initiated else { return }
+
         queue.asyncAfter(deadline: .now() + .milliseconds(graceMs)) {
-            if !exitFlag.hasExited && proc.isRunning {
-                _ = killHandler(pid, SIGKILL)
+            exitFlag.withUnexitedLock {
+                guard proc.isRunning else { return }
+                let currentPID = proc.processIdentifier
+                guard currentPID > 0, currentPID == pid else { return }
+                var status: Int32 = 0
+                guard Darwin.waitpid(currentPID, &status, WNOHANG) == 0 else { return }
+                _ = killHandler(currentPID, SIGKILL)
             }
         }
     }
@@ -347,6 +436,11 @@ enum PluginControlAction: Codable, Sendable, Equatable {
         case .playPause, .seek, .setRate, .setVolume, .skip, .next, .previous, .toggleABLoop, .selectAudio, .selectSubtitle:
             return "playback.control"
         }
+    }
+
+    /// 是否属于 `seek`/播放控制类命令（纳入低频跨事件回路滑动窗口熔断）。
+    var isPlaybackControl: Bool {
+        requiredPermission == "playback.control"
     }
 
     /// 动作类别键（用于按会话限流/去重）。

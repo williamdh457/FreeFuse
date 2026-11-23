@@ -66,6 +66,7 @@ final class PluginRuntime: @unchecked Sendable {
     private var watchdogs: [String: DispatchWorkItem] = [:]
     private var startCompletion: (@MainActor @Sendable (Result<[PluginMenuItem], Error>) -> Void)?
     private var nextSeq = 1
+    private var controlLoopBreaker = PluginControlLoopBreaker()
 
     // 仅在 ioQueue 上访问
     private var stdoutBuffer = Data()
@@ -369,6 +370,7 @@ final class PluginRuntime: @unchecked Sendable {
             Task { @MainActor [weak manager = self.manager] in
                 manager?.appendLog(
                     pluginID: pluginID,
+                    instanceID: instID,
                     level: "error",
                     message: "插件执行超时（\(operation) 超过 \(PluginIPCLimits.executionBudgetMs) ms），已发送 SIGKILL 强杀子进程"
                 )
@@ -396,6 +398,12 @@ final class PluginRuntime: @unchecked Sendable {
         let work = watchdogs.removeValue(forKey: key)
         stateLock.unlock()
         work?.cancel()
+    }
+
+    private func recordPlaybackControlAndCheckCircuitBreak() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return controlLoopBreaker.recordAndCheckTripped()
     }
 
     private func allocateSeq() -> Int {
@@ -444,6 +452,7 @@ final class PluginRuntime: @unchecked Sendable {
         stderrPipe = nil
         watchdogs.removeAll()
         startCompletion = nil
+        controlLoopBreaker.reset()
         return (proc, pid, exitFlag, inP, outP, errP, items, pendingStart)
     }
 
@@ -544,6 +553,19 @@ final class PluginRuntime: @unchecked Sendable {
         case .control(let payload):
             guard payload.instanceID == instID.uuidString else { return }
             guard approvedPermissions.contains(payload.action.requiredPermission) else { return }
+            if payload.action.isPlaybackControl, recordPlaybackControlAndCheckCircuitBreak() {
+                forceKill(reason: .runawayEventLoop)
+                Task { @MainActor [weak manager = self.manager] in
+                    manager?.appendLog(
+                        pluginID: pluginID,
+                        instanceID: instID,
+                        level: "error",
+                        message: "检测到跨事件播放控制回路（3 秒内超过 \(PluginIPCLimits.crossEventLoopMaxControls) 次 \(payload.action.throttleKind)/播放控制），已自动熔断并停用插件"
+                    )
+                    manager?.disableTimedOutPlugin(pluginID, instanceID: instID, error: PluginRuntimeError.runawayEventLoop)
+                }
+                return
+            }
             Task { @MainActor [weak manager = self.manager] in
                 manager?.handleControlCommand(pluginID: pluginID, instanceID: instID, payload: payload)
             }
@@ -563,7 +585,12 @@ final class PluginRuntime: @unchecked Sendable {
 
         case .log(let logPayload):
             Task { @MainActor [weak manager = self.manager] in
-                manager?.appendLog(pluginID: pluginID, level: logPayload.level, message: logPayload.message)
+                manager?.appendLog(
+                    pluginID: pluginID,
+                    instanceID: instID,
+                    level: logPayload.level,
+                    message: logPayload.message
+                )
             }
         }
     }

@@ -17,6 +17,7 @@ final class VideoEnhancer {
     private var srcTex: MTLTexture?
     private var dstTex: MTLTexture?
     private var ambientTex: MTLTexture?
+    var overlayPipelineProvider: ((MTLPixelFormat) throws -> MTLRenderPipelineState)?
     static let supported = MTLFXSpatialScalerDescriptor.supportsDevice(MetalContext.shared.device)
 
     func shouldUpscale(_ mode: UpscaleMode, source: CGSize, target: CGSize) -> Bool {
@@ -87,13 +88,22 @@ final class VideoEnhancer {
     }
 
     /// Draws `tex` into `rect` (NDC) with a gain, used for upscaled output and ambient background.
-    func drawTexture(_ tex: MTLTexture, encoder: MTLRenderCommandEncoder, format: MTLPixelFormat, rect: SIMD4<Float>, gain: Float) {
-        guard let pipe = try? ctx.overlayPipeline(format: format) else { return }
+    @discardableResult
+    func drawTexture(_ tex: MTLTexture, encoder: MTLRenderCommandEncoder, format: MTLPixelFormat, rect: SIMD4<Float>, gain: Float) -> Bool {
+        guard format != .invalid else { return false }
+        let pipe: MTLRenderPipelineState?
+        if let provider = overlayPipelineProvider {
+            pipe = try? provider(format)
+        } else {
+            pipe = try? ctx.overlayPipeline(format: format)
+        }
+        guard let pipe else { return false }
         encoder.setRenderPipelineState(pipe)
         var r = rect, g = gain
         encoder.setVertexBytes(&r, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
         encoder.setFragmentTexture(tex, index: 0)
         encoder.setFragmentBytes(&g, length: 4, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        return true
     }
 }

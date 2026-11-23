@@ -723,4 +723,132 @@ final class BackendTests: XCTestCase {
         XCTAssertEqual(after2.missingFiles, 0)
         XCTAssertEqual(after2.totalFiles, 4)
     }
+
+    func testNASMovieTruncatedVersionsAntiDeletionWithRealGRDB() async throws {
+        enum VersionMode: Sendable {
+            case initialComplete
+            case truncatedDeclaredTotal
+            case truncatedMissingFlag
+            case authoritativeRemoval
+        }
+        final class MovieVersionsStub: URLProtocol, @unchecked Sendable {
+            static let lock = NSLock()
+            static var mode: VersionMode = .initialComplete
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url!
+                let mode = Self.lock.withLock { Self.mode }
+                let json: String
+                switch url.path {
+                case "/v/api/v1/mediadb/list":
+                    json = #"{"code":0,"data":[{"guid":"lib-movies","name":"电影库","type":"movies"}]}"#
+                case "/v/api/v1/item/list":
+                    switch mode {
+                    case .initialComplete:
+                        // Top-level complete (total == 2), m1 has 2 versions, m2 has 1 version.
+                        json = #"{"code":0,"data":{"total":2,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"total_versions":2,"media_list":[{"guid":"v1","width":1920,"height":1080},{"guid":"v2","width":3840,"height":2160}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"total_versions":1,"media_list":[{"guid":"v3","width":3840,"height":2160}]}]}}"#
+                    case .truncatedDeclaredTotal:
+                        // Top-level complete (total == 2), but m1 versions truncated: declares total_versions=2 while only returning v1.
+                        json = #"{"code":0,"data":{"total":2,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"total_versions":2,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"total_versions":1,"media_list":[{"guid":"v3","width":3840,"height":2160}]}]}}"#
+                    case .truncatedMissingFlag:
+                        // Top-level complete (total == 2), m1 omits total_versions / completeness flags and returns only v1.
+                        json = #"{"code":0,"data":{"total":2,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"total_versions":1,"media_list":[{"guid":"v3","width":3840,"height":2160}]}]}}"#
+                    case .authoritativeRemoval:
+                        // Top-level complete (total == 2), m1 authoritatively declares total_versions=1 (v2 truly removed).
+                        json = #"{"code":0,"data":{"total":2,"list":[{"guid":"m1","title":"Inception","type":"movie","year":2010,"total_versions":1,"media_list":[{"guid":"v1","width":1920,"height":1080}]},{"guid":"m2","title":"Interstellar","type":"movie","year":2014,"total_versions":1,"media_list":[{"guid":"v3","width":3840,"height":2160}]}]}}"#
+                    }
+                default:
+                    let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let keys = KeychainStore(service: "dev.freefuse.backend.nas.versions." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [MovieVersionsStub.self]
+        let urlSession = URLSession(configuration: sessionCfg)
+        defer { urlSession.invalidateAndCancel() }
+
+        let sourceID = UUID()
+        let fnosClient = try FnOSClient(
+            id: sourceID,
+            displayName: "飞牛 NAS",
+            serverURL: URL(string: "https://nas.local:5666")!,
+            username: "alice",
+            accessToken: "valid-token",
+            keychain: keys,
+            session: urlSession
+        )
+        let registry = SourceRegistry(
+            fileURL: dir.appendingPathComponent("sources.json"),
+            keychain: keys,
+            factory: { _, _ in fnosClient }
+        )
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+
+        var config = SourceConfiguration(id: sourceID, kind: .fnos, displayName: "飞牛 NAS", url: URL(string: "https://nas.local:5666")!, username: "alice")
+        config.indexing = SourceIndexingOptions(libraryMode: true, preCacheArtwork: false)
+        try await backend.addSource(config)
+
+        func snapshotDB() async throws -> (movies: Int, missingFiles: Int, totalFiles: Int) {
+            try await backend.database.reader.read { db in
+                let movies = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM movie") ?? 0
+                let missingFiles = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM media_file WHERE isMissing = 1") ?? 0
+                let totalFiles = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM media_file") ?? 0
+                return (movies, missingFiles, totalFiles)
+            }
+        }
+
+        // Initial complete sync: 2 movies, 3 version files (v1, v2, v3).
+        MovieVersionsStub.lock.withLock { MovieVersionsStub.mode = .initialComplete }
+        let initial = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(initial.added, 3)
+        XCTAssertEqual(initial.missing, 0)
+        let baseline = try await snapshotDB()
+        XCTAssertEqual(baseline.movies, 2)
+        XCTAssertEqual(baseline.totalFiles, 3)
+        XCTAssertEqual(baseline.missingFiles, 0)
+
+        // Scenario 1: Top-level complete, m1 versions truncated (total_versions=2, only v1 returned) -> 0 deleted, 0 missing.
+        MovieVersionsStub.lock.withLock { MovieVersionsStub.mode = .truncatedDeclaredTotal }
+        let sync1 = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(sync1.missing, 0)
+        let after1 = try await snapshotDB()
+        XCTAssertEqual(after1.movies, 2)
+        XCTAssertEqual(after1.totalFiles, 3)
+        XCTAssertEqual(after1.missingFiles, 0)
+
+        // Scenario 2: Top-level complete, m1 omits total_versions / completeness flags and returns only v1 -> 0 deleted, 0 missing.
+        MovieVersionsStub.lock.withLock { MovieVersionsStub.mode = .truncatedMissingFlag }
+        let sync2 = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(sync2.missing, 0)
+        let after2 = try await snapshotDB()
+        XCTAssertEqual(after2.movies, 2)
+        XCTAssertEqual(after2.totalFiles, 3)
+        XCTAssertEqual(after2.missingFiles, 0)
+
+        // Scenario 3: Top-level complete AND m1 authoritatively confirms total_versions=1 -> v2 marked missing.
+        MovieVersionsStub.lock.withLock { MovieVersionsStub.mode = .authoritativeRemoval }
+        let sync3 = try await backend.scan(connectionID: sourceID)
+        XCTAssertEqual(sync3.missing, 1)
+        let after3 = try await snapshotDB()
+        XCTAssertEqual(after3.movies, 2)
+        XCTAssertEqual(after3.totalFiles, 3)
+        XCTAssertEqual(after3.missingFiles, 1)
+    }
 }

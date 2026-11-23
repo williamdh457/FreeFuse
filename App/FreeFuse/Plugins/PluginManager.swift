@@ -667,10 +667,47 @@ final class PluginManager: ObservableObject {
     }
 
     func emit(_ event: String, payload: [String: Any] = [:]) {
-        emit(event, payload: payload, player: activePlayer)
+        emit(event, payload: payload, player: activePlayer, expectedEpoch: nil)
     }
 
     func emit(_ event: String, payload: [String: Any] = [:], player: PlayerController?) {
+        emit(event, payload: payload, player: player, expectedEpoch: nil)
+    }
+
+    func emit(
+        _ event: String,
+        payload: [String: Any] = [:],
+        player: PlayerController? = nil,
+        expectedEpoch: UUID?
+    ) {
+        if let expectedEpoch {
+            pruneDeadPlayers()
+            if let player {
+                let objID = ObjectIdentifier(player)
+                let entry = sessionIDByObjectID[objID].flatMap { sessionsByID[$0] }
+                let isActive = (entry?.player === player)
+                guard PluginEventEmissionGate.shouldEmit(
+                    expectedEpoch: expectedEpoch,
+                    playerEpoch: player.playbackEpoch,
+                    registeredSessionEpoch: entry?.playbackEpoch,
+                    isSessionActive: isActive
+                ) else {
+                    return
+                }
+            } else {
+                let entry = activeSessionID.flatMap { sessionsByID[$0] }
+                let isActive = (entry?.player != nil)
+                guard PluginEventEmissionGate.shouldEmit(
+                    expectedEpoch: expectedEpoch,
+                    playerEpoch: entry?.player?.playbackEpoch ?? activePlaybackEpoch,
+                    registeredSessionEpoch: entry?.playbackEpoch ?? activePlaybackEpoch,
+                    isSessionActive: isActive
+                ) else {
+                    return
+                }
+            }
+        }
+
         let sessionID: UUID?
         let playbackEpoch: UUID?
         let windowID: Int?
@@ -988,6 +1025,16 @@ final class PluginManager: ObservableObject {
         if PropertyListSerialization.propertyList(obj, isValidFor: .binary) {
             UserDefaults.standard.set(obj, forKey: fullKey)
         }
+    }
+
+    func appendLog(pluginID: String, instanceID: UUID, level: String, message: String) {
+        guard PluginInstanceLogGate.shouldAccept(
+            activeInstanceID: runtimes[pluginID]?.instanceID,
+            senderInstanceID: instanceID
+        ) else {
+            return
+        }
+        appendLog(pluginID: pluginID, level: level, message: message)
     }
 
     func appendLog(pluginID: String, level: String, message: String) {

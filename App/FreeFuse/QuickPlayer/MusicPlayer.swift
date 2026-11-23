@@ -234,49 +234,29 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             #endif
             // Resume only long files (audiobooks, podcasts, live sets); songs start from the top.
             let saved = tags.duration >= 600 ? QuickProgressStore.shared.position(for: url) ?? 0 : 0
-            let prePrefs = Preferences.load()
-            self.lastHiFiPrefs = (prePrefs.hifiAutoSampleRate, prePrefs.hifiExclusiveMode)
-            // Determine preferred audio track sample rate via AVFormatContext and match HAL BEFORE starting playback.
-            var preStartSampleRate = tags.sampleRate
-            if prePrefs.hifiAutoSampleRate, preStartSampleRate <= 0 {
-                preStartSampleRate = await Task.detached(priority: .userInitiated) {
-                    AudioTags.probePreferredAudioSampleRate(url)
-                }.value
-                guard token == self.token else { return }
-            }
-            if prePrefs.hifiAutoSampleRate, preStartSampleRate > 0 {
-                self.hifiStatus = self.hardwareControl.matchSampleRate(
-                    Double(preStartSampleRate),
-                    exclusive: prePrefs.hifiExclusiveMode
-                )
-            } else {
-                self.hardwareControl.restore()
-                self.hifiStatus = nil
-            }
+            let fallbackSampleRate = tags.sampleRate
             let s = LocalPlaybackSession(url: url, start: saved, sidecar: nil, rememberProgress: tags.duration >= 600, drainsFrames: true)
             do {
-                try await s.start(headless: true, muted: false)
-                guard token == self.token else { await s.close(); return }
-                self.session = s
-                let prefs = Preferences.load()
-                self.lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
-                let selectedIdx = s.engine.tracks.audio
-                let streamRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
-                    ?? s.engine.info?.audioStreams.first?.sampleRate
-                let actualRate = streamRate.map { Int($0) } ?? Int(preStartSampleRate)
-                let prefsChanged = (prefs.hifiAutoSampleRate != prePrefs.hifiAutoSampleRate)
-                    || (prefs.hifiExclusiveMode != prePrefs.hifiExclusiveMode)
-                if prefs.hifiAutoSampleRate, actualRate > 0 {
-                    if actualRate != Int(preStartSampleRate) || prefsChanged || self.hifiStatus == nil {
+                try await s.start(headless: true, muted: false) { [weak self] engine in
+                    guard let self, token == self.token else { return }
+                    let prefs = Preferences.load()
+                    self.lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
+                    let selectedIdx = engine.tracks.audio
+                    let streamRate = engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
+                        ?? engine.info?.audioStreams.first?.sampleRate
+                    let actualRate = streamRate.map { Int($0) } ?? Int(fallbackSampleRate)
+                    if prefs.hifiAutoSampleRate, actualRate > 0 {
                         self.hifiStatus = self.hardwareControl.matchSampleRate(
                             Double(actualRate),
                             exclusive: prefs.hifiExclusiveMode
                         )
+                    } else {
+                        self.hardwareControl.restore()
+                        self.hifiStatus = nil
                     }
-                } else if !prefs.hifiAutoSampleRate {
-                    self.hardwareControl.restore()
-                    self.hifiStatus = nil
                 }
+                guard token == self.token else { await s.close(); return }
+                self.session = s
                 self.updateAudioRouteDisplay(for: s)
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
                 if !autoplay { try? await s.pause() }

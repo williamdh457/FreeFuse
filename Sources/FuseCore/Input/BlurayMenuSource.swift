@@ -77,6 +77,9 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     private var _programGeneration: UInt64 = 0
     private var pendingProgramHandoff = false
     private var pendingJumpTitle: Int?
+    private var pendingProgramPrefix = Data()
+    private var awaitingProgramSwitch = false
+    private var hasDeliveredBytesInCurrentProgram = false
     private var programChangeHandler: ((DiscNavigationAction) -> Void)?
 
     public let discInfo: DiscInfoSnapshot
@@ -245,6 +248,9 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     public func close() {
         stateLock.lock()
         cancelled = true
+        pendingProgramPrefix.removeAll(keepingCapacity: false)
+        awaitingProgramSwitch = false
+        hasDeliveredBytesInCurrentProgram = false
         stateLock.unlock()
 
         stillCond.lock()
@@ -293,6 +299,8 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
         currentOffset = 0
         pendingProgramHandoff = false
         pendingJumpTitle = nil
+        awaitingProgramSwitch = false
+        hasDeliveredBytesInCurrentProgram = false
         stateLock.unlock()
         stillCond.lock()
         stillSkipped = false
@@ -324,6 +332,22 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             if isCancelledNow {
                 throw FFError(code: ff_averror(ECANCELED), context: "disc cancelled")
             }
+
+            stateLock.lock()
+            if awaitingProgramSwitch {
+                stateLock.unlock()
+                return Data()
+            }
+            if !pendingProgramPrefix.isEmpty {
+                let n = min(count, pendingProgramPrefix.count)
+                let chunk = Data(pendingProgramPrefix.prefix(n))
+                pendingProgramPrefix.removeFirst(n)
+                currentOffset += Int64(n)
+                hasDeliveredBytesInCurrentProgram = true
+                stateLock.unlock()
+                return chunk
+            }
+            stateLock.unlock()
 
             enum StepResult {
                 case data(Int, [DiscNavigationAction], ((DiscNavigationAction) -> Void)?)
@@ -384,12 +408,23 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
                 }
 
                 var pendingActions: [DiscNavigationAction] = []
+                var stashedNewProgramBytes = false
                 stateLock.lock()
                 let outcome = handleEventLocked(event, getTitleSize: getTitleSize, actions: &pendingActions)
                 let handlerSnapshot = programChangeHandler
                 if readCount > 0 {
-                    currentOffset += Int64(readCount)
-                    flushCoalescedProgramActionLocked(into: &pendingActions)
+                    if pendingProgramHandoff && hasDeliveredBytesInCurrentProgram {
+                        // Stash new-program bytes so the old Demuxer never consumes them and the
+                        // rebuilt Demuxer receives PAT/PMT and initial IDR with 0 bytes lost.
+                        pendingProgramPrefix.append(buffer.prefix(Int(readCount)))
+                        flushCoalescedProgramActionLocked(into: &pendingActions)
+                        awaitingProgramSwitch = true
+                        stashedNewProgramBytes = true
+                    } else {
+                        currentOffset += Int64(readCount)
+                        hasDeliveredBytesInCurrentProgram = true
+                        flushCoalescedProgramActionLocked(into: &pendingActions)
+                    }
                 } else {
                     switch outcome {
                     case .eof:
@@ -400,7 +435,12 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
                         if event.event == UInt32(BD_EVENT_STILL_TIME.rawValue) ||
                             event.event == UInt32(BD_EVENT_IDLE.rawValue) ||
                             event.event == UInt32(BD_EVENT_NONE.rawValue) {
+                            let hadPending = pendingProgramHandoff
                             flushCoalescedProgramActionLocked(into: &pendingActions)
+                            if hadPending && hasDeliveredBytesInCurrentProgram {
+                                awaitingProgramSwitch = true
+                                stashedNewProgramBytes = true
+                            }
                         }
                     }
                 }
@@ -408,6 +448,9 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
 
                 if case .error(let err) = outcome {
                     return .error(err)
+                }
+                if stashedNewProgramBytes {
+                    return .eof(pendingActions, handlerSnapshot)
                 }
                 if readCount > 0 {
                     return .data(Int(readCount), pendingActions, handlerSnapshot)
@@ -661,10 +704,12 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             stillTime = Int(ev.param)
         case UInt32(BD_EVENT_AUDIO_STREAM.rawValue):
             currentAudioStream = Int(ev.param)
-            actions.append(.selectAudio(Int(ev.param)))
+            let gen = pendingProgramHandoff ? (_programGeneration &+ 1) : _programGeneration
+            actions.append(.selectAudio(Int(ev.param), generation: gen))
         case UInt32(BD_EVENT_PG_TEXTST_STREAM.rawValue):
             currentSubtitleStream = Int(ev.param)
-            actions.append(.selectSubtitle(ev.param == 0xfff ? nil : Int(ev.param)))
+            let gen = pendingProgramHandoff ? (_programGeneration &+ 1) : _programGeneration
+            actions.append(.selectSubtitle(ev.param == 0xfff ? nil : Int(ev.param), generation: gen))
         case UInt32(BD_EVENT_END_OF_TITLE.rawValue):
             return !inMenu ? .eof : .none
         case UInt32(BD_EVENT_PLAYLIST_STOP.rawValue):

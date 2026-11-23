@@ -51,8 +51,17 @@ public struct ServerItem: Hashable, Sendable, Identifiable, Codable {
     public var unplayedCount: Int?
     /// Playable versions (empty for containers such as shows/seasons, or when not fetched).
     public var versions: [ServerMediaVersion]
+    /// True when `versions` is known to be complete (not truncated). Callers must not confirm missing/deleted versions when false.
+    public var versionsAuthoritative: Bool = true
     public var tmdbID: Int?
     public var imdbID: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, title, sortTitle, overview, year, rating, officialRating, posterURL, backdropURL
+        case duration, seriesID, seriesTitle, seasonID, seasonNumber, episodeNumber, premiereDate, genres
+        case isPlayed, playbackPosition, playCount, lastPlayedAt, unplayedCount, versions, versionsAuthoritative
+        case tmdbID, imdbID
+    }
 
     public init(id: String, kind: Kind, title: String, sortTitle: String? = nil, overview: String? = nil,
                 year: Int? = nil, rating: Double? = nil, officialRating: String? = nil,
@@ -60,15 +69,47 @@ public struct ServerItem: Hashable, Sendable, Identifiable, Codable {
                 seriesID: String? = nil, seriesTitle: String? = nil, seasonID: String? = nil,
                 seasonNumber: Int? = nil, episodeNumber: Int? = nil, premiereDate: Date? = nil,
                 genres: [String] = [], isPlayed: Bool = false, playbackPosition: Double = 0,
-                playCount: Int = 0, unplayedCount: Int? = nil, versions: [ServerMediaVersion] = [], tmdbID: Int? = nil, imdbID: String? = nil, lastPlayedAt: Date? = nil) {
+                playCount: Int = 0, unplayedCount: Int? = nil, versions: [ServerMediaVersion] = [], tmdbID: Int? = nil, imdbID: String? = nil, lastPlayedAt: Date? = nil, versionsAuthoritative: Bool = true) {
         self.id = id; self.kind = kind; self.title = title; self.sortTitle = sortTitle
         self.overview = overview; self.year = year; self.rating = rating; self.officialRating = officialRating
         self.posterURL = posterURL; self.backdropURL = backdropURL; self.duration = duration
         self.seriesID = seriesID; self.seriesTitle = seriesTitle; self.seasonID = seasonID
         self.seasonNumber = seasonNumber; self.episodeNumber = episodeNumber; self.premiereDate = premiereDate
         self.genres = genres; self.isPlayed = isPlayed; self.playbackPosition = playbackPosition
-        self.playCount = playCount; self.unplayedCount = unplayedCount; self.versions = versions; self.tmdbID = tmdbID; self.imdbID = imdbID
+        self.playCount = playCount; self.unplayedCount = unplayedCount; self.versions = versions; self.versionsAuthoritative = versionsAuthoritative
+        self.tmdbID = tmdbID; self.imdbID = imdbID
         self.lastPlayedAt = lastPlayedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        title = try c.decode(String.self, forKey: .title)
+        sortTitle = try c.decodeIfPresent(String.self, forKey: .sortTitle)
+        overview = try c.decodeIfPresent(String.self, forKey: .overview)
+        year = try c.decodeIfPresent(Int.self, forKey: .year)
+        rating = try c.decodeIfPresent(Double.self, forKey: .rating)
+        officialRating = try c.decodeIfPresent(String.self, forKey: .officialRating)
+        posterURL = try c.decodeIfPresent(URL.self, forKey: .posterURL)
+        backdropURL = try c.decodeIfPresent(URL.self, forKey: .backdropURL)
+        duration = try c.decodeIfPresent(Double.self, forKey: .duration)
+        seriesID = try c.decodeIfPresent(String.self, forKey: .seriesID)
+        seriesTitle = try c.decodeIfPresent(String.self, forKey: .seriesTitle)
+        seasonID = try c.decodeIfPresent(String.self, forKey: .seasonID)
+        seasonNumber = try c.decodeIfPresent(Int.self, forKey: .seasonNumber)
+        episodeNumber = try c.decodeIfPresent(Int.self, forKey: .episodeNumber)
+        premiereDate = try c.decodeIfPresent(Date.self, forKey: .premiereDate)
+        genres = try c.decode([String].self, forKey: .genres)
+        isPlayed = try c.decode(Bool.self, forKey: .isPlayed)
+        playbackPosition = try c.decode(Double.self, forKey: .playbackPosition)
+        playCount = try c.decode(Int.self, forKey: .playCount)
+        lastPlayedAt = try c.decodeIfPresent(Date.self, forKey: .lastPlayedAt)
+        unplayedCount = try c.decodeIfPresent(Int.self, forKey: .unplayedCount)
+        versions = try c.decode([ServerMediaVersion].self, forKey: .versions)
+        versionsAuthoritative = try c.decodeIfPresent(Bool.self, forKey: .versionsAuthoritative) ?? true
+        tmdbID = try c.decodeIfPresent(Int.self, forKey: .tmdbID)
+        imdbID = try c.decodeIfPresent(String.self, forKey: .imdbID)
     }
 
     public var isPlayable: Bool { kind == .movie || kind == .episode || kind == .video }

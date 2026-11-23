@@ -15,7 +15,7 @@ public actor ZSpaceClient: ServerLibrary {
     private let keychain: KeychainStore?
     private let http: HTTPClient
     private var inFlightLogin: Task<Void, Error>?
-    private var pagedCounts: [String: Int] = [:]
+    private var pagedSeenIDs: [String: Set<String>] = [:]
     public private(set) var accessToken: String?
     public private(set) var userID: String?
 
@@ -148,7 +148,7 @@ public actor ZSpaceClient: ServerLibrary {
     public func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage {
         let requestedLimit = max(1, limit)
         let page = max(0, offset) + 1
-        if page == 1 { pagedCounts[library.id] = 0 }
+        if page == 1 { pagedSeenIDs[library.id] = [] }
         let body = try JSONSerialization.data(withJSONObject: [
             "libraryId": library.id,
             "page": page,
@@ -161,8 +161,10 @@ public actor ZSpaceClient: ServerLibrary {
         for row in pageData.rows {
             decoded.append(try ZSpaceMapper.item(row, base: serverURL))
         }
-        let fetched = (pagedCounts[library.id] ?? 0) + decoded.count
-        pagedCounts[library.id] = fetched
+        var seen = pagedSeenIDs[library.id] ?? []
+        for item in decoded { seen.insert(item.id) }
+        pagedSeenIDs[library.id] = seen
+        let fetched = seen.count
 
         if pageData.hasMore == true {
             guard !decoded.isEmpty else { throw MediaSourceError.decoding("ZSpace empty page with has_more=true") }
@@ -197,10 +199,11 @@ public actor ZSpaceClient: ServerLibrary {
         return try pageData.rows.map { try ZSpaceMapper.item($0, base: serverURL) }
     }
 
-    private static func isSublistAuthoritative(rowCount: Int, total: Int?, hasMore: Bool?) -> Bool {
+    private static func isSublistAuthoritative(items: [ServerItem], total: Int?, hasMore: Bool?) -> Bool {
         if hasMore == true { return false }
         guard let total, total >= 0 else { return false }
-        return rowCount >= total
+        let uniqueCount = Set(items.map(\.id)).count
+        return uniqueCount >= total
     }
 
     public func seasons(ofShow showID: String) async throws -> [ServerItem] {
@@ -217,7 +220,7 @@ public actor ZSpaceClient: ServerLibrary {
         }
         return ServerSublistResult(
             items: items,
-            authoritativeComplete: Self.isSublistAuthoritative(rowCount: items.count, total: page.total, hasMore: page.hasMore)
+            authoritativeComplete: Self.isSublistAuthoritative(items: items, total: page.total, hasMore: page.hasMore)
         )
     }
 
@@ -238,7 +241,7 @@ public actor ZSpaceClient: ServerLibrary {
         }
         return ServerSublistResult(
             items: items,
-            authoritativeComplete: Self.isSublistAuthoritative(rowCount: items.count, total: page.total, hasMore: page.hasMore)
+            authoritativeComplete: Self.isSublistAuthoritative(items: items, total: page.total, hasMore: page.hasMore)
         )
     }
 
@@ -460,7 +463,16 @@ private enum ZSpaceMapper {
     }
 
     static func int(_ v: Any?) -> Int? {
-        if let n = v as? NSNumber { return n.intValue }
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let objCType = String(cString: n.objCType)
+            if objCType == "f" || objCType == "d" {
+                let d = n.doubleValue
+                guard d.isFinite, d.rounded(.towardZero) == d, let exact = Int(exactly: d) else { return nil }
+                return exact
+            }
+            return n.intValue
+        }
         if let s = v as? String { return Int(s) }
         return nil
     }
@@ -585,6 +597,34 @@ private enum ZSpaceMapper {
                 ))
             }
         }
+        let versionsAuthoritative: Bool
+        if kind == .movie || kind == .episode || kind == .video {
+            let uniqueVersionCount = Set(versions.map(\.id)).count
+            let totalVersions = int(
+                row["totalVersions"] ?? row["total_versions"] ?? row["versionTotal"]
+                    ?? row["fileCount"] ?? row["file_count"] ?? row["filesCount"]
+                    ?? row["mediaCount"] ?? row["versionsCount"] ?? row["versions_count"]
+            )
+            let versionsHasMore = bool(
+                row["versionsHasMore"] ?? row["versions_has_more"] ?? row["filesHasMore"]
+                    ?? row["files_has_more"] ?? row["mediaHasMore"] ?? row["media_has_more"]
+            )
+            let versionsComplete = bool(
+                row["versionsComplete"] ?? row["versions_complete"] ?? row["filesComplete"]
+                    ?? row["files_complete"] ?? row["mediaComplete"] ?? row["media_complete"]
+            )
+            if versionsHasMore == true || versionsComplete == false {
+                versionsAuthoritative = false
+            } else if let totalVersions {
+                versionsAuthoritative = totalVersions >= 0 && uniqueVersionCount >= totalVersions
+            } else if versionsComplete == true || versionsHasMore == false {
+                versionsAuthoritative = true
+            } else {
+                versionsAuthoritative = false
+            }
+        } else {
+            versionsAuthoritative = true
+        }
         return ServerItem(
             id: id,
             kind: kind,
@@ -604,7 +644,8 @@ private enum ZSpaceMapper {
             playbackPosition: double(row["position"] ?? row["playbackPosition"]) ?? 0,
             versions: versions,
             tmdbID: int(row["tmdbId"]),
-            imdbID: string(row["imdbId"])
+            imdbID: string(row["imdbId"]),
+            versionsAuthoritative: versionsAuthoritative
         )
     }
 }

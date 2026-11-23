@@ -281,6 +281,8 @@ struct PlayerSidebarView: View {
                     pill(upscaleTitle(u), selected: player.upscale == u) { player.setUpscale(u) }
                 }
             }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("环境光模式").font(.caption).foregroundStyle(.secondary)
@@ -288,6 +290,8 @@ struct PlayerSidebarView: View {
                     pill(ambientTitle(a), selected: player.ambient == a) { player.setAmbient(a) }
                 }
             }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("去隔行").font(.caption).foregroundStyle(.secondary)
@@ -298,11 +302,22 @@ struct PlayerSidebarView: View {
         }
 
         section("二次元画质增强（可开关）") {
+            if player.usesExternalVideoOutput {
+                Text("当前处于画中画 / AirPlay 系统视频输出，二次元画质增强暂不可用。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if player.usesSystemVideoOutput {
+                Text("当前由系统视频层直出；开启以下选项将自动切回 Metal 管线。")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
             pillGrid(AnimeEnhancementMode.allCases, columns: 3) { mode in
                 pill(mode.title, selected: player.postProcess.animeMode == mode) {
                     player.setAnimeMode(mode)
                 }
             }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
             Text("开启后将切换至 Metal 后处理管线，实时执行线条增强与降噪去振铃；可随时关闭恢复原片。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -367,6 +382,8 @@ struct PlayerSidebarView: View {
                     pill("清除", selected: false) { player.clearCustomShader() }
                 }
             }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
             if let path = player.postProcess.customShaderPath {
                 Text((path as NSString).lastPathComponent).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }

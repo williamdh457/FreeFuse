@@ -15,7 +15,7 @@ public actor FnOSClient: ServerLibrary {
     private let keychain: KeychainStore?
     private let http: HTTPClient
     private var inFlightLogin: Task<Void, Error>?
-    private var pagedCounts: [String: Int] = [:]
+    private var pagedSeenIDs: [String: Set<String>] = [:]
     public private(set) var accessToken: String?
     public private(set) var userID: String?
 
@@ -149,7 +149,7 @@ public actor FnOSClient: ServerLibrary {
     public func itemsPage(in library: ServerLibraryInfo, offset: Int, limit: Int) async throws -> ServerItemPage {
         let requestedLimit = max(1, limit)
         let page = max(0, offset) + 1
-        if page == 1 { pagedCounts[library.id] = 0 }
+        if page == 1 { pagedSeenIDs[library.id] = [] }
         let body = try JSONSerialization.data(withJSONObject: [
             "parent_guid": library.id,
             "page": page,
@@ -162,8 +162,10 @@ public actor FnOSClient: ServerLibrary {
         for row in pageData.rows {
             decoded.append(try FnOSMapper.item(row, base: serverURL))
         }
-        let fetched = (pagedCounts[library.id] ?? 0) + decoded.count
-        pagedCounts[library.id] = fetched
+        var seen = pagedSeenIDs[library.id] ?? []
+        for item in decoded { seen.insert(item.id) }
+        pagedSeenIDs[library.id] = seen
+        let fetched = seen.count
 
         if pageData.hasMore == true {
             guard !decoded.isEmpty else { throw MediaSourceError.decoding("FnOS empty page with has_more=true") }
@@ -198,10 +200,11 @@ public actor FnOSClient: ServerLibrary {
         return try pageData.rows.map { try FnOSMapper.item($0, base: serverURL) }
     }
 
-    private static func isSublistAuthoritative(rowCount: Int, total: Int?, hasMore: Bool?) -> Bool {
+    private static func isSublistAuthoritative(items: [ServerItem], total: Int?, hasMore: Bool?) -> Bool {
         if hasMore == true { return false }
         guard let total, total >= 0 else { return false }
-        return rowCount >= total
+        let uniqueCount = Set(items.map(\.id)).count
+        return uniqueCount >= total
     }
 
     public func seasons(ofShow showID: String) async throws -> [ServerItem] {
@@ -218,7 +221,7 @@ public actor FnOSClient: ServerLibrary {
         }
         return ServerSublistResult(
             items: items,
-            authoritativeComplete: Self.isSublistAuthoritative(rowCount: items.count, total: page.total, hasMore: page.hasMore)
+            authoritativeComplete: Self.isSublistAuthoritative(items: items, total: page.total, hasMore: page.hasMore)
         )
     }
 
@@ -239,7 +242,7 @@ public actor FnOSClient: ServerLibrary {
         }
         return ServerSublistResult(
             items: items,
-            authoritativeComplete: Self.isSublistAuthoritative(rowCount: items.count, total: page.total, hasMore: page.hasMore)
+            authoritativeComplete: Self.isSublistAuthoritative(items: items, total: page.total, hasMore: page.hasMore)
         )
     }
 
@@ -474,7 +477,16 @@ private enum FnOSMapper {
     }
 
     static func int(_ v: Any?) -> Int? {
-        if let n = v as? NSNumber { return n.intValue }
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let objCType = String(cString: n.objCType)
+            if objCType == "f" || objCType == "d" {
+                let d = n.doubleValue
+                guard d.isFinite, d.rounded(.towardZero) == d, let exact = Int(exactly: d) else { return nil }
+                return exact
+            }
+            return n.intValue
+        }
         if let s = v as? String { return Int(s) }
         return nil
     }
@@ -599,6 +611,34 @@ private enum FnOSMapper {
                 ))
             }
         }
+        let versionsAuthoritative: Bool
+        if kind == .movie || kind == .episode || kind == .video {
+            let uniqueVersionCount = Set(versions.map(\.id)).count
+            let totalVersions = int(
+                row["total_versions"] ?? row["version_total"] ?? row["media_total"]
+                    ?? row["media_count"] ?? row["file_count"] ?? row["files_count"]
+                    ?? row["versions_count"] ?? row["totalVersions"] ?? row["mediaCount"] ?? row["fileCount"]
+            )
+            let versionsHasMore = bool(
+                row["versions_has_more"] ?? row["media_has_more"] ?? row["files_has_more"]
+                    ?? row["versionsHasMore"] ?? row["mediaHasMore"] ?? row["filesHasMore"]
+            )
+            let versionsComplete = bool(
+                row["versions_complete"] ?? row["media_complete"] ?? row["files_complete"]
+                    ?? row["versionsComplete"] ?? row["mediaComplete"] ?? row["filesComplete"]
+            )
+            if versionsHasMore == true || versionsComplete == false {
+                versionsAuthoritative = false
+            } else if let totalVersions {
+                versionsAuthoritative = totalVersions >= 0 && uniqueVersionCount >= totalVersions
+            } else if versionsComplete == true || versionsHasMore == false {
+                versionsAuthoritative = true
+            } else {
+                versionsAuthoritative = false
+            }
+        } else {
+            versionsAuthoritative = true
+        }
         return ServerItem(
             id: id,
             kind: kind,
@@ -618,7 +658,8 @@ private enum FnOSMapper {
             playbackPosition: double(row["ts"] ?? row["position"] ?? row["playback_position"]) ?? 0,
             versions: versions,
             tmdbID: int(row["tmdb_id"]),
-            imdbID: string(row["imdb_id"])
+            imdbID: string(row["imdb_id"]),
+            versionsAuthoritative: versionsAuthoritative
         )
     }
 }

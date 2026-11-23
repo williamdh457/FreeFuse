@@ -376,9 +376,25 @@ enum CloudJSON {
         return nil
     }
     static func number(_ v: Any?) -> Int64? {
-        if let n = v as? NSNumber { return n.int64Value }
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let objCType = String(cString: n.objCType)
+            if objCType == "f" || objCType == "d" {
+                let d = n.doubleValue
+                guard d.isFinite, d.rounded(.towardZero) == d,
+                      let exact = Int64(exactly: d) else { return nil }
+                return exact
+            }
+            if objCType == "Q" {
+                return Int64(exactly: n.uint64Value)
+            }
+            return n.int64Value
+        }
         if let s = v as? String { return Int64(s) }
         return nil
+    }
+    static func integer(_ v: Any?) -> Int? {
+        number(v).flatMap(Int.init(exactly:))
     }
     static func bool(_ v: Any?) -> Bool? {
         if let b = v as? Bool { return b }

@@ -36,6 +36,10 @@ actor LocalPlaybackSession: PlaybackDriver {
     deinit { loop?.cancel(); cancellation.cancel(); engine.close() }
 
     func start(headless: Bool, muted: Bool) async throws {
+        try await start(headless: headless, muted: muted, beforePlay: nil)
+    }
+
+    func start(headless: Bool, muted: Bool, beforePlay: (@MainActor @Sendable (PlayerEngine) -> Void)?) async throws {
         guard !started, !closed else { throw BackendError.cancelled }
         if muted { desiredVolume = 0 }
         var request = playable.openRequest()
@@ -51,6 +55,10 @@ actor LocalPlaybackSession: PlaybackDriver {
         guard !closed else { engine.close(); throw BackendError.cancelled }
         engine.setVolume(desiredVolume); engine.setRate(desiredRate)
         if let sidecar { engine.selectSubtitle(.external(sidecar.path)) }
+        if let beforePlay {
+            await MainActor.run { beforePlay(engine) }
+            guard !closed else { engine.close(); throw BackendError.cancelled }
+        }
         engine.play()
         started = true
         loop = Task { [weak self] in

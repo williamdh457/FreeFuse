@@ -331,6 +331,19 @@ public struct DVDVTSIFO: Equatable, Sendable {
     public let vtsn: Int
     public let pttSRPT: [Int: [DVDPTTEntry]]
     public let pgcs: [Int: DVDPGCInfo]
+    public let menuPGCs: [Int: DVDPGCInfo]
+
+    public init(
+        vtsn: Int,
+        pttSRPT: [Int: [DVDPTTEntry]],
+        pgcs: [Int: DVDPGCInfo],
+        menuPGCs: [Int: DVDPGCInfo] = [:]
+    ) {
+        self.vtsn = vtsn
+        self.pttSRPT = pttSRPT
+        self.pgcs = pgcs
+        self.menuPGCs = menuPGCs
+    }
 }
 
 /// Bounds-checked parser for `VIDEO_TS.IFO` (`TT_SRPT`) and `VTS_xx_0.IFO` (`VTS_PTT_SRPT` + `VTS_PGCI`).
@@ -386,7 +399,15 @@ public enum DVDIFOParser {
         return entries
     }
 
-    /// Parses `VTS_xx_0.IFO` `VTS_PTT_SRPT` (at `0xC8`) and `VTS_PGCI` (at `0xCC`).
+    /// Parses `VIDEO_TS.IFO` `VMGM_PGCI_UT` (sector pointer at `0xC8`) for VMGM menu PGCs.
+    public static func parseVMGMMenuPGCs(_ data: Data) -> [Int: DVDPGCInfo] {
+        guard data.count >= 0xCC, data.count <= 16 << 20 else { return [:] }
+        let bytes = [UInt8](data)
+        guard String(bytes: bytes.prefix(12), encoding: .ascii) == "DVDVIDEO-VMG" else { return [:] }
+        return parsePGCIUT(bytes, sectorOffset: 0xC8)
+    }
+
+    /// Parses `VTS_xx_0.IFO` `VTS_PTT_SRPT` (at `0xC8`), `VTS_PGCI` (at `0xCC`), and `VTSM_PGCI_UT` (at `0xD0`).
     public static func parseVTSI(_ data: Data, vtsn: Int) -> DVDVTSIFO? {
         guard data.count >= 0xD0, data.count <= 16 << 20 else { return nil }
         let bytes = [UInt8](data)
@@ -394,8 +415,9 @@ public enum DVDIFOParser {
 
         let pttSRPT = parseVTSPttSRPT(bytes)
         let pgcs = parseVTSPGCI(bytes)
-        if pttSRPT.isEmpty && pgcs.isEmpty { return nil }
-        return DVDVTSIFO(vtsn: vtsn, pttSRPT: pttSRPT, pgcs: pgcs)
+        let menuPGCs = bytes.count >= 0xD4 ? parsePGCIUT(bytes, sectorOffset: 0xD0) : [:]
+        if pttSRPT.isEmpty && pgcs.isEmpty && menuPGCs.isEmpty { return nil }
+        return DVDVTSIFO(vtsn: vtsn, pttSRPT: pttSRPT, pgcs: pgcs, menuPGCs: menuPGCs)
     }
 
     private static func parseVTSPttSRPT(_ bytes: [UInt8]) -> [Int: [DVDPTTEntry]] {
@@ -436,7 +458,30 @@ public enum DVDIFOParser {
 
     private static func parseVTSPGCI(_ bytes: [UInt8]) -> [Int: DVDPGCInfo] {
         guard let sector = u32(bytes, 0xCC), sector > 0 else { return [:] }
+        return parsePGCIT(bytes, table: sector * 2048)
+    }
+
+    private static func parsePGCIUT(_ bytes: [UInt8], sectorOffset: Int) -> [Int: DVDPGCInfo] {
+        guard let sector = u32(bytes, sectorOffset), sector > 0 else { return [:] }
         let table = sector * 2048
+        guard table >= 2048, table + 8 <= bytes.count else { return [:] }
+        guard let nrOfLUs = u16(bytes, table), let lastByte = u32(bytes, table + 4),
+              nrOfLUs > 0, nrOfLUs <= 99 else { return [:] }
+        let limit = min(bytes.count, table + lastByte + 1)
+        for i in 0..<nrOfLUs {
+            let luOff = table + 8 + i * 8
+            guard luOff + 8 <= limit else { break }
+            guard let rel = u32(bytes, luOff + 4), rel >= 8 + nrOfLUs * 8 else { continue }
+            let pgcitTable = table + rel
+            let parsed = parsePGCIT(bytes, table: pgcitTable)
+            if !parsed.isEmpty {
+                return parsed
+            }
+        }
+        return [:]
+    }
+
+    private static func parsePGCIT(_ bytes: [UInt8], table: Int) -> [Int: DVDPGCInfo] {
         guard table >= 2048, table + 8 <= bytes.count else { return [:] }
         guard let count = u16(bytes, table), let lastByte = u32(bytes, table + 4),
               count > 0, count <= 4096 else { return [:] }
@@ -971,6 +1016,7 @@ public final class DVDVMInterpreter: @unchecked Sendable {
 private final class DVDCellSlicedSource: ByteSource, @unchecked Sendable {
     private let backing: ConcatSource
     private let ranges: [(logical: Int64, physical: Int64, length: Int64)]
+    let cellEndBoundaries: [(endOffset: Int64, cellCommandNumber: Int)]
     public let size: Int64?
 
     init(paths: [String], cells: [DVDCellSectorRange]) throws {
@@ -978,6 +1024,7 @@ private final class DVDCellSlicedSource: ByteSource, @unchecked Sendable {
         self.backing = concat
         let totalBytes = concat.size ?? 0
         var built: [(logical: Int64, physical: Int64, length: Int64)] = []
+        var boundaries: [(endOffset: Int64, cellCommandNumber: Int)] = []
         var logicalOffset: Int64 = 0
         for cell in cells {
             let physical = Int64(cell.firstSector) * 2048
@@ -987,14 +1034,17 @@ private final class DVDCellSlicedSource: ByteSource, @unchecked Sendable {
                 if clampedLen > 0 {
                     built.append((logicalOffset, physical, clampedLen))
                     logicalOffset += clampedLen
+                    boundaries.append((logicalOffset, cell.cellCommandNumber))
                 }
             }
         }
         if built.isEmpty {
             self.ranges = totalBytes > 0 ? [(0, 0, totalBytes)] : []
+            self.cellEndBoundaries = []
             self.size = concat.size
         } else {
             self.ranges = built
+            self.cellEndBoundaries = boundaries
             self.size = logicalOffset
         }
     }
@@ -1046,6 +1096,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     private var menuVOBs: [String] = []
     private var titleVOBSets: [Int: [String]] = [:]
     private var titleEntries: [DVDTitleEntry] = []
+    private var vmgmMenuPGCs: [Int: DVDPGCInfo] = [:]
     private var vtsIFOs: [Int: DVDVTSIFO] = [:]
     private var menuButtonSetsByPath: [String: [DVDNavButtonSet]] = [:]
     private var menuButtonSets: [DVDNavButtonSet] = []
@@ -1054,6 +1105,9 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     private var menuStartPTM90kHz: UInt32 = 0
 
     private var activeSource: ByteSource?
+    private var activeCellBoundaries: [(endOffset: Int64, cellCommandNumber: Int)] = []
+    private var nextCellBoundaryIndex: Int = 0
+    private var postCommandsTriggeredForCurrentProgram = false
     private var currentTarget: ProgramTarget = .menu(domain: .vmgm, vts: 0, menuID: 0)
     private var pendingProgramTarget: ProgramTarget?
     private var resumeTarget: ProgramTarget?
@@ -1063,6 +1117,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
     private var selectedButtonIndex: Int = 1 // 1-based
     private var inMenu: Bool = false
     private var currentDomain: DVDMenuDomain = .vmgm
+    private var currentMenuID: Int = 0
     private var currentTitle: Int = 1
     private var currentVTS: Int = 1
     private var currentVTSTitle: Int = 1
@@ -1098,6 +1153,13 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         lock.lock()
         defer { lock.unlock() }
         return currentDomain
+    }
+
+    /// Currently active DVD menu ID (e.g. 2=Title, 3=Root, 4=Subpicture, 5=Audio, 6=Angle, 7=PTT), or 0 when in a title.
+    public var activeMenuID: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentMenuID
     }
 
     /// Parsed `VIDEO_TS.IFO` `TT_SRPT` entries (1-based title number -> VTS/VTS_TTN).
@@ -1176,13 +1238,29 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         if !menuVOBs.isEmpty {
             let initialDomain: DVDMenuDomain = vmgmMenuVOB != nil ? .vmgm : .vtsm
             let initialVTS = vmgmMenuVOB != nil ? 0 : (vtsmMenuVOBs.keys.sorted().first ?? 1)
+            let initialMenuID = initialDomain == .vmgm ? 2 : 3
             let initialPaths = resolveMenuPathsLocked(domain: initialDomain, vts: initialVTS)
-            scanMenuButtonsLocked(from: initialPaths)
-            if let menuSrc = try? ConcatSource(paths: initialPaths) {
-                activeSource = menuSrc
-                currentTarget = .menu(domain: initialDomain, vts: initialVTS, menuID: 0)
+            if let menuPGC = resolveMenuPGCLocked(domain: initialDomain, vts: initialVTS, menuID: initialMenuID),
+               !menuPGC.cells.isEmpty,
+               let sliced = try? DVDCellSlicedSource(paths: initialPaths, cells: menuPGC.cells) {
+                activeSource = sliced
+                activeCellBoundaries = sliced.cellEndBoundaries
+                currentPGCN = menuPGC.pgcn
+                currentMenuID = initialMenuID
+                scanMenuButtonsLocked(from: sliced)
+                currentTarget = .menu(domain: initialDomain, vts: initialVTS, menuID: initialMenuID)
                 currentDomain = initialDomain
                 inMenu = !buttons.isEmpty
+            } else {
+                scanMenuButtonsLocked(from: initialPaths)
+                if let menuSrc = try? ConcatSource(paths: initialPaths) {
+                    activeSource = menuSrc
+                    activeCellBoundaries = []
+                    currentMenuID = 0
+                    currentTarget = .menu(domain: initialDomain, vts: initialVTS, menuID: 0)
+                    currentDomain = initialDomain
+                    inMenu = !buttons.isEmpty
+                }
             }
         }
         if activeSource == nil {
@@ -1190,6 +1268,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                 let resolved = resolveInitialPGCNLocked(vts: firstEntry.vtsn, vtsTitle: firstEntry.vtsTitleNumber)
                 if let src = makeTitleSourceLocked(vts: firstEntry.vtsn, pgcn: resolved.pgcn, startProgram: resolved.pgn) {
                     activeSource = src
+                    activeCellBoundaries = (src as? DVDCellSlicedSource)?.cellEndBoundaries ?? []
                     currentTitle = firstEntry.titleNumber
                     currentVTS = firstEntry.vtsn
                     currentVTSTitle = firstEntry.vtsTitleNumber
@@ -1225,14 +1304,75 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         lock.lock()
         let cancelledNow = cancelled
         let src = activeSource
+        var effectiveCount = count
+        if nextCellBoundaryIndex < activeCellBoundaries.count {
+            for idx in nextCellBoundaryIndex..<activeCellBoundaries.count {
+                let boundary = activeCellBoundaries[idx]
+                if boundary.cellCommandNumber >= 1, boundary.endOffset > offset {
+                    let remaining = boundary.endOffset - offset
+                    if remaining < Int64(effectiveCount) {
+                        effectiveCount = Int(remaining)
+                    }
+                    break
+                }
+            }
+        }
         lock.unlock()
         guard !cancelledNow else { throw HTTPSourceError.cancelled }
         guard let src else { return Data() }
-        let data = try src.read(at: offset, count: count)
-        if !data.isEmpty {
-            lock.lock()
-            streamOffset = offset + Int64(data.count)
-            lock.unlock()
+        let data = try src.read(at: offset, count: effectiveCount)
+
+        var emitted: [DiscNavigationAction] = []
+        var handler: ((DiscNavigationAction) -> Void)?
+        lock.lock()
+        if activeSource === src {
+            if !data.isEmpty {
+                let endOffset = offset + Int64(data.count)
+                streamOffset = endOffset
+                while nextCellBoundaryIndex < activeCellBoundaries.count,
+                      endOffset >= activeCellBoundaries[nextCellBoundaryIndex].endOffset {
+                    let boundary = activeCellBoundaries[nextCellBoundaryIndex]
+                    nextCellBoundaryIndex += 1
+                    if boundary.cellCommandNumber >= 1 {
+                        emitted.append(contentsOf: executeCellCommandLocked(number: boundary.cellCommandNumber))
+                        if pendingProgramTarget != nil {
+                            postCommandsTriggeredForCurrentProgram = true
+                            break
+                        }
+                    }
+                }
+                if !postCommandsTriggeredForCurrentProgram,
+                   pendingProgramTarget == nil,
+                   let totalSize = src.size,
+                   totalSize > 0,
+                   endOffset >= totalSize {
+                    postCommandsTriggeredForCurrentProgram = true
+                    emitted.append(contentsOf: executePostCommandsLocked())
+                }
+            } else if !postCommandsTriggeredForCurrentProgram, pendingProgramTarget == nil {
+                while nextCellBoundaryIndex < activeCellBoundaries.count {
+                    let boundary = activeCellBoundaries[nextCellBoundaryIndex]
+                    nextCellBoundaryIndex += 1
+                    if boundary.cellCommandNumber >= 1 {
+                        emitted.append(contentsOf: executeCellCommandLocked(number: boundary.cellCommandNumber))
+                        if pendingProgramTarget != nil {
+                            postCommandsTriggeredForCurrentProgram = true
+                            break
+                        }
+                    }
+                }
+                if !postCommandsTriggeredForCurrentProgram, pendingProgramTarget == nil {
+                    postCommandsTriggeredForCurrentProgram = true
+                    emitted.append(contentsOf: executePostCommandsLocked())
+                }
+            }
+            if !emitted.isEmpty {
+                handler = programChangeHandler
+            }
+        }
+        lock.unlock()
+        if let handler {
+            for action in emitted { handler(action) }
         }
         return data
     }
@@ -1273,9 +1413,8 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         var emitted: [DiscNavigationAction] = []
         var handler: ((DiscNavigationAction) -> Void)?
         lock.lock()
-        if let postCmds = vtsIFOs[currentVTS]?.pgcs[currentPGCN]?.postCommands, !postCmds.isEmpty {
-            let action = vm.executeProgram(postCmds)
-            emitted.append(contentsOf: applyVMActionLocked(action, depth: 0))
+        emitted = executePostCommandsLocked()
+        if !emitted.isEmpty {
             handler = programChangeHandler
         }
         lock.unlock()
@@ -1293,10 +1432,8 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         var emitted: [DiscNavigationAction] = []
         var handler: ((DiscNavigationAction) -> Void)?
         lock.lock()
-        if let cellCmds = vtsIFOs[currentVTS]?.pgcs[currentPGCN]?.cellCommands,
-           number <= cellCmds.count {
-            let action = vm.execute(cellCmds[number - 1])
-            emitted.append(contentsOf: applyVMActionLocked(action, depth: 0))
+        emitted = executeCellCommandLocked(number: number)
+        if !emitted.isEmpty {
             handler = programChangeHandler
         }
         lock.unlock()
@@ -1306,21 +1443,68 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         return emitted
     }
 
+    private func currentPGCInfoLocked() -> DVDPGCInfo? {
+        if inMenu {
+            if currentDomain == .vtsm {
+                return vtsIFOs[currentVTS]?.menuPGCs[currentPGCN]
+            }
+            return vmgmMenuPGCs[currentPGCN]
+        }
+        return vtsIFOs[currentVTS]?.pgcs[currentPGCN]
+    }
+
+    private func executePostCommandsLocked() -> [DiscNavigationAction] {
+        guard let postCmds = currentPGCInfoLocked()?.postCommands, !postCmds.isEmpty else { return [] }
+        let action = vm.executeProgram(postCmds)
+        return applyVMActionLocked(action, depth: 0)
+    }
+
+    private func executeCellCommandLocked(number: Int) -> [DiscNavigationAction] {
+        guard number >= 1,
+              let cellCmds = currentPGCInfoLocked()?.cellCommands,
+              number <= cellCmds.count else { return [] }
+        let action = vm.execute(cellCmds[number - 1])
+        return applyVMActionLocked(action, depth: 0)
+    }
+
     private func applyProgramTargetLocked(_ target: ProgramTarget) {
         cancelled = false
         streamOffset = 0
+        activeCellBoundaries = []
+        nextCellBoundaryIndex = 0
+        postCommandsTriggeredForCurrentProgram = false
         currentTarget = target
         switch target {
-        case .menu(let domain, let vts, _):
+        case .menu(let domain, let vts, let menuID):
             let paths = resolveMenuPathsLocked(domain: domain, vts: vts)
-            scanMenuButtonsLocked(from: paths)
-            if let menuSrc = try? ConcatSource(paths: paths) {
-                activeSource = menuSrc
+            if domain == .vtsm && vts > 0 {
+                currentVTS = vts
+            }
+            currentMenuID = menuID
+            if let menuPGC = resolveMenuPGCLocked(domain: domain, vts: vts, menuID: menuID) {
+                currentPGCN = menuPGC.pgcn
+                if !menuPGC.cells.isEmpty,
+                   let sliced = try? DVDCellSlicedSource(paths: paths, cells: menuPGC.cells) {
+                    activeSource = sliced
+                    activeCellBoundaries = sliced.cellEndBoundaries
+                    scanMenuButtonsLocked(from: sliced)
+                } else {
+                    scanMenuButtonsLocked(from: paths)
+                    if let menuSrc = try? ConcatSource(paths: paths) {
+                        activeSource = menuSrc
+                    }
+                }
+            } else {
+                scanMenuButtonsLocked(from: paths)
+                if let menuSrc = try? ConcatSource(paths: paths) {
+                    activeSource = menuSrc
+                }
             }
             currentDomain = domain
             inMenu = !buttons.isEmpty || !paths.isEmpty
             renderButtonOverlayLocked()
         case .title(let titleNumber, let vts, let vtsTitle, let pgcn, let startProgram):
+            currentMenuID = 0
             currentTitle = titleNumber
             currentVTS = vts
             currentVTSTitle = vtsTitle
@@ -1329,6 +1513,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
             currentDomain = .title
             if let src = makeTitleSourceLocked(vts: vts, pgcn: pgcn, startProgram: startProgram) {
                 activeSource = src
+                activeCellBoundaries = (src as? DVDCellSlicedSource)?.cellEndBoundaries ?? []
             }
             inMenu = false
             overlay.clear()
@@ -1543,6 +1728,7 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
             if file.caseInsensitiveCompare("VIDEO_TS.IFO") == .orderedSame {
                 if fsize <= 16 << 20, let data = try? Data(contentsOf: URL(fileURLWithPath: full)) {
                     titleEntries = DVDIFOParser.parseVMGI(data)
+                    vmgmMenuPGCs = DVDIFOParser.parseVMGMMenuPGCs(data)
                 }
             } else if let m = vtsIFOPattern.firstMatch(in: file, range: range),
                       let r1 = Range(m.range(at: 1), in: file), let vts = Int(file[r1]) {
@@ -1608,6 +1794,52 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
                 return [firstVTSM]
             }
             return menuVOBs
+        }
+    }
+
+    private func resolveMenuPGCLocked(domain: DVDMenuDomain, vts: Int, menuID: Int) -> DVDPGCInfo? {
+        let table: [Int: DVDPGCInfo]
+        switch domain {
+        case .vtsm:
+            table = vtsIFOs[vts]?.menuPGCs ?? vtsIFOs[currentVTS]?.menuPGCs ?? [:]
+        case .firstPlay, .vmgm, .title:
+            table = vmgmMenuPGCs
+        }
+        guard !table.isEmpty else { return nil }
+        if menuID > 0 {
+            if let entryMatch = table.values.first(where: { $0.isEntryPGC && ($0.entryTitleNumber & 0x0F) == menuID }) {
+                return entryMatch
+            }
+            if let idMatch = table.values.first(where: { ($0.entryTitleNumber & 0x0F) == menuID }) {
+                return idMatch
+            }
+            if let pgcnMatch = table[menuID] {
+                return pgcnMatch
+            }
+        }
+        let defaultMenuID = (domain == .vtsm) ? 3 : 2
+        if let defaultMatch = table.values.first(where: { $0.isEntryPGC && ($0.entryTitleNumber & 0x0F) == defaultMenuID }) {
+            return defaultMatch
+        }
+        if let anyEntry = table.values.sorted(by: { $0.pgcn < $1.pgcn }).first(where: { $0.isEntryPGC }) {
+            return anyEntry
+        }
+        return table.keys.sorted().first.flatMap { table[$0] }
+    }
+
+    private func scanMenuButtonsLocked(from source: ByteSource) {
+        let readLimit = min(4 << 20, Int(min(Int64(Int.max), source.size ?? Int64(4 << 20))))
+        let chunk = readLimit > 0 ? ((try? source.read(at: 0, count: readLimit)) ?? Data()) : Data()
+        let found = DVDNavPackParser.parseButtonSets(in: chunk)
+        menuButtonSets = found
+        forcedActivatedForSetIndex = -1
+        if let first = found.first {
+            menuStartPTM90kHz = first.effectiveStartPTM90kHz
+            applyButtonSetLocked(index: 0)
+        } else {
+            activeButtonSetIndex = -1
+            buttons = []
+            selectedButtonIndex = 1
         }
     }
 
@@ -1813,8 +2045,8 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
 
         case .setStreams(let audio, let subtitle):
             var out: [DiscNavigationAction] = []
-            if let audio { out.append(.selectAudio(audio)) }
-            if let subtitle { out.append(.selectSubtitle(subtitle >= 62 ? nil : subtitle)) }
+            if let audio { out.append(.selectAudio(audio, generation: _programGeneration)) }
+            if let subtitle { out.append(.selectSubtitle(subtitle >= 62 ? nil : subtitle, generation: _programGeneration)) }
             return out
 
         case .resume:
@@ -1882,10 +2114,18 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         )
         pendingProgramTarget = target
         _programGeneration &+= 1
+        let gen = _programGeneration
         let primary: DiscNavigationAction = emitJumpTitle
-            ? .jumpTitle(titleNumber, generation: _programGeneration)
-            : .programChanged(generation: _programGeneration)
-        return [primary] + extraActions
+            ? .jumpTitle(titleNumber, generation: gen)
+            : .programChanged(generation: gen)
+        let taggedExtras: [DiscNavigationAction] = extraActions.map { act in
+            switch act {
+            case .selectAudio(let idx, _): return .selectAudio(idx, generation: gen)
+            case .selectSubtitle(let idx, _): return .selectSubtitle(idx, generation: gen)
+            default: return act
+            }
+        }
+        return [primary] + taggedExtras
     }
 
     private func resolveDiscHighlightColorLocked(for button: DVDButton) -> (border: (r: UInt8, g: UInt8, b: UInt8, a: UInt8), fill: (r: UInt8, g: UInt8, b: UInt8, a: UInt8))? {
@@ -1896,8 +2136,11 @@ public final class DVDMenuSource: ByteSource, DiscMenuController, @unchecked Sen
         let slColi = table[button.colorGroup - 1].selectColor
         guard slColi != 0 else { return nil }
 
-        // Find the PGC CLUT (current VTS or first available VTS with a non-empty CLUT).
-        let clut = vtsIFOs[currentVTS]?.pgcs[currentPGCN]?.clut
+        // Find the PGC CLUT (active menu/title PGC first, then current VTS or any VTS with a non-empty CLUT).
+        let activeCLUT = currentPGCInfoLocked()?.clut
+        let titleCLUT = vtsIFOs[currentVTS]?.pgcs[currentPGCN]?.clut
+        let clut = (activeCLUT?.isEmpty == false ? activeCLUT : nil)
+            ?? (titleCLUT?.isEmpty == false ? titleCLUT : nil)
             ?? vtsIFOs[currentVTS]?.pgcs.values.first(where: { !$0.clut.isEmpty })?.clut
             ?? vtsIFOs.values.flatMap(\.pgcs.values).first(where: { !$0.clut.isEmpty })?.clut
         guard let clut, clut.count == 16 else { return nil }
