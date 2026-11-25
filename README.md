@@ -10,6 +10,8 @@ Mac 画中画使用 AVPlayerLayer + 本机 HLS 转封装，已实际验证浮窗
 
 已对本机 `/Applications/Infuse.app` 8.5.9 做只读结构检查，并核对一个小型重连方法。证据、推断和自主实现的对应关系见 [本机内核观察](docs/local-infuse-engine.md)。未修改 Infuse，也未复制私有 shader。
 
+第三方可用 `freefuse://search?q=片名` 搜索本地资料库，或用 `freefuse://movie/电影TMDB编号`、`freefuse://series/剧集TMDB编号-季号-集号` 打开已入库条目。剧集链接可省略季号和集号，电影和剧集链接加 `?play` 可直接播放。`freefuse://play?url=…&sub=…&time=…` 接收单个媒体链接、可选外挂字幕和秒数，`x-callback-url/play` 路径也可作为入口。媒体和字幕 URL 需分别做百分号编码。
+
 ## 构建
 
 需要当前 Mac 已安装的 FFmpeg/libass/libbluray、Rust 和 Swift。libdovi 已按批准的版本下载；首次在其他机器准备依赖前须取得下载许可。

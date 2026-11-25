@@ -47,9 +47,10 @@ for index, path in enumerate(paths):
             raise RuntimeError('player entered failed state')
         if path == 'Movies/Inception (2010).mkv':
             reference = a.output / 'ffmpeg-sdr.png'
-            # Untagged HD: players (and FuseCore) assume BT.709; FFmpeg's default would use BT.601 and coarse chroma.
-            run(['/opt/homebrew/bin/ffmpeg', '-v', 'error', '-y', '-ss', '3', '-i', file, '-frames:v', '1', '-sws_flags', 'bilinear+accurate_rnd+full_chroma_int',
-                 '-vf', 'scale=in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=pc', reference])
+            # Untagged HD: players (and FuseCore) assume BT.709 with standard MPEG-2/H.264 left-sited 4:2:0 chroma;
+            # FFmpeg's swscale defaults to center-sited chroma unless in_h_chr_pos=0:in_v_chr_pos=128 is given.
+            run(['/opt/homebrew/bin/ffmpeg', '-v', 'error', '-y', '-ss', '3', '-i', file, '-frames:v', '1',
+                 '-vf', 'scale=in_color_matrix=bt709:out_color_matrix=bt709:in_range=tv:out_range=pc:in_h_chr_pos=0:in_v_chr_pos=128:flags=bilinear+accurate_rnd+full_chroma_int', reference])
             comparison = run(['/opt/homebrew/bin/ffmpeg', '-hide_banner', '-i', image, '-i', reference, '-lavfi', 'psnr', '-f', 'null', '-'])
             score = re.search(r'average:([\d.]+|inf)', comparison['output'])
             if not score: raise RuntimeError('missing PSNR')

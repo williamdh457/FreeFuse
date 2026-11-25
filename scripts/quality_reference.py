@@ -97,14 +97,6 @@ def fc_frame(binary, clip, at, out):
     return (float(m.group(1)) if m and out.exists() and not code else None), log
 
 
-def to_fusecore_encoding(src, dst):
-    """mpv 截图的 HDR→SDR 结果按 sRGB 显示约定编码（实测暗部符合 2.2 伽马：10/20/30% 灰 → 20/45/70），
-    FuseCore 按 BT.1886（2.4 伽马、203 nit 参考白）编码。先把 mpv 换算到 FuseCore 的约定，再比的才是色调映射/调色本身。
-    SDR 片两边都原样输出信号值，不需要换算。"""
-    subprocess.run([qc.FFMPEG, '-v', 'error', '-y', '-i', str(src), '-vf', "format=rgb24,lutrgb=r='255*pow(val/255\\,2.2/2.4)':g='255*pow(val/255\\,2.2/2.4)':b='255*pow(val/255\\,2.2/2.4)'",
-                    '-frames:v', '1', str(dst)], check=True)
-
-
 def small_rgb(png, w=240):
     """缩到 240 宽（面积平均），抵消缩放核/亚像素差异，只比颜色。"""
     r = subprocess.run([qc.FFMPEG, '-v', 'error', '-i', str(png), '-vf', f'scale={w}:-2:flags=area', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True, check=True)
@@ -180,8 +172,7 @@ def reference_suite(a, report):
             if mpts is None:
                 item.update(status='fail', problems=[f'mpv 抽帧失败：{mlog.strip()[-300:]}'], warnings=[])
             else:
-                if case['kind'] != 'sdr':
-                    conv = tmp / f'{case["name"]}-mpv-{profile}-as-fusecore.png'; to_fusecore_encoding(mpv_png, conv); mpv_png = conv
+                # Both FuseCore (--display-709 -> CGColorSpace.sRGB) and mpv gpu-next encode HDR->SDR to sRGB ~2.2 directly.
                 cmp = compare(fc_png, mpv_png); item.update(cmp)
                 if case.get('variant'): item['patches'] = patch_compare(case['variant'], fc_png, mpv_png)
                 problems, warnings = judge(case, cmp, profile)

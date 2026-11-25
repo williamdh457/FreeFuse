@@ -28,3 +28,5 @@ Android/local.properties
 *.tmp
 *.part
 *.swp
+__pycache__/
+*.py[cod]
