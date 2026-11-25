@@ -95,4 +95,39 @@ final class AvailabilityTests: XCTestCase {
         XCTAssertTrue(version.isPlayable)
         XCTAssertEqual(version.sourceName, "移动硬盘")
     }
+
+    func testOfflineSourceSkipsFrameExtractionAndKeepsCachedArtwork() async throws {
+        let samples = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Samples/Movies")
+        let registry = SourceRegistry(fileURL: temp.appendingPathComponent("sources.json"))
+        let backend = try FreeFuseBackend(configuration: BackendConfiguration(dataDirectory: temp.appendingPathComponent("data"),
+            cacheDirectory: temp.appendingPathComponent("cache"), onlineMetadata: false), registry: registry)
+        var config = SourceConfiguration.local(samples, name: "离线盘")
+        config.indexing = SourceIndexingOptions(preCacheArtwork: false)
+        let id = try await backend.addSource(config)
+        _ = try await backend.scan(connectionID: id)
+        let movies = try await backend.store.movies()
+        let first = try XCTUnwrap(movies.first { $0.movie.title == "Inception" })
+        let second = try XCTUnwrap(movies.first { $0.movie.title == "The Matrix" })
+
+        // Pre-generate artwork for `first` while online, leave `second` without cached artwork.
+        let cached = try await backend.prepareArtwork(for: .movie(first.id))
+        XCTAssertGreaterThan(cached.width, 0)
+
+        // Mark source offline.
+        let srcIDs = try await backend.store.sources().compactMap(\.id)
+        try await backend.store.setOnline(false, sourceIDs: srcIDs)
+
+        // Cached artwork still resolves immediately offline without calling resolve/frame extraction.
+        let stillThere = try await backend.prepareArtwork(for: .movie(first.id))
+        XCTAssertEqual(stillThere.url, cached.url)
+
+        // Uncached offline movie refuses to probe/extract frames (0 I/O, 0 traffic) and throws imageUnavailable.
+        do {
+            _ = try await backend.prepareArtwork(for: .movie(second.id))
+            XCTFail("offline source without cached artwork must not run frame extraction")
+        } catch BackendError.imageUnavailable {
+            // Expected.
+        }
+    }
 }

@@ -107,6 +107,8 @@ extension FreeFuseBackend {
                 var result = ScanSummary()
                 var present = Set<Int64>(); var shows: [String: Int64] = [:]; var ownedShows = Set<Int64>()
                 for item in snapshot {
+                    let posterURL = Self.indexedArtwork(item.posterURL, id: item.id, asset: .poster, config: config)
+                    let backdropURL = Self.indexedArtwork(item.backdropURL, id: item.id, asset: .backdrop, config: config)
                     let old = try Row.fetchOne(db, sql: "SELECT * FROM server_binding WHERE connectionID = ? AND libraryID = ? AND itemID = ? LIMIT 1",
                         arguments: [config.id.uuidString, library.id, item.id])
                     var movieID: Int64?, seriesID: Int64?, episodeID: Int64?
@@ -125,17 +127,17 @@ extension FreeFuseBackend {
                         if ownsMetadata {
                             series!.sortTitle = item.sortTitle ?? TitleNormalizer.sortTitle(item.title)
                             series!.rating = item.rating
-                            if series!.posterURL != Self.safeURL(item.posterURL) { series!.posterPath = nil }
+                            if series!.posterURL != posterURL { series!.posterPath = nil }
                             series!.title = item.title; series!.overview = item.overview; series!.year = item.year
-                            series!.posterURL = Self.safeURL(item.posterURL); series!.backdropURL = Self.safeURL(item.backdropURL)
+                            series!.posterURL = posterURL; series!.backdropURL = backdropURL
                             series!.metadataSource = "server"; series!.metadataUpdatedAt = Date()
                         }
                         else if !series!.isLocked {
                             // Keep the local title; only fill gaps from the server.
                             series!.overview = series!.overview ?? item.overview; series!.year = series!.year ?? item.year
                             series!.rating = series!.rating ?? item.rating
-                            if series!.posterURL == nil && series!.posterPath == nil { series!.posterURL = Self.safeURL(item.posterURL) }
-                            if series!.backdropURL == nil { series!.backdropURL = Self.safeURL(item.backdropURL) }
+                            if series!.posterURL == nil && series!.posterPath == nil { series!.posterURL = posterURL }
+                            if series!.backdropURL == nil { series!.backdropURL = backdropURL }
                         }
                         series!.tmdbID = series!.tmdbID ?? item.tmdbID; series!.imdbID = series!.imdbID ?? item.imdbID
                         if series!.id == nil { series = try series!.insertAndFetch(db); result.newSeriesIDs[result.newSeriesIDs.count - 1] = series!.id! }
@@ -145,7 +147,7 @@ extension FreeFuseBackend {
                     } else if item.kind == .season {
                         guard let show = item.seriesID.flatMap({ shows[$0] }), let number = item.seasonNumber else { continue }
                         if try Season.filter(Column("seriesID") == show && Column("seasonNumber") == number).fetchOne(db) == nil {
-                            try Season(seriesID: show, seasonNumber: number, title: item.title, posterURL: Self.safeURL(item.posterURL)).insert(db)
+                            try Season(seriesID: show, seasonNumber: number, title: item.title, posterURL: posterURL).insert(db)
                         }
                         continue
                     } else if item.kind == .episode {
@@ -165,10 +167,10 @@ extension FreeFuseBackend {
                         let usableTitle = item.title == (fileStem as NSString).deletingPathExtension || item.title == fileStem ? nil : item.title
                         if episode.id == nil || ownedShows.contains(show) {
                             episode.title = usableTitle ?? parsed.episodeTitle ?? episode.title; episode.overview = item.overview
-                            episode.stillURL = Self.safeURL(item.posterURL)
+                            episode.stillURL = posterURL
                         } else {
                             episode.title = episode.title ?? usableTitle; episode.overview = episode.overview ?? item.overview
-                            episode.stillURL = episode.stillURL ?? Self.safeURL(item.posterURL)
+                            episode.stillURL = episode.stillURL ?? posterURL
                         }
                         if episode.id == nil { episode = try episode.insertAndFetch(db) } else { try episode.update(db) }
                         episodeID = episode.id
@@ -184,16 +186,16 @@ extension FreeFuseBackend {
                         ownsMetadata = Self.serverOwnsMetadata(movie!.metadataSource, isLocked: movie!.isLocked, matchKey: movie!.matchKey)
                         if ownsMetadata {
                             movie!.sortTitle = item.sortTitle ?? TitleNormalizer.sortTitle(item.title)
-                            if movie!.posterURL != Self.safeURL(item.posterURL) { movie!.posterPath = nil }
+                            if movie!.posterURL != posterURL { movie!.posterPath = nil }
                             movie!.title = item.title; movie!.overview = item.overview; movie!.year = item.year; movie!.rating = item.rating
-                            movie!.posterURL = Self.safeURL(item.posterURL); movie!.backdropURL = Self.safeURL(item.backdropURL)
+                            movie!.posterURL = posterURL; movie!.backdropURL = backdropURL
                             movie!.metadataSource = "server"; movie!.metadataUpdatedAt = Date()
                         }
                         else if !movie!.isLocked {
                             movie!.overview = movie!.overview ?? item.overview; movie!.year = movie!.year ?? item.year
                             movie!.rating = movie!.rating ?? item.rating
-                            if movie!.posterURL == nil && movie!.posterPath == nil { movie!.posterURL = Self.safeURL(item.posterURL) }
-                            if movie!.backdropURL == nil { movie!.backdropURL = Self.safeURL(item.backdropURL) }
+                            if movie!.posterURL == nil && movie!.posterPath == nil { movie!.posterURL = posterURL }
+                            if movie!.backdropURL == nil { movie!.backdropURL = backdropURL }
                         }
                         movie!.tmdbID = movie!.tmdbID ?? item.tmdbID; movie!.imdbID = movie!.imdbID ?? item.imdbID
                         if movie!.id == nil { movie = try movie!.insertAndFetch(db); result.newMovieIDs[result.newMovieIDs.count - 1] = movie!.id! }
@@ -237,7 +239,8 @@ extension FreeFuseBackend {
                     let pending = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM pending_playback WHERE connectionID = ? AND itemID = ?", arguments: [config.id.uuidString, item.id]) ?? 0
                     if pending == 0 {
                         let column = movieID != nil ? "movieID" : "episodeID"; let id = movieID ?? episodeID!
-                        var state = try PlaybackState.filter(Column(column) == id).fetchOne(db) ?? PlaybackState(movieID: movieID, episodeID: episodeID)
+                        var state = try PlaybackState.filter(Column("profileID") == LibraryProfile.defaultID && Column(column) == id).fetchOne(db)
+                            ?? PlaybackState(movieID: movieID, episodeID: episodeID)
                         state.position = item.isPlayed ? 0 : item.playbackPosition; state.isWatched = item.isPlayed; state.playCount = item.playCount
                         try state.save(db)
                     }
@@ -304,11 +307,18 @@ extension FreeFuseBackend {
         return title
     }
 
+    static func indexedArtwork(_ url: URL?, id: String, asset: ServerArtworkReference.Asset,
+                               config: SourceConfiguration) -> String? {
+        guard let url else { return nil }
+        if config.proxy != nil {
+            return ServerArtworkReference.item(id, asset: asset, connectionID: config.id)?.absoluteString
+        }
+        return safeURL(url)
+    }
+
     static func safeURL(_ url: URL?) -> String? {
-        guard let url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        parts.user = nil; parts.password = nil
-        parts.queryItems = parts.queryItems?.filter { !["token", "apikey", "api_key", "x-plex-token", "access_token"].contains($0.name.lowercased()) }
-        return parts.url?.absoluteString
+        guard let url else { return nil }
+        return SourceRegistry.strippingSensitiveQueryParameters(from: url)?.absoluteString
     }
 }
 

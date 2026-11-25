@@ -33,6 +33,7 @@ public actor BackendPlaybackSession {
     private let backend: FreeFuseBackend
     private let item: MediaItemRef?
     private let fileID: Int64?
+    private let profileID: Int64
     private var playable: PlayableItem
     private let directBinding: ServerBinding?
     private let sessionID = UUID().uuidString
@@ -46,11 +47,14 @@ public actor BackendPlaybackSession {
     private var lastSaved = Date.distantPast
     private var lastReported = Date.distantPast
     private var lastState = ""
+    private var webhookPaused: Bool?
     private var transitioning = false
     private var desiredVolume: Float = 1
     private var desiredRate: Float = 1
     private var negotiated: ServerPlaybackSession?
-    private let serverContext: BackendServerPlaybackContext?
+    private var serverContext: BackendServerPlaybackContext?
+    private let sourceLocation: (connectionID: UUID, path: String)?
+    private var smartDownloadsEvaluated = false
     private var timelineOffset: Double = 0
     private var externalPlayback: (position: Double, duration: Double, paused: Bool)?
     private var externalPlaybackID: UUID?
@@ -60,10 +64,14 @@ public actor BackendPlaybackSession {
     private var observers: [UUID: AsyncStream<BackendPlaybackSnapshot>.Continuation] = [:]
     private var discInteractiveMenus: Bool
 
-    init(backend: FreeFuseBackend, item: MediaItemRef?, fileID: Int64?, playable: PlayableItem, directBinding: ServerBinding? = nil,
-         negotiated: ServerPlaybackSession? = nil, serverContext: BackendServerPlaybackContext? = nil, discInteractiveMenus: Bool = false) {
+    init(backend: FreeFuseBackend, item: MediaItemRef?, fileID: Int64?, playable: PlayableItem,
+         profileID: Int64 = LibraryProfile.defaultID, directBinding: ServerBinding? = nil,
+         negotiated: ServerPlaybackSession? = nil, serverContext: BackendServerPlaybackContext? = nil,
+         sourceLocation: (connectionID: UUID, path: String)? = nil, discInteractiveMenus: Bool = false) {
         self.backend = backend; self.item = item; self.fileID = fileID; self.playable = playable; self.directBinding = directBinding
-        self.negotiated = negotiated; self.serverContext = serverContext; self.discInteractiveMenus = discInteractiveMenus
+        self.profileID = profileID
+        self.negotiated = negotiated; self.serverContext = serverContext; self.sourceLocation = sourceLocation
+        self.discInteractiveMenus = discInteractiveMenus
         timelineOffset = negotiated?.streamKind == .hls ? (negotiated?.requestedStartTime ?? 0) : 0
     }
 
@@ -90,21 +98,42 @@ public actor BackendPlaybackSession {
         if muted { desiredVolume = 0 }
         do {
             // Open and configure while paused, so initial mute and the selected rate take effect before audio starts.
-            try await openEngine(autoplay: false)
+            do {
+                try await openEngine(autoplay: false)
+            } catch {
+                if case BackendError.cancelled = error { throw error }
+                guard !Task.isCancelled, !closed,
+                      let offlinePlayable = await backend.offlinePlayableFallback(
+                          item: item,
+                          fileID: fileID,
+                          directBinding: directBinding,
+                          sourceLocation: sourceLocation,
+                          currentPlayable: playable
+                      ) else {
+                    throw error
+                }
+                if let oldRemote = negotiated, let ctx = serverContext {
+                    negotiated = nil
+                    serverContext = nil
+                    Task { [backend] in try? await backend.stopNegotiatedSession(oldRemote, server: ctx.server) }
+                }
+                timelineOffset = 0
+                playable = offlinePlayable
+                try await openEngine(autoplay: false)
+            }
             try Task.checkCancellation(); guard !closed else { throw BackendError.cancelled }
             // An explicit embedded stream or -1 must never be replaced by the first external subtitle.
             if serverContext?.options.subtitleStreamIndex == nil, let subtitle = playable.externalSubtitles.first {
-                var subItem = playable; subItem.url = subtitle
-                if subtitle.host != playable.url.host || subtitle.scheme != playable.url.scheme || subtitle.port != playable.url.port {
-                    subItem.headers = [:]; subItem.authentication = nil
-                }
+                let subItem = ResourceReader.subtitleItem(subtitle, for: playable)
                 if let data = try? await ResourceReader.read(subItem, limit: 8 << 20) {
                     try Task.checkCancellation(); guard !closed else { throw BackendError.cancelled }
-                    let folder = backend.configuration.cacheDirectory.appendingPathComponent("subtitles")
+                    let folder = backend.cacheGovernance.l3SubtitlesDirectory
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     let path = folder.appendingPathComponent(sessionID).appendingPathExtension(subtitle.pathExtension)
                     try data.write(to: path, options: .atomic); subtitleFile = path
                     engine.selectSubtitle(.external(path.path))
+                    let governance = backend.cacheGovernance
+                    Task { try? await governance.enforceL3Bounds() }
                 }
             }
             try Task.checkCancellation(); guard !closed else { throw BackendError.cancelled }
@@ -136,14 +165,16 @@ public actor BackendPlaybackSession {
     private func openEngine(autoplay: Bool = false) async throws {
         var request = playable.openRequest(); request.options.cancellationToken = cancellation
         request.options.discInteractiveMenus = discInteractiveMenus
-        var cache = backend.configuration.streamingCache
-        if cache.directory == nil { cache.directory = backend.configuration.cacheDirectory.appendingPathComponent("streaming") }
-        request.options.streamingCache = cache
+        request.options.streamingCache = await backend.currentStreamingCacheConfiguration()
         request.autoplay = false
         if let negotiated, negotiated.requestedStartTime > 0 { request.startTime = negotiated.requestedStartTime }
         if negotiated?.streamKind == .hls {
             request.startTime = 0; request.options.formatHint = "hls"
             request.options.useCachingInput = false; request.options.nestedHTTP = true
+        } else if negotiated == nil, ["m3u8", "m3u"].contains(playable.url.pathExtension.lowercased()) {
+            request.options.formatHint = "hls"
+            request.options.useCachingInput = false
+            request.options.nestedHTTP = true
         }
         let immutableRequest = request
         let engine = engine; let cancellation = cancellation
@@ -151,6 +182,9 @@ public actor BackendPlaybackSession {
             try await Task.detached { try engine.open(immutableRequest) }.value
         } onCancel: { cancellation.cancel() }
         try Task.checkCancellation(); guard !closed else { engine.close(); throw BackendError.cancelled }
+        if let fileID, let info = engine.info {
+            await backend.backfillTechnicalDetails(fileID: fileID, info: info)
+        }
         if negotiated?.streamKind != .hls, let options = serverContext?.options {
             if let index = options.audioStreamIndex { engine.selectAudio(index) }
             if let index = options.subtitleStreamIndex, index >= 0 { engine.selectSubtitle(.embedded(index)) }
@@ -217,7 +251,7 @@ public actor BackendPlaybackSession {
     public func externalPlaybackRequest(at position: Double) throws -> BackendExternalPlaybackRequest {
         guard started, !closed, !transitioning, position.isFinite, position >= 0 else { throw BackendError.invalidResource }
         var request = playable.openRequest()
-        if negotiated?.streamKind == .hls {
+        if negotiated?.streamKind == .hls || (negotiated == nil && ["m3u8", "m3u"].contains(playable.url.pathExtension.lowercased())) {
             request.options.formatHint = "hls"; request.options.useCachingInput = false; request.options.nestedHTTP = true
         }
         return BackendExternalPlaybackRequest(request: request, startTime: max(0, position - timelineOffset), timelineOffset: timelineOffset,
@@ -265,6 +299,24 @@ public actor BackendPlaybackSession {
         cachedSegments = list
         return list
     }
+    /// A server-generated preview for the selected media version, created without opening the media bytes.
+    public func makeTimelinePreview() -> ServerTimelinePreview? {
+        guard let context = serverContext else { return nil }
+        let selectedID = playable.mediaSourceID ?? context.version?.id
+        let diskCache = backend.cacheGovernance.timelinePreviewCache
+        if let jellyfin = context.server as? JellyfinSource {
+            return ServerTimelinePreview(server: jellyfin, itemID: context.item.id, mediaSourceID: selectedID, diskCache: diskCache)
+        }
+        if let plex = context.server as? PlexSource {
+            let version = context.item.versions.first { $0.id == selectedID } ?? context.version
+            guard let key = version?.partKey else { return nil }
+            let parts = URLComponents(string: key)?.path.split(separator: "/") ?? []
+            guard parts.count >= 4, parts[0] == "library", parts[1] == "parts" else { return nil }
+            return ServerTimelinePreview(plex: plex, partID: String(parts[2]), diskCache: diskCache)
+        }
+        return nil
+    }
+
     public var isClosed: Bool { closed }
     public var timelineStart: Double { timelineOffset }
 
@@ -315,6 +367,12 @@ public actor BackendPlaybackSession {
 
     /// Queue before the first suspension. Every value identifying the stream belongs to this instant,
     /// even if a seek/close runs while a database operation or server request is awaiting completion.
+    private func markSmartDownloadsEvaluatedIfNeeded() -> Bool {
+        guard !smartDownloadsEvaluated else { return false }
+        smartDownloadsEvaluated = true
+        return true
+    }
+
     private func enqueueSave(event: PlaybackEvent, report: Bool) -> Task<Void, Error> {
         let position = externalPlayback?.position ?? engine.currentTime + timelineOffset
         let duration = externalPlayback?.duration ?? serverContext?.item.duration ?? engine.duration + timelineOffset
@@ -322,20 +380,50 @@ public actor BackendPlaybackSession {
         let capturedMethod = negotiated?.playMethod ?? .directPlay
         let capturedMediaSource = negotiated?.playable.mediaSourceID
         let paused = externalPlayback?.paused ?? !engine.isPlaying
+        let webhookEvent: WebhookDispatcher.Event?
+        switch event {
+        case .start:
+            webhookPaused = paused
+            webhookEvent = .playbackStarted
+        case .stop:
+            webhookPaused = nil
+            webhookEvent = .playbackStopped
+        case .progress:
+            if let prior = webhookPaused, prior != paused {
+                webhookPaused = paused
+                webhookEvent = paused ? .playbackPaused : .playbackResumed
+            } else {
+                webhookEvent = nil
+            }
+        }
+        let title = playable.title ?? ""
+        let sourceURL = playable.url
         if event == .start { reportedSessionID = capturedSessionID }
         else if event == .stop, reportedSessionID == capturedSessionID { reportedSessionID = nil }
         lastSaved = Date(); if report { lastReported = Date() }
         let previous = saveTail
-        let backend = backend; let item = item; let fileID = fileID; let directBinding = directBinding
+        let backend = backend; let item = item; let fileID = fileID; let directBinding = directBinding; let profileID = profileID
         let task = Task {
             // A failed progress save must not suppress a later stop or its cleanup.
             _ = try? await previous?.value
-            if let item { _ = try await backend.store.updatePlaybackProgress(item, position: position, duration: duration, mediaFileID: fileID) }
+            if let webhookEvent { await backend.emitWebhook(webhookEvent, title: title, sourceURL: sourceURL, position: position) }
+            if let item {
+                let progressResult = try await backend.store.updatePlaybackProgressWithCompletion(
+                    item, position: position, duration: duration, mediaFileID: fileID, profileID: profileID
+                )
+                if progressResult.reachedThreshold,
+                   self.markSmartDownloadsEvaluatedIfNeeded(),
+                   case .episode(let epID) = item,
+                   let coordinator = await backend.smartDownloads {
+                    Task { _ = try? await coordinator.evaluateAfterPlayback(episodeID: epID, isWatched: true, profileID: profileID) }
+                }
+            }
+            guard report, profileID == LibraryProfile.defaultID else { return }
             let binding: ServerBinding?
             if let directBinding { binding = directBinding }
             else if let fileID { binding = try await backend.serverBinding(fileID: fileID) }
             else { binding = nil }
-            if report, let binding {
+            if let binding {
                 try await backend.enqueueReport(connection: binding.connectionID, event: event,
                     report: PlaybackReport(itemID: binding.itemID, mediaSourceID: capturedMediaSource ?? (binding.versionID.isEmpty ? nil : binding.versionID),
                         position: position, duration: duration, isPaused: paused, playSessionID: capturedSessionID, playMethod: capturedMethod))
@@ -369,18 +457,66 @@ public actor BackendPlaybackSession {
 
 extension FreeFuseBackend {
     public func playbackServer(connectionID: UUID, itemID: String, versionID: String? = nil,
-                               options: ServerPlaybackOptions = .init(), discInteractiveMenus: Bool = false) async throws -> BackendPlaybackSession {
-        let server = try await server(connectionID: connectionID)
-        let item = try await server.item(id: itemID)
-        if let versionID, !item.versions.contains(where: { $0.id == versionID }) { throw BackendError.notFound }
-        let version = item.versions.first { $0.id == versionID }
-        var policy = options
-        if policy.startTime == 0, !item.isPlayed { policy.startTime = max(0, item.playbackPosition) }
-        let negotiated = try await server.negotiatePlayback(for: item, version: version, options: policy)
-        return BackendPlaybackSession(backend: self, item: nil, fileID: nil, playable: negotiated.playable,
-            directBinding: ServerBinding(connectionID: connectionID, itemID: itemID, versionID: versionID ?? negotiated.playable.mediaSourceID ?? ""),
-            negotiated: negotiated, serverContext: .init(server: server, item: item, version: version, options: policy),
-            discInteractiveMenus: discInteractiveMenus)
+                               options: ServerPlaybackOptions = .init(), discInteractiveMenus: Bool = false,
+                               startOverride: Double? = nil, profileID owner: Int64? = nil,
+                               preferOfflineCopy: Bool? = nil) async throws -> BackendPlaybackSession {
+        let profileID: Int64
+        if let owner { profileID = owner } else { profileID = try await store.activeProfileID() }
+        let wantsOfflineFirst = preferOfflineCopy ?? preferOfflinePlayback
+        let ref = try? await libraryItem(connectionID: connectionID, serverItemID: itemID)
+        if wantsOfflineFirst, let localSession = try await serverOfflinePlaybackSession(
+            connectionID: connectionID, itemID: itemID, versionID: versionID,
+            libraryRef: ref, startOverride: startOverride, profileID: profileID
+        ) {
+            return localSession
+        }
+        do {
+            let server = try await self.server(connectionID: connectionID)
+            let item = try await server.item(id: itemID)
+            if let versionID, !item.versions.contains(where: { $0.id == versionID }) {
+                throw BackendError.notFound
+            }
+            let version = item.versions.first { $0.id == versionID }
+            var policy = options
+            if let startOverride { policy.startTime = max(0, startOverride) }
+            else if profileID == LibraryProfile.defaultID, policy.startTime == 0, !item.isPlayed { policy.startTime = max(0, item.playbackPosition) }
+            else if profileID != LibraryProfile.defaultID, policy.startTime == 0, let ref,
+               let state = try await store.playbackState(for: ref, profileID: profileID), !state.isWatched {
+                policy.startTime = state.position
+            }
+            let negotiated = try await server.negotiatePlayback(for: item, version: version, options: policy)
+            return BackendPlaybackSession(backend: self, item: profileID == LibraryProfile.defaultID ? nil : ref,
+                fileID: nil, playable: negotiated.playable,
+                profileID: profileID,
+                directBinding: ServerBinding(connectionID: connectionID, itemID: itemID, versionID: versionID ?? negotiated.playable.mediaSourceID ?? ""),
+                negotiated: negotiated, serverContext: .init(server: server, item: item, version: version, options: policy),
+                discInteractiveMenus: discInteractiveMenus)
+        } catch {
+            if let localSession = try await serverOfflinePlaybackSession(
+                connectionID: connectionID, itemID: itemID, versionID: versionID,
+                libraryRef: ref, startOverride: startOverride, profileID: profileID
+            ) {
+                return localSession
+            }
+            throw error
+        }
+    }
+
+    private func serverOfflinePlaybackSession(connectionID: UUID, itemID: String, versionID: String?,
+                                              libraryRef: MediaItemRef?, startOverride: Double?, profileID: Int64) async throws -> BackendPlaybackSession? {
+        guard let downloads = attachedDownloads,
+              let downloaded = await downloads.offlineItem(serverItemID: itemID, versionID: versionID, connectionID: connectionID),
+              let localURL = downloaded.localURL,
+              FileManager.default.fileExists(atPath: localURL.path) else { return nil }
+        var playable = PlayableItem(url: localURL, externalSubtitles: downloaded.downloadedSubtitles, title: downloaded.fileName)
+        if let startOverride {
+            playable.resumePosition = max(0, startOverride)
+        } else if let libraryRef, let state = try await store.playbackState(for: libraryRef, profileID: profileID) {
+            playable.resumePosition = state.isWatched ? 0 : state.position
+        }
+        let binding = ServerBinding(connectionID: connectionID, itemID: itemID, versionID: versionID ?? "")
+        return BackendPlaybackSession(backend: self, item: libraryRef, fileID: downloaded.sourceFileID,
+                                      playable: playable, profileID: profileID, directBinding: binding)
     }
 
     func enqueueReport(connection: UUID, event: PlaybackEvent, report: PlaybackReport) async throws {

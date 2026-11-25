@@ -6,6 +6,7 @@ import MediaSources
 extension FreeFuseBackend {
     /// Group membership is replaced only after all pages have been fetched successfully.
     func synchronizeGroups(connectionID: UUID, server: any ServerLibrary) async throws {
+        guard let config = await registry.configuration(id: connectionID) else { throw BackendError.notFound }
         for kind in [ServerGroup.Kind.collection, .playlist] {
             let groups: [ServerGroup]
             do { groups = try await server.groups(kind: kind) }
@@ -21,16 +22,17 @@ extension FreeFuseBackend {
                     if page.count < 200 { break }; offset += page.count
                 }
                 let snapshot = members
+                let posterURL = Self.indexedArtwork(group.posterURL, id: group.id, asset: .collection, config: config)
                 try await database.writer.write { db in
                     let old = try Row.fetchOne(db, sql: "SELECT * FROM server_group WHERE connectionID = ? AND groupID = ? AND kind = ?",
                         arguments: [connectionID.uuidString, group.id, kind.rawValue])
                     var collectionID: Int64? = old?["collectionID"], playlistID: Int64? = old?["playlistID"]
                     if kind == .collection {
-                        if collectionID == nil { collectionID = try MediaLibrary.Collection(name: group.title, posterURL: Self.safeURL(group.posterURL)).insertAndFetch(db).id }
-                        try db.execute(sql: "UPDATE collection SET name = ?, posterURL = ? WHERE id = ?", arguments: [group.title, Self.safeURL(group.posterURL), collectionID])
+                        if collectionID == nil { collectionID = try MediaLibrary.Collection(name: group.title, posterURL: posterURL).insertAndFetch(db).id }
+                        try db.execute(sql: "UPDATE collection SET name = ?, posterURL = ? WHERE id = ?", arguments: [group.title, posterURL, collectionID])
                         try db.execute(sql: "DELETE FROM collection_item WHERE collectionID = ?", arguments: [collectionID])
                     } else {
-                        if playlistID == nil { playlistID = try Playlist(name: group.title).insertAndFetch(db).id }
+                        if playlistID == nil { playlistID = try Playlist(profileID: LibraryProfile.defaultID, name: group.title).insertAndFetch(db).id }
                         try db.execute(sql: "UPDATE playlist SET name = ? WHERE id = ?", arguments: [group.title, playlistID])
                         try db.execute(sql: "DELETE FROM playlist_item WHERE playlistID = ?", arguments: [playlistID])
                     }

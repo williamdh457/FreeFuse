@@ -6,8 +6,11 @@ import MediaSources
 /// Personal ratings: stored locally, written back to servers that support numeric user ratings (Plex),
 /// through a durable outbox so offline changes reach the server later.
 extension FreeFuseBackend {
-    public func setUserRating(_ ref: MediaItemRef, _ value: Double?) async throws {
-        try await store.setUserRating(ref, value)
+    public func setUserRating(_ ref: MediaItemRef, _ value: Double?, profileID: Int64? = nil) async throws {
+        let owner: Int64
+        if let profileID { owner = profileID } else { owner = try await store.activeProfileID() }
+        try await store.setUserRating(ref, value, profileID: owner)
+        guard owner == LibraryProfile.defaultID else { return }
         let targets = try await serverTargets(for: ref)
         guard !targets.isEmpty else { return }
         try await database.writer.write { db in
@@ -21,6 +24,7 @@ extension FreeFuseBackend {
 
     /// Direct Mode (server browse without a library item): straight to the server.
     public func setServerUserRating(connectionID: UUID, itemID: String, _ value: Double?) async throws {
+        guard try await store.activeProfileID() == LibraryProfile.defaultID else { throw BackendError.unsupported }
         try await server(connectionID: connectionID).setUserRating(value, itemID: itemID)
     }
 

@@ -12,7 +12,8 @@ extension FreeFuseBackend {
     public func refreshServerNotifications() async {
         guard notificationsEnabled else { return }
         var wanted = Set<UUID>()
-        for config in await registry.configurations where config.includedInLibrary && config.kind.isMediaServer {
+        for config in await registry.configurations
+            where config.includedInLibrary && config.kind.isMediaServer && !changingSourceProxies.contains(config.id) {
             guard (try? await registry.source(id: config.id)) is any ServerChangeNotifying else { continue }
             wanted.insert(config.id)
             if notificationListeners[config.id] == nil {
@@ -63,7 +64,8 @@ extension FreeFuseBackend {
 
     /// Library-scoped resync for a batch of server changes.
     func applyServerChange(connectionID: UUID, _ change: ServerChange) async {
-        guard !change.isEmpty, !(availabilityState[connectionID]?.isOffline ?? false) else { return }
+        guard !change.isEmpty, !changingSourceProxies.contains(connectionID),
+              !(availabilityState[connectionID]?.isOffline ?? false) else { return }
         _ = try? await scan(connectionID: connectionID, libraryIDs: try? await affectedLibraries(connectionID: connectionID, change))
     }
 

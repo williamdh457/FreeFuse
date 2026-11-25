@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import FuseCore
 import GRDB
@@ -7,14 +8,20 @@ import MediaSources
 public struct BackendConfiguration: Sendable {
     public var dataDirectory: URL
     public var cacheDirectory: URL
+    public var downloadsDirectory: URL?
     public var onlineMetadata: Bool
     public var metadataSettings: MetadataSettings?
     public var streamingCache: StreamingCacheConfiguration
+    public var diskProfileDetector: DiskProfileDetector
     public init(dataDirectory: URL = LibraryDatabase.defaultURL().deletingLastPathComponent(),
                 cacheDirectory: URL = ArtworkCache.defaultDirectory().deletingLastPathComponent(), onlineMetadata: Bool = true,
-                streamingCache: StreamingCacheConfiguration = .automatic) {
+                streamingCache: StreamingCacheConfiguration = .automatic,
+                downloadsDirectory: URL? = nil,
+                diskProfileDetector: DiskProfileDetector = .shared) {
         self.dataDirectory = dataDirectory; self.cacheDirectory = cacheDirectory; self.onlineMetadata = onlineMetadata
         self.streamingCache = streamingCache
+        self.downloadsDirectory = downloadsDirectory
+        self.diskProfileDetector = diskProfileDetector
     }
 }
 
@@ -55,10 +62,14 @@ public actor FreeFuseBackend {
     public nonisolated let registry: SourceRegistry
     public nonisolated let metadata: MetadataManager
     public nonisolated let configuration: BackendConfiguration
+    public nonisolated let cacheGovernance: CacheGovernance
+    public nonisolated let diskProfileDetector: DiskProfileDetector
     private var scans: [UUID: Task<ScanSummary, Error>] = [:]
     /// Push listeners (Plex websocket) per connection, while the scheduler runs.
     var notificationListeners: [UUID: Task<Void, Never>] = [:]
     var notificationsEnabled = false
+    var changingSourceProxies: Set<UUID> = []
+    var routedArtworkReads: [UUID: [UUID: Task<Data, Error>]] = [:]
     private var scheduler: Task<Void, Never>?
     var activePlayback = 0
     var availabilityState: [UUID: SourceAvailability] = [:]
@@ -67,6 +78,25 @@ public actor FreeFuseBackend {
     var availabilityObservers: AvailabilityObservers?
     var nextProbe: [UUID: Date] = [:]
     var probeBackoff: [UUID: Double] = [:]
+    /// SMB/NFS shares whose last real mount/read failed (deleted share / bad credentials) so passive TCP checks
+    /// never flip them back to `.online` until an explicit re-check or mount succeeds.
+    var shareMountRejected: Set<UUID> = []
+    private var webhook: WebhookDispatcher?
+    var attachedDownloads: DownloadManager?
+    public private(set) var smartDownloads: SmartDownloadsCoordinator?
+    nonisolated let streamingCacheBox: LockedValue<StreamingCacheConfiguration>
+    nonisolated let preferOfflinePlaybackBox = LockedValue<Bool>(false)
+
+    public func configureWebhook(_ endpoint: URL?) async {
+        let old = webhook
+        webhook = endpoint.map { WebhookDispatcher(endpoints: [$0]) }
+        await old?.stop()
+    }
+
+    func emitWebhook(_ event: WebhookDispatcher.Event, title: String, sourceURL: URL, position: Double) async {
+        await webhook?.emit(event: event, title: title, sourceURL: sourceURL, positionSeconds: position)
+    }
+
     var flushingReports = false
     var artworkTasks: [String: Task<PreparedArtwork, Error>] = [:]
     nonisolated let metadataSettingsBox: LockedValue<MetadataSettings>
@@ -78,18 +108,113 @@ public actor FreeFuseBackend {
     public init(configuration: BackendConfiguration = BackendConfiguration(), registry: SourceRegistry? = nil,
                 tmdb: TMDBCredential? = nil) throws {
         self.configuration = configuration
+        self.diskProfileDetector = configuration.diskProfileDetector
         database = try LibraryDatabase(url: configuration.dataDirectory.appendingPathComponent("Library.sqlite"))
         store = LibraryStore(database: database)
         let sources = registry ?? SourceRegistry(fileURL: configuration.dataDirectory.appendingPathComponent("sources.json"))
         self.registry = sources
-        let localizer = SourceLocalizer(registry: sources, directory: configuration.cacheDirectory.appendingPathComponent("sidecars"))
+        let governance = CacheGovernance(
+            dataDirectory: configuration.dataDirectory,
+            cacheDirectory: configuration.cacheDirectory,
+            database: database,
+            downloadsDirectory: configuration.downloadsDirectory
+        )
+        self.cacheGovernance = governance
+        self.streamingCacheBox = LockedValue(configuration.streamingCache)
+        let localizer = SourceLocalizer(registry: sources, directory: governance.l3SidecarsDirectory, cacheGovernance: governance)
         self.localizer = localizer; explicitTMDB = tmdb
         var settings = configuration.metadataSettings ?? MetadataSettings()
         settings.onlineMetadata = configuration.onlineMetadata && settings.onlineMetadata
         metadataSettingsBox = LockedValue(settings)
         let pipeline = Self.pipeline(settings, tmdb: tmdb, localizer: localizer)
-        metadata = MetadataManager(database: database, pipeline: pipeline,
-            artworkCache: ArtworkCache(directory: configuration.cacheDirectory.appendingPathComponent("artwork")))
+        metadata = MetadataManager(database: database, pipeline: pipeline, artworkCache: governance.artworkCache)
+    }
+
+    // MARK: Cache Governance & Runtime Configuration
+
+    public func updateStreamingCache(_ config: StreamingCacheConfiguration) async {
+        streamingCacheBox.value = config
+        try? await cacheGovernance.enforceL2Bounds()
+    }
+
+    public func currentStreamingCacheConfiguration() async -> StreamingCacheConfiguration {
+        await cacheGovernance.streamingCacheConfiguration(basedOn: streamingCacheBox.value)
+    }
+
+    public func cacheUsageReport() async -> CacheUsageReport {
+        await cacheGovernance.usageReport()
+    }
+
+    public func setCacheQuotas(l1MaxBytes: Int64? = nil, l2MaxBytes: Int64? = nil) async {
+        await cacheGovernance.setQuotas(l1MaxBytes: l1MaxBytes, l2MaxBytes: l2MaxBytes)
+    }
+
+    public func l1ThumbsBudgetBytes() async -> Int64 {
+        await cacheGovernance.l1ThumbsBudgetBytes()
+    }
+
+    public func recordL1ThumbnailWrite() async {
+        await cacheGovernance.recordL1Write()
+    }
+
+    public func trimL3Subtitles() async {
+        try? await cacheGovernance.enforceL3Bounds()
+    }
+
+    @discardableResult
+    public func clearCache(_ category: CacheCategory) async throws -> CacheClearResult {
+        try await cacheGovernance.clear(category)
+    }
+
+    public func enforceCacheBounds() async throws {
+        try await cacheGovernance.enforceAllBounds()
+    }
+
+    public func attachDownloadManager(_ manager: DownloadManager, smartPolicy: SmartDownloadsPolicy? = nil) async {
+        attachedDownloads = manager
+        await cacheGovernance.setDownloadsDirectory(manager.directory)
+        if let smartPolicy {
+            smartDownloads = SmartDownloadsCoordinator(backend: self, downloads: manager, policy: smartPolicy)
+        } else if smartDownloads == nil {
+            smartDownloads = SmartDownloadsCoordinator(backend: self, downloads: manager)
+        }
+    }
+
+    public func setPreferOfflinePlayback(_ enabled: Bool) {
+        preferOfflinePlaybackBox.value = enabled
+    }
+
+    public nonisolated var preferOfflinePlayback: Bool {
+        preferOfflinePlaybackBox.value
+    }
+
+    // MARK: Disk Protection
+
+    public nonisolated func diskProfile(for config: SourceConfiguration) -> DiskProfile? {
+        guard config.kind == .local, let url = config.url else { return nil }
+        if FileManager.default.fileExists(atPath: url.path) {
+            return diskProfileDetector.detect(url: url)
+        }
+        if let raw = config.indexing?.detectedDiskProfileRaw, let cached = DiskProfile(rawValue: raw) {
+            return cached
+        }
+        return diskProfileDetector.detect(url: url)
+    }
+
+    public func diskProfile(for connectionID: UUID) async -> DiskProfile? {
+        guard let config = await registry.configuration(id: connectionID) else { return nil }
+        return diskProfile(for: config)
+    }
+
+    public nonisolated func isDiskProtected(_ config: SourceConfiguration) -> Bool {
+        guard config.kind == .local else { return false }
+        if let explicit = config.indexing?.diskProtection { return explicit }
+        return diskProfile(for: config)?.isProtectedByDefault ?? false
+    }
+
+    public func isDiskProtected(connectionID: UUID) async -> Bool {
+        guard let config = await registry.configuration(id: connectionID) else { return false }
+        return isDiskProtected(config)
     }
 
     static func pipeline(_ settings: MetadataSettings, tmdb: TMDBCredential?, localizer: SourceLocalizer) -> MetadataPipeline {
@@ -107,17 +232,34 @@ public actor FreeFuseBackend {
 
     /// Applies changed metadata settings (or a newly entered TMDB key) without restarting.
     /// Existing items keep their metadata until refreshed/rescanned; new lookups use the new settings.
-    public func apply(metadataSettings settings: MetadataSettings) async {
+    public func apply(metadataSettings settings: MetadataSettings, additionalProviders: [any MetadataProvider] = []) async {
         metadataSettingsBox.value = settings
-        await metadata.setPipeline(Self.pipeline(settings, tmdb: explicitTMDB, localizer: localizer))
+        var pipeline = Self.pipeline(settings, tmdb: explicitTMDB, localizer: localizer)
+        if settings.onlineMetadata {
+            pipeline.providers.insert(contentsOf: additionalProviders, at: max(0, pipeline.providers.count - 1))
+        }
+        await metadata.setPipeline(pipeline)
     }
 
     @discardableResult
-    public func addSource(_ config: SourceConfiguration, password: String? = nil, token: String? = nil) async throws -> UUID {
-        try await registry.add(config, password: password, token: token)
-        await check(config) // records the local volume identity right away
+    public func addSource(_ config: SourceConfiguration, password: String? = nil, token: String? = nil,
+                          proxyPassword: String? = nil) async throws -> UUID {
+        var normalized = config
+        if normalized.kind == .local, let profile = diskProfile(for: normalized) {
+            var indexing = normalized.indexing ?? SourceIndexingOptions(autoScan: true, preCacheDetails: !profile.isProtectedByDefault)
+            indexing.detectedDiskProfileRaw = profile.rawValue
+            if profile.isProtectedByDefault, indexing.diskProtection == nil {
+                indexing.diskProtection = true
+                if indexing.preCacheDetailsExplicit != true {
+                    indexing.preCacheDetails = false
+                }
+            }
+            normalized.indexing = indexing
+        }
+        try await registry.add(normalized, password: password, token: token, proxyPassword: proxyPassword)
+        await check(normalized) // records the local volume identity right away
         await refreshServerNotifications()
-        return config.id
+        return normalized.id
     }
 
     public func removeSource(connectionID: UUID) async throws {
@@ -126,7 +268,7 @@ public actor FreeFuseBackend {
         if let task = scans[connectionID] { _ = try? await task.value }
         let ids = try await database.reader.read { try Int64.fetchAll($0, sql: "SELECT sourceID FROM backend_source WHERE connectionID = ?", arguments: [connectionID.uuidString]) }
         try await registry.remove(id: connectionID)
-        availabilityState[connectionID] = nil; nextProbe[connectionID] = nil; probeBackoff[connectionID] = nil
+        availabilityState[connectionID] = nil; nextProbe[connectionID] = nil; probeBackoff[connectionID] = nil; shareMountRejected.remove(connectionID)
         for id in ids { try await store.removeSource(id: id) }
         try await database.writer.write { db in
             try db.execute(sql: "DELETE FROM server_binding WHERE connectionID = ?", arguments: [connectionID.uuidString])
@@ -135,9 +277,38 @@ public actor FreeFuseBackend {
         }
     }
 
+    public func setSourceProxy(connectionID: UUID, proxy: ProxyConfiguration?, password: String? = nil) async throws {
+        guard changingSourceProxies.insert(connectionID).inserted else {
+            throw MediaSourceError.invalidConfiguration("此来源的代理正在更新")
+        }
+        let notification = notificationListeners.removeValue(forKey: connectionID)
+        notification?.cancel()
+        await notification?.value
+        let artworkReads = routedArtworkReads.removeValue(forKey: connectionID) ?? [:]
+        for task in artworkReads.values { task.cancel() }
+        for task in artworkReads.values { _ = try? await task.value }
+        cancelScan(connectionID: connectionID)
+        if let scan = scans[connectionID] { _ = try? await scan.value }
+        do {
+            try await registry.setProxy(for: connectionID, configuration: proxy, password: password)
+        } catch {
+            changingSourceProxies.remove(connectionID)
+            await refreshServerNotifications()
+            throw error
+        }
+        changingSourceProxies.remove(connectionID)
+        _ = await refreshAvailability(connectionID: connectionID)
+        await refreshServerNotifications()
+    }
+
     public func setIndexing(connectionID: UUID, options: SourceIndexingOptions) async throws {
         guard var config = await registry.configuration(id: connectionID) else { throw BackendError.notFound }
-        config.indexing = options; try await registry.update(config)
+        var preserved = options
+        if preserved.detectedDiskProfileRaw == nil {
+            preserved.detectedDiskProfileRaw = config.indexing?.detectedDiskProfileRaw ?? diskProfile(for: config)?.rawValue
+        }
+        config.indexing = preserved
+        try await registry.update(config)
         let enabled = config.includedInLibrary
         try await database.writer.write { db in
             try db.execute(sql: "UPDATE source SET isEnabled = ? WHERE id IN (SELECT sourceID FROM backend_source WHERE connectionID = ?)", arguments: [enabled, connectionID.uuidString])
@@ -193,6 +364,7 @@ public actor FreeFuseBackend {
 
     /// `libraryIDs` limits a media-server sync to those libraries (push notifications); nil = everything.
     public func scan(connectionID: UUID, progress: (@Sendable (ScanProgress) -> Void)? = nil, libraryIDs: Set<String>? = nil) async throws -> ScanSummary {
+        guard !changingSourceProxies.contains(connectionID) else { throw BackendError.cancelled }
         if let task = scans[connectionID] {
             // A full scan already covers a targeted refresh; a targeted one must still run after the current
             // scan, which may have read the library before the change.
@@ -228,24 +400,41 @@ public actor FreeFuseBackend {
             } else {
                 let source = try await registry.source(id: connectionID)
                 let sourceID = try await librarySource(config: config)
-                let scanner = LibraryScanner(database: database, prober: FuseCoreProber(), metadata: metadata,
-                    probeConcurrency: 2)
-                // 本地盘也只用 2 并发，并让每个 probe 之间隔 15 毫秒：机械盘/外置盘少一些随机读。
-                if config.kind == .local { await scanner.setProbeSpacing(.milliseconds(15)) }
-                summary = try await scanner.scanAndWait(sourceID: sourceID, access: SourceScanAdapter(source: source, options: config.indexing ?? SourceIndexingOptions()), progress: progress)
+                let protected = isDiskProtected(config)
+                let scanner = LibraryScanner(
+                    database: database,
+                    prober: FuseCoreProber(lowImpact: protected),
+                    metadata: metadata,
+                    probeConcurrency: protected ? 1 : 2,
+                    diskProfileDetector: diskProfileDetector
+                )
+                // 外接/机械盘强制单并发 + 80ms 间隔；普通本地盘 2 并发 + 15ms 间隔。
+                if protected { await scanner.setProbeSpacing(.milliseconds(80)) }
+                else if config.kind == .local { await scanner.setProbeSpacing(.milliseconds(15)) }
+                summary = try await scanner.scanAndWait(
+                    sourceID: sourceID,
+                    access: SourceScanAdapter(source: source, options: config.indexing ?? SourceIndexingOptions(), isDiskProtected: protected),
+                    progress: progress
+                )
                 // 封面预缓存限流：每次扫描最多 24 个（电影 + 剧集合计），每个之间停 250 毫秒。
-                // 少读盘、少下载：剩下的封面等界面真正用到时再按需生成。
-                if config.indexing?.preCacheArtwork != false, configuration.onlineMetadata, metadataSettings.onlineMetadata,
+                // 护盘开启时跳过中段视频抽帧（仅允许本地 poster.jpg 或网络海报）。
+                let skipFrames = protected && config.indexing?.skipFrameExtractionOnProtectedDisk != false
+                if config.indexing?.preCacheArtwork != false, config.indexing?.skipRemoteProbe != true,
+                   configuration.onlineMetadata, metadataSettings.onlineMetadata,
                    availabilityState[connectionID]?.isOffline != true {
                     var budget = 24
                     for id in summary.newMovieIDs where budget > 0 {
-                        try Task.checkCancellation(); budget -= 1
-                        _ = try? await prepareArtwork(for: .movie(id))
+                        try Task.checkCancellation()
+                        if await shouldSkipArtworkProbe(for: .movie(id)) { continue }
+                        budget -= 1
+                        _ = try? await prepareArtwork(for: .movie(id), allowFrameExtraction: skipFrames ? false : nil)
                         try? await Task.sleep(for: .milliseconds(250))
                     }
                     for id in summary.newSeriesIDs where budget > 0 {
-                        try Task.checkCancellation(); budget -= 1
-                        _ = try? await prepareArtwork(for: .series(id))
+                        try Task.checkCancellation()
+                        if await shouldSkipArtworkProbe(for: .series(id)) { continue }
+                        budget -= 1
+                        _ = try? await prepareArtwork(for: .series(id), allowFrameExtraction: skipFrames ? false : nil)
                         try? await Task.sleep(for: .milliseconds(250))
                     }
                 }
@@ -321,8 +510,13 @@ public actor FreeFuseBackend {
     private func scanEnabledSources() async {
         guard activePlayback == 0 else { return }
         let now = Date()
-        for config in await registry.configurations where config.indexing?.autoScan != false {
+        for config in await registry.configurations {
             if Task.isCancelled { return }
+            if isDiskProtected(config) {
+                guard config.indexing?.backgroundScanOnProtectedDisk == true else { continue }
+            } else if config.indexing?.autoScan == false {
+                continue
+            }
             guard config.includedInLibrary, !(availabilityState[config.id]?.isOffline ?? false) else { continue }
             if let last = await lastScanDate(connectionID: config.id), now.timeIntervalSince(last) < 600 { continue }
             _ = try? await scan(connectionID: config.id)
@@ -341,6 +535,17 @@ public actor FreeFuseBackend {
     }
 
     public func resolve(fileID: Int64) async throws -> PlayableItem {
+        // ArtworkService (in ArtworkService.swift) falls back to `resolve(fileID:)` before invoking
+        // Demuxer (embedded cover) / PreviewGenerator (frame grabs). Block `.strm`, remote folded discs,
+        // and `skipRemoteProbe` sources while an artwork task for the owning item is active so UI
+        // on-demand artwork fallback never triggers anti-risk-control probes on remote video streams.
+        if await isArtworkProbeBlocked(fileID: fileID) {
+            throw BackendError.imageUnavailable
+        }
+        return try await resolvePlayableFile(fileID: fileID)
+    }
+
+    private func resolvePlayableFile(fileID: Int64) async throws -> PlayableItem {
         guard let file = try await database.reader.read({ try MediaFile.fetchOne($0, key: fileID) }), !file.isMissing,
               let url = URL(string: file.url) else { throw BackendError.notFound }
         if let binding = try await serverBinding(fileID: fileID) {
@@ -349,49 +554,375 @@ public actor FreeFuseBackend {
             if !binding.versionID.isEmpty, !item.versions.contains(where: { $0.id == binding.versionID }) { throw BackendError.notFound }
             return try await server.playable(for: item, version: item.versions.first { $0.id == binding.versionID })
         }
-        if url.isFileURL { return PlayableItem(url: url) }
+        if url.isFileURL {
+            if url.pathExtension.lowercased() == "strm" {
+                return try Self.resolveLocalSTRM(url: url, title: file.fileName)
+            }
+            return PlayableItem(url: url)
+        }
         guard url.scheme == "freefuse", let host = url.host, let connection = UUID(uuidString: host) else { throw BackendError.invalidResource }
         let source = try await registry.source(id: connection)
-        return try await source.playable(for: SourceEntry(name: file.fileName, isDirectory: false, path: url.path))
+        let isFoldedDisc = SourceScanAdapter.isFoldedDiscPath(url.path) || SourceScanAdapter.isFoldedDiscPath(file.path)
+        var playable = try await source.playable(for: SourceEntry(name: file.fileName, isDirectory: isFoldedDisc, path: url.path))
+        if isFoldedDisc && !playable.url.isFileURL && playable.reader == nil {
+            throw BackendError.unsupported
+        }
+        if playable.url.pathExtension.lowercased() == "strm" && playable.reader == nil {
+            playable = try await Self.resolveSTRMFallback(playable)
+        }
+        return playable
+    }
+
+    private func isArtworkProbeBlocked(fileID: Int64) async -> Bool {
+        guard !artworkTasks.isEmpty else { return false }
+        let info: (url: String, path: String, connectionID: String?, refs: [MediaItemRef])? = try? await database.reader.read { db in
+            guard let fileRow = try Row.fetchOne(db, sql: """
+                SELECT f.url, f.path, b.connectionID
+                FROM media_file f
+                LEFT JOIN backend_source b ON b.sourceID = f.sourceID
+                WHERE f.id = ?
+                """, arguments: [fileID]) else { return nil }
+            let linkRows = try Row.fetchAll(db, sql: """
+                SELECT l.movieID, l.episodeID, e.seriesID
+                FROM file_link l
+                LEFT JOIN episode e ON e.id = l.episodeID
+                WHERE l.mediaFileID = ?
+                """, arguments: [fileID])
+            var refs: [MediaItemRef] = []
+            for row in linkRows {
+                if let m: Int64 = row["movieID"] { refs.append(.movie(m)) }
+                if let ep: Int64 = row["episodeID"] { refs.append(.episode(ep)) }
+                if let s: Int64 = row["seriesID"] { refs.append(.series(s)) }
+            }
+            return (url: fileRow["url"], path: fileRow["path"], connectionID: fileRow["connectionID"], refs: refs)
+        }
+        guard let info else { return false }
+        let hasActiveArtwork = info.refs.contains { ref in
+            artworkTasks["\(ref)-false"] != nil || artworkTasks["\(ref)-true"] != nil
+        }
+        guard hasActiveArtwork else { return false }
+        return await shouldSkipProbe(url: info.url, path: info.path, connectionID: info.connectionID)
+    }
+
+    private func shouldSkipProbe(url: String, path: String, connectionID: String?) async -> Bool {
+        let lowerURL = url.lowercased()
+        let lowerPath = path.lowercased()
+        let urlExt = URL(string: url)?.pathExtension.lowercased()
+        if lowerURL.hasSuffix(".strm") || lowerPath.hasSuffix(".strm") || urlExt == "strm" {
+            return true
+        }
+        let isRemoteDisc = !lowerURL.hasPrefix("file://")
+            && (SourceScanAdapter.isFoldedDiscPath(path) || SourceScanAdapter.isFoldedDiscPath(URL(string: url)?.path ?? ""))
+        if isRemoteDisc {
+            return true
+        }
+        if let cid = connectionID.flatMap(UUID.init(uuidString:)),
+           await registry.configuration(id: cid)?.indexing?.skipRemoteProbe == true {
+            return true
+        }
+        return false
+    }
+
+    private func shouldSkipArtworkProbe(for item: MediaItemRef) async -> Bool {
+        let rows: [(url: String, path: String, connectionID: String?)] = (try? await database.reader.read { db in
+            let sql: String
+            let arg: Int64
+            switch item {
+            case .movie(let id):
+                sql = """
+                    SELECT f.url, f.path, b.connectionID FROM file_link l
+                    JOIN media_file f ON f.id = l.mediaFileID
+                    LEFT JOIN backend_source b ON b.sourceID = f.sourceID
+                    WHERE l.movieID = ? AND f.isMissing = 0
+                    """
+                arg = id
+            case .series(let id):
+                sql = """
+                    SELECT f.url, f.path, b.connectionID FROM file_link l
+                    JOIN episode e ON e.id = l.episodeID
+                    JOIN media_file f ON f.id = l.mediaFileID
+                    LEFT JOIN backend_source b ON b.sourceID = f.sourceID
+                    WHERE e.seriesID = ? AND f.isMissing = 0
+                    """
+                arg = id
+            case .episode(let id):
+                sql = """
+                    SELECT f.url, f.path, b.connectionID FROM file_link l
+                    JOIN media_file f ON f.id = l.mediaFileID
+                    LEFT JOIN backend_source b ON b.sourceID = f.sourceID
+                    WHERE l.episodeID = ? AND f.isMissing = 0
+                    """
+                arg = id
+            }
+            return try Row.fetchAll(db, sql: sql, arguments: [arg]).map {
+                (url: $0["url"], path: $0["path"], connectionID: $0["connectionID"])
+            }
+        }) ?? []
+        guard !rows.isEmpty else { return false }
+        for row in rows {
+            if await shouldSkipProbe(url: row.url, path: row.path, connectionID: row.connectionID) {
+                continue
+            }
+            return false
+        }
+        return true
+    }
+
+    private static func resolveLocalSTRM(url: URL, title: String?) throws -> PlayableItem {
+        let target = try STRMParser.parse(fileURL: url)
+        let dir = url.deletingLastPathComponent()
+        let entry = SourceEntry(name: url.lastPathComponent, isDirectory: false, path: "/" + url.lastPathComponent)
+        let siblings: [SourceEntry] = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey])) ?? []).map { u in
+            let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            return SourceEntry(name: u.lastPathComponent, isDirectory: isDir, path: "/" + u.lastPathComponent)
+        }
+        let subs = SourcePath.sidecarSubtitles(for: entry, in: siblings).map { dir.appendingPathComponent($0.name) }
+        return PlayableItem(url: target.url, headers: target.headers, externalSubtitles: subs,
+                            title: title ?? url.lastPathComponent, allowsCrossOriginRedirects: true)
+    }
+
+    private static func resolveSTRMFallback(_ playable: PlayableItem) async throws -> PlayableItem {
+        let target: STRMTarget
+        if playable.url.isFileURL {
+            target = try STRMParser.parse(fileURL: playable.url)
+        } else {
+            let data = try await ResourceReader.read(playable, limit: STRMParser.maxFileSize)
+            target = try STRMParser.parse(data: data)
+        }
+        return PlayableItem(
+            url: target.url,
+            headers: target.headers,
+            externalSubtitles: playable.externalSubtitles,
+            title: playable.title,
+            itemID: playable.itemID,
+            mediaSourceID: playable.mediaSourceID,
+            resumePosition: playable.resumePosition,
+            allowsCrossOriginRedirects: true,
+            proxyRoute: playable.proxyRoute
+        )
     }
 
     @discardableResult
     public func prepareDetails(fileID: Int64) async throws -> ProbeResult {
-        let result = try await FuseCoreProber().probe(resolve(fileID: fileID))
+        let connID = try? await connectionID(forFileID: fileID)
+        let isProtected = if let connID { await isDiskProtected(connectionID: connID) } else { false }
+        let result = try await FuseCoreProber(lowImpact: isProtected).probe(resolvePlayableFile(fileID: fileID))
+        try await persistProbeResult(result, fileID: fileID)
+        return result
+    }
+
+    /// Lazily probes and persists technical details only when `probeState` is not `"ready"` and probing is allowed.
+    @discardableResult
+    public func ensureTechnicalDetails(fileID: Int64) async throws -> ProbeResult? {
+        guard let file = try await database.reader.read({ try MediaFile.fetchOne($0, key: fileID) }),
+              !file.isMissing else { throw BackendError.notFound }
+        if file.probeState == "ready" {
+            return ProbeResult(
+                duration: file.duration, width: file.width, height: file.height,
+                videoCodec: file.videoCodec, audioCodec: file.audioCodec, audioChannels: file.audioChannels,
+                container: file.container, bitRate: file.bitRate, hdrType: file.hdrType ?? .sdr
+            )
+        }
+        let connID = try? await connectionID(forFileID: fileID)
+        if await shouldSkipProbe(url: file.url, path: file.path, connectionID: connID?.uuidString) {
+            return nil
+        }
+        return try await prepareDetails(fileID: fileID)
+    }
+
+    func backfillTechnicalDetails(fileID: Int64, info: MediaInfo) async {
+        let video = info.videoStreams.first(where: { !$0.isAttachedPic }) ?? info.videoStreams.first
+        let audio = info.audioStreams.first
+        let hdr: HDRType = video?.color.dolbyVision != nil
+            ? .dolbyVision
+            : (video?.color.transfer == .pq ? .hdr10 : (video?.color.transfer == .hlg ? .hlg : .sdr))
+        let result = ProbeResult(
+            duration: info.duration,
+            width: video?.width,
+            height: video?.height,
+            videoCodec: video?.codec,
+            audioCodec: audio?.codec,
+            audioChannels: audio?.channels,
+            container: info.formatName,
+            bitRate: info.bitRate,
+            colorTransfer: video?.color.transfer.rawValue,
+            hdrType: hdr
+        )
+        try? await persistProbeResult(result, fileID: fileID, onlyIfNotReady: true)
+    }
+
+    private func persistProbeResult(_ result: ProbeResult, fileID: Int64, onlyIfNotReady: Bool = false) async throws {
         try await database.writer.write { db in
             guard var file = try MediaFile.fetchOne(db, key: fileID) else { throw BackendError.notFound }
+            if onlyIfNotReady, file.probeState == "ready" { return }
             file.duration = result.duration; file.width = result.width; file.height = result.height
             file.videoCodec = result.videoCodec; file.audioCodec = result.audioCodec; file.audioChannels = result.audioChannels
             file.container = result.container; file.bitRate = result.bitRate; file.hdrType = result.hdrType
             file.probeState = "ready"; file.probedAt = Date(); try file.update(db)
         }
-        return result
     }
 
     /// `startOverride` replaces the stored resume point (0 = play from the beginning).
     /// `fileID` picks a version explicitly (any source); nil picks the best playable copy, preferring `prefer` sources.
     public func playback(for item: MediaItemRef, fileID: Int64? = nil, prefer: Set<Int64>? = nil,
-                         options: ServerPlaybackOptions? = nil, startOverride: Double? = nil) async throws -> BackendPlaybackSession {
-        let version = try await playableVersion(of: item, fileID: fileID, prefer: prefer)
-        guard let id = version.file.id else { throw BackendError.notFound }
-        if let binding = try await serverBinding(fileID: id) {
-            let server = try await server(connectionID: binding.connectionID)
-            let remote = try await server.item(id: binding.itemID)
-            let selected = remote.versions.first { $0.id == binding.versionID }
-            if !binding.versionID.isEmpty && selected == nil { throw BackendError.notFound }
-            var policy = options ?? ServerPlaybackOptions()
-            if let startOverride { policy.startTime = max(0, startOverride) }
-            else if policy.startTime == 0, let state = try await store.playbackState(for: item), !state.isWatched { policy.startTime = state.position }
-            let negotiated = try await server.negotiatePlayback(for: remote, version: selected, options: policy)
-            return BackendPlaybackSession(backend: self, item: item, fileID: id, playable: negotiated.playable,
-                directBinding: binding, negotiated: negotiated, serverContext: .init(server: server, item: remote, version: selected, options: policy))
+                         options: ServerPlaybackOptions? = nil, startOverride: Double? = nil,
+                         profileID owner: Int64? = nil, preferOfflineCopy: Bool? = nil) async throws -> BackendPlaybackSession {
+        let profileID: Int64
+        if let owner { profileID = owner } else { profileID = try await store.activeProfileID() }
+        let wantsOfflineFirst = preferOfflineCopy ?? preferOfflinePlaybackBox.value
+        let libRef: DownloadOrigin.LibraryRef? = switch item {
+        case .movie(let id): .movie(id)
+        case .episode(let id): .episode(id)
+        case .series: nil
         }
-        if version.file.probeState != "ready" { _ = try await prepareDetails(fileID: id) }
-        var playable = try await resolve(fileID: id)
-        if let startOverride { playable.resumePosition = max(0, startOverride) }
-        else if let state = try await store.playbackState(for: item) { playable.resumePosition = state.isWatched ? 0 : state.position }
-        let session = BackendPlaybackSession(backend: self, item: item, fileID: id, playable: playable)
+
+        if wantsOfflineFirst, let localSession = try await offlinePlaybackSession(
+            item: item, libRef: libRef, fileID: fileID, startOverride: startOverride, profileID: profileID
+        ) {
+            return localSession
+        }
+
+        let version: MediaVersion
+        let session: BackendPlaybackSession
+        do {
+            version = try await playableVersion(of: item, fileID: fileID, prefer: prefer)
+            guard let id = version.file.id else { throw BackendError.notFound }
+            if let binding = try await serverBinding(fileID: id) {
+                let server = try await server(connectionID: binding.connectionID)
+                let remote = try await server.item(id: binding.itemID)
+                let selected = remote.versions.first { $0.id == binding.versionID }
+                if !binding.versionID.isEmpty && selected == nil { throw BackendError.notFound }
+                var policy = options ?? ServerPlaybackOptions()
+                if let startOverride { policy.startTime = max(0, startOverride) }
+                else if policy.startTime == 0, let state = try await store.playbackState(for: item, profileID: profileID), !state.isWatched { policy.startTime = state.position }
+                let negotiated = try await server.negotiatePlayback(for: remote, version: selected, options: policy)
+                session = BackendPlaybackSession(backend: self, item: item, fileID: id, playable: negotiated.playable,
+                    profileID: profileID, directBinding: binding, negotiated: negotiated,
+                    serverContext: .init(server: server, item: remote, version: selected, options: policy))
+            } else {
+                let isSTRM = version.file.url.lowercased().hasSuffix(".strm") || version.file.path.lowercased().hasSuffix(".strm")
+                let connID = try? await connectionID(forFileID: id)
+                let connSkipProbe = if let connID { await registry.configuration(id: connID)?.indexing?.skipRemoteProbe == true } else { false }
+                let isProtectedLocal = if let connID { await isDiskProtected(connectionID: connID) } else { false }
+                let isRemoteFoldedDisc = !version.file.url.hasPrefix("file://")
+                    && (SourceScanAdapter.isFoldedDiscPath(version.file.path) || SourceScanAdapter.isFoldedDiscPath(URL(string: version.file.url)?.path ?? ""))
+                if !isSTRM && !connSkipProbe && !isProtectedLocal && !isRemoteFoldedDisc && version.file.probeState != "ready" {
+                    _ = try await prepareDetails(fileID: id)
+                }
+                var playable = try await resolvePlayableFile(fileID: id)
+                if let startOverride { playable.resumePosition = max(0, startOverride) }
+                else if let state = try await store.playbackState(for: item, profileID: profileID) { playable.resumePosition = state.isWatched ? 0 : state.position }
+                session = BackendPlaybackSession(backend: self, item: item, fileID: id, playable: playable, profileID: profileID)
+            }
+        } catch {
+            switch error {
+            case is CancellationError, BackendError.cancelled, BackendError.notFound:
+                throw error
+            default:
+                break
+            }
+            if let localSession = try await offlinePlaybackSession(
+                item: item, libRef: libRef, fileID: fileID, startOverride: startOverride, profileID: profileID
+            ) {
+                return localSession
+            }
+            throw error
+        }
         return session
+    }
+
+    private func offlinePlaybackSession(item: MediaItemRef, libRef: DownloadOrigin.LibraryRef?,
+                                        fileID: Int64?, startOverride: Double?, profileID: Int64) async throws -> BackendPlaybackSession? {
+        guard let downloads = attachedDownloads else { return nil }
+        let downloaded: DownloadItem?
+        if let fileID {
+            // When an explicit version `fileID` was chosen, never fall back to a different version's offline file.
+            downloaded = await downloads.offlineItem(forFileID: fileID)
+        } else if let libRef {
+            downloaded = await downloads.offlineItem(for: libRef)
+        } else {
+            downloaded = nil
+        }
+        guard let downloaded, let localURL = downloaded.localURL,
+              FileManager.default.fileExists(atPath: localURL.path) else { return nil }
+
+        // Only bind to an explicit version or the download's own sourceFileID; never borrow primaryFileID when sourceFileID == nil.
+        let resolvedFileID = fileID ?? downloaded.sourceFileID
+        let binding = await resolveBinding(for: downloaded, fileID: resolvedFileID)
+        var playable = PlayableItem(url: localURL, externalSubtitles: downloaded.downloadedSubtitles, title: downloaded.fileName)
+        if let startOverride {
+            playable.resumePosition = max(0, startOverride)
+        } else if let state = try await store.playbackState(for: item, profileID: profileID) {
+            playable.resumePosition = state.isWatched ? 0 : state.position
+        }
+        return BackendPlaybackSession(backend: self, item: item, fileID: resolvedFileID, playable: playable,
+                                      profileID: profileID, directBinding: binding)
+    }
+
+    func offlinePlayableFallback(
+        item: MediaItemRef?,
+        fileID: Int64?,
+        directBinding: ServerBinding?,
+        sourceLocation: (connectionID: UUID, path: String)?,
+        currentPlayable: PlayableItem
+    ) async -> PlayableItem? {
+        guard let downloads = attachedDownloads else { return nil }
+        let downloaded: DownloadItem?
+        if let fileID {
+            downloaded = await downloads.offlineItem(forFileID: fileID)
+        } else if let directBinding {
+            downloaded = await downloads.offlineItem(
+                serverItemID: directBinding.itemID,
+                versionID: directBinding.versionID.isEmpty ? nil : directBinding.versionID,
+                connectionID: directBinding.connectionID
+            )
+        } else if let sourceLocation {
+            downloaded = await downloads.offlineItem(connectionID: sourceLocation.connectionID, path: sourceLocation.path)
+        } else if let item {
+            let libRef: DownloadOrigin.LibraryRef? = switch item {
+            case .movie(let id): .movie(id)
+            case .episode(let id): .episode(id)
+            case .series: nil
+            }
+            if let libRef {
+                downloaded = await downloads.offlineItem(for: libRef)
+            } else {
+                downloaded = nil
+            }
+        } else {
+            downloaded = nil
+        }
+        guard let downloaded, let localURL = downloaded.localURL,
+              currentPlayable.url.standardizedFileURL != localURL.standardizedFileURL,
+              FileManager.default.fileExists(atPath: localURL.path) else { return nil }
+        return PlayableItem(
+            url: localURL,
+            externalSubtitles: downloaded.downloadedSubtitles,
+            title: downloaded.fileName,
+            resumePosition: currentPlayable.resumePosition
+        )
+    }
+
+    private func resolveBinding(for downloaded: DownloadItem, fileID: Int64?) async -> ServerBinding? {
+        if let fileID, let binding = try? await serverBinding(fileID: fileID) {
+            return binding
+        }
+        guard let key = downloaded.serverItemKey else { return nil }
+        let parts = key.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count == 3, let connID = UUID(uuidString: String(parts[0])) else { return nil }
+        return ServerBinding(connectionID: connID, itemID: String(parts[1]), versionID: String(parts[2]))
+    }
+
+    private static func mediaItemRef(from libRef: DownloadOrigin.LibraryRef?) -> MediaItemRef? {
+        switch libRef {
+        case .movie(let id): return .movie(id)
+        case .episode(let id): return .episode(id)
+        case nil: return nil
+        }
+    }
+
+    private func primaryFileID(for item: MediaItemRef) async throws -> Int64? {
+        try await store.versions(of: item).first?.file.id
     }
     /// Chooses the copy to play. A chosen version on an offline source is re-checked once (the disk may be back)
     /// and otherwise reported as `sourceOffline` — never silently swapped for another source.
@@ -421,33 +952,134 @@ public actor FreeFuseBackend {
         throw BackendError.sourceOffline(first.sourceName)
     }
 
-    /// Plays a file straight from a source browser (no library item; nothing is persisted).
-    public func playback(connectionID: UUID, entry: SourceEntry, startTime: Double = 0) async throws -> BackendPlaybackSession {
-        let source = try await registry.source(id: connectionID)
-        var playable = try await source.playable(for: entry)
-        if playable.externalSubtitles.isEmpty, let siblings = try? await source.list(path: SourcePath.parent(entry.path)) {
-            let subs = SourcePath.sidecarSubtitles(for: entry, in: siblings)
-            for sub in subs { if let p = try? await source.playable(for: sub), let url = try? await Self.subtitleURL(for: p, name: sub.name) { playable.externalSubtitles.append(url) } }
+    /// Plays a completed offline `DownloadItem` while preserving library progress, watched state, and server binding.
+    public func playback(downloadedItem item: DownloadItem, startOverride: Double? = nil,
+                         profileID owner: Int64? = nil) async throws -> BackendPlaybackSession {
+        guard let localURL = item.localURL,
+              FileManager.default.fileExists(atPath: localURL.path) else {
+            throw BackendError.notFound
         }
-        playable.resumePosition = startTime
-        return BackendPlaybackSession(backend: self, item: nil, fileID: nil, playable: playable)
+        let profileID: Int64
+        if let owner { profileID = owner } else { profileID = try await store.activeProfileID() }
+        let mediaRef = Self.mediaItemRef(from: item.libraryRef)
+        let binding = await resolveBinding(for: item, fileID: item.sourceFileID)
+        var playable = PlayableItem(url: localURL, externalSubtitles: item.downloadedSubtitles, title: item.fileName)
+        if let startOverride {
+            playable.resumePosition = max(0, startOverride)
+        } else if let mediaRef, let state = try await store.playbackState(for: mediaRef, profileID: profileID) {
+            playable.resumePosition = state.isWatched ? 0 : state.position
+        }
+        return BackendPlaybackSession(backend: self, item: mediaRef, fileID: item.sourceFileID,
+                                      playable: playable, profileID: profileID, directBinding: binding)
+    }
+
+    /// Plays a file from a source browser, automatically using a matching offline copy when preferred or offline.
+    public func playback(connectionID: UUID, entry: SourceEntry, startTime: Double = 0,
+                         preferOfflineCopy: Bool? = nil) async throws -> BackendPlaybackSession {
+        let wantsOfflineFirst = preferOfflineCopy ?? preferOfflinePlaybackBox.value
+        let normalizedPath = SourcePath.normalize(entry.path)
+        let offline = await attachedDownloads?.offlineItem(connectionID: connectionID, path: normalizedPath)
+        if wantsOfflineFirst, let offline,
+           let localURL = offline.localURL,
+           FileManager.default.fileExists(atPath: localURL.path) {
+            return try await playback(downloadedItem: offline, startOverride: startTime > 0 ? startTime : nil)
+        }
+
+        do {
+            let source = try await registry.source(id: connectionID)
+            var playable = try await source.playable(for: entry)
+            let isFoldedDisc = SourceScanAdapter.isFoldedDiscPath(entry.path) || SourceScanAdapter.isFoldedDiscPath(entry.name)
+            if isFoldedDisc && !playable.url.isFileURL && playable.reader == nil {
+                throw BackendError.unsupported
+            }
+            if playable.url.pathExtension.lowercased() == "strm" && playable.reader == nil {
+                playable = try await Self.resolveSTRMFallback(playable)
+            }
+            if playable.externalSubtitles.isEmpty, let siblings = try? await source.list(path: SourcePath.parent(entry.path)) {
+                let subs = SourcePath.sidecarSubtitles(for: entry, in: siblings)
+                for sub in subs { if let p = try? await source.playable(for: sub), let url = try? await subtitleURL(for: p, name: sub.name) { playable.externalSubtitles.append(url) } }
+            }
+            playable.resumePosition = startTime
+            return BackendPlaybackSession(
+                backend: self,
+                item: nil,
+                fileID: nil,
+                playable: playable,
+                sourceLocation: (connectionID: connectionID, path: normalizedPath)
+            )
+        } catch {
+            if let offline, let localURL = offline.localURL,
+               FileManager.default.fileExists(atPath: localURL.path) {
+                return try await playback(downloadedItem: offline, startOverride: startTime > 0 ? startTime : nil)
+            }
+            throw error
+        }
     }
 
     /// Plays an arbitrary local file or http(s) URL (Infuse "via Direct URL" / Open File).
-    public func playback(url: URL, headers: [String: String] = [:], startTime: Double = 0) -> BackendPlaybackSession {
+    public func playback(url: URL, headers: [String: String] = [:], startTime: Double = 0,
+                         subtitle: URL? = nil) -> BackendPlaybackSession {
         var playable = PlayableItem(url: url, headers: headers)
+        if url.isFileURL, url.pathExtension.lowercased() == "strm",
+           let resolved = try? Self.resolveLocalSTRM(url: url, title: url.lastPathComponent) {
+            playable = resolved
+            if !headers.isEmpty {
+                playable.headers.merge(headers) { existing, _ in existing }
+            }
+        }
+        if let subtitle { playable.externalSubtitles.insert(subtitle, at: 0) }
         playable.resumePosition = startTime
         return BackendPlaybackSession(backend: self, item: nil, fileID: nil, playable: playable)
     }
 
-    /// Sidecar subtitles must be openable by URL; reader-only protocols (FTP, ...) are copied to a bounded temp file.
-    static func subtitleURL(for item: PlayableItem, name: String) async throws -> URL {
+    public func playback(resource: PlayableItem, startTime: Double = 0) -> BackendPlaybackSession {
+        var resource = resource
+        resource.resumePosition = startTime
+        return BackendPlaybackSession(backend: self, item: nil, fileID: nil, playable: resource)
+    }
+
+    /// Creates a `DownloadManager` wired to this backend via a weak reference to avoid strong retain cycles.
+    public nonisolated func makeDownloadManager(
+        directory: URL? = nil,
+        maxConcurrent: Int = 2,
+        speedLimitBytesPerSecond: Int64? = nil,
+        configuration sessionConfiguration: URLSessionConfiguration = .default,
+        keychain: KeychainStore? = nil
+    ) -> DownloadManager {
+        let dir = directory ?? self.configuration.downloadsDirectory ?? DownloadManager.defaultDirectory
+        return DownloadManager(
+            directory: dir,
+            maxConcurrent: maxConcurrent,
+            speedLimitBytesPerSecond: speedLimitBytesPerSecond,
+            configuration: sessionConfiguration,
+            keychain: keychain,
+            resolveOrigin: { [weak self] origin in
+                guard let self else { throw BackendError.cancelled }
+                return try await self.resolveDownloadOrigin(origin)
+            }
+        )
+    }
+
+    /// Sidecar subtitles must be openable by URL; reader-only protocols (FTP, SFTP, ...) are cached inside L3 governance.
+    func subtitleURL(for item: PlayableItem, name: String) async throws -> URL {
         guard item.reader != nil else { return item.url }
-        let data = try await ResourceReader.read(item, limit: 16 << 20)
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FreeFuseSubtitles", isDirectory: true)
+        let dir = cacheGovernance.l3SubtitlesDirectory.appendingPathComponent("reader-sidecars", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent(UUID().uuidString + "-" + name.replacingOccurrences(of: "/", with: "_"))
+        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        let key = SHA256.hash(data: Data("\(item.url.absoluteString)|\(name)".utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let file = ext.isEmpty
+            ? dir.appendingPathComponent(key)
+            : dir.appendingPathComponent(key).appendingPathExtension(ext)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let size = attrs[.size] as? Int64, size > 0 {
+            cacheGovernance.touchFile(at: file)
+            return file
+        }
+        let data = try await ResourceReader.read(item, limit: 16 << 20)
         try data.write(to: file, options: .atomic)
+        try? await cacheGovernance.enforceL3Bounds()
         return file
     }
 

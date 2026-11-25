@@ -202,4 +202,27 @@ final class NegotiatedPlaybackTests: XCTestCase {
         let reports = await server.reportCount(); XCTAssertEqual(reports, 0)
         do { try await session.start(); XCTFail("failed-open session is terminal") } catch {}
     }
+
+    func testSTRMPointingToHLSActivatesNestedHTTPAndPlays() async throws {
+        let fixture = try LifecycleHLSFixture(sample: root.appendingPathComponent("Samples/Engine/avsync.mp4"))
+        let dir = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: dir) }
+        let strmURL = dir.appendingPathComponent("Stream (2024).strm")
+        try "\(fixture.url.absoluteString)\n".write(to: strmURL, atomically: true, encoding: .utf8)
+
+        let backend = try FreeFuseBackend(configuration: .init(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false))
+        let session = await backend.playback(url: strmURL)
+        try await session.start(muted: true)
+        let relayRequest = try await session.externalPlaybackRequest(at: 0.2)
+        XCTAssertTrue(relayRequest.request.options.nestedHTTP)
+        XCTAssertEqual(relayRequest.request.options.formatHint, "hls")
+        let deadline = Date().addingTimeInterval(5)
+        var snap = await session.snapshot()
+        while snap.position <= 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            snap = await session.snapshot()
+        }
+        XCTAssertGreaterThan(snap.position, 0)
+        try await session.close()
+        withExtendedLifetime(fixture) {}
+    }
 }

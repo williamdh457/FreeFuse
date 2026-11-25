@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import FuseCore
 import MediaLibrary
@@ -7,6 +8,7 @@ public extension PlayableItem {
     func openRequest() -> PlayerEngine.OpenRequest {
         var request = PlayerEngine.OpenRequest(url: url.isFileURL ? url.path : url.absoluteString)
         request.options.headers = headers
+        request.options.httpConfiguration = proxyRoute?.sessionConfiguration()
         switch authentication {
         case .basic(let user, let password), .digest(let user, let password): request.options.credential = (user, password)
         case nil: break
@@ -18,6 +20,9 @@ public extension PlayableItem {
             request.options.linkRefresher = { try blockingRefresh(linkRefresher) }
         }
         request.options.allowCrossOriginRedirects = allowsCrossOriginRedirects
+        if !url.isFileURL, let title {
+            request.options.remoteOpticalImage = ["iso", "img"].contains((title as NSString).pathExtension.lowercased())
+        }
         return request
     }
 }
@@ -64,15 +69,34 @@ public enum BackendError: Error { case notFound, invalidResource, unsupported, c
 
 /// Only the aggregate layer translates source credentials into core IO options.
 public struct FuseCoreProber: MediaProber {
-    public init() {}
+    public let lowImpact: Bool
+    public init(lowImpact: Bool = false) { self.lowImpact = lowImpact }
     public func probe(url: URL) async throws -> ProbeResult {
         try await probe(PlayableItem(url: url))
     }
     public func probe(_ item: PlayableItem) async throws -> ProbeResult {
         try Task.checkCancellation()
         let token = CancellationToken()
+        let lowImpact = self.lowImpact
         let task = Task.detached(priority: .utility) {
-            var request = item.openRequest(); request.options.cancellationToken = token
+            let prevPolicy: Int32
+            if lowImpact {
+                prevPolicy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+                _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+            } else {
+                prevPolicy = -1
+            }
+            defer {
+                if lowImpact, prevPolicy >= 0 {
+                    _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, prevPolicy)
+                }
+            }
+            var request = item.openRequest()
+            request.options.cancellationToken = token
+            if lowImpact {
+                request.options.probeSize = 1_048_576
+                request.options.analyzeDuration = 1_000_000
+            }
             let demuxer = try Demuxer(url: request.url, options: request.options)
             defer { demuxer.stop() }
             let info = demuxer.info!
@@ -96,30 +120,237 @@ func resourceURL(connection: UUID, path: String) -> URL {
 final class SourceScanAdapter: LibraryScanAccess, @unchecked Sendable {
     let source: any MediaSource
     let root: String
-    let preCacheDetails: Bool
+    let configuredPreCacheDetails: Bool
+    let skipRemoteProbe: Bool
+    let isDiskProtected: Bool
+    var preCacheDetails: Bool { configuredPreCacheDetails && !skipRemoteProbe }
     let excludedPaths: [String]
-    let prober = FuseCoreProber()
-    init(source: any MediaSource, root: String = "/", options: SourceIndexingOptions = SourceIndexingOptions()) { self.source = source; self.root = SourcePath.normalize(root); preCacheDetails = options.preCacheDetails; excludedPaths = options.excludedPaths.map(SourcePath.normalize) }
+    let prober: FuseCoreProber
+
+    init(source: any MediaSource, root: String = "/", options: SourceIndexingOptions = SourceIndexingOptions(),
+         isDiskProtected: Bool = false) {
+        self.source = source
+        self.root = SourcePath.normalize(root)
+        self.isDiskProtected = isDiskProtected
+        if isDiskProtected {
+            // Protected external/rotational disks default preCacheDetails to false unless explicitly turned on.
+            self.configuredPreCacheDetails = options.preCacheDetailsExplicit == true ? options.preCacheDetails : false
+        } else {
+            self.configuredPreCacheDetails = options.preCacheDetails
+        }
+        self.skipRemoteProbe = options.skipRemoteProbe
+        self.excludedPaths = options.excludedPaths.map(SourcePath.normalize)
+        self.prober = FuseCoreProber(lowImpact: isDiskProtected)
+    }
+
+    static func isFoldedDiscPath(_ path: String) -> Bool {
+        let last = (SourcePath.normalize(path) as NSString).lastPathComponent.uppercased()
+        return last == "BDMV" || last == "VIDEO_TS"
+    }
+
+    static func isBDMVEntries(_ entries: [SourceEntry]) -> Bool {
+        entries.contains {
+            !$0.isDirectory && $0.name.caseInsensitiveCompare("index.bdmv") == .orderedSame
+        }
+    }
+
+    private static let dvdTitleVOBPattern = try! NSRegularExpression(
+        pattern: "^VTS_([0-9]{2})_([1-9][0-9]*)\\.VOB$", options: .caseInsensitive)
+
+    private static let discNumberFolderPattern = try! NSRegularExpression(
+        pattern: "^(?:disc|disk|cd|bd|dvd)[ ._-]*(\\d{1,2}|[ivx]+)$|^(?:第[一二三四五六七八九十\\d]+[碟盘卷])$",
+        options: .caseInsensitive)
+
+    static func isDVDEntries(_ entries: [SourceEntry]) -> Bool {
+        var sets: [String: Set<Int>] = [:]
+        for entry in entries {
+            guard !entry.isDirectory, (entry.size ?? 1) > 0 else { continue }
+            let name = entry.name
+            let range = NSRange(name.startIndex..., in: name)
+            guard let match = dvdTitleVOBPattern.firstMatch(in: name, range: range),
+                  let setRange = Range(match.range(at: 1), in: name),
+                  let partRange = Range(match.range(at: 2), in: name),
+                  let part = Int(name[partRange]) else { continue }
+            sets[String(name[setRange]), default: []].insert(part)
+        }
+        return sets.values.contains { parts in
+            let sorted = parts.sorted()
+            return !sorted.isEmpty && sorted.enumerated().allSatisfy { $0.element == $0.offset + 1 }
+        }
+    }
+
+    private static func isDiscNumberFolder(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(trimmed.startIndex..., in: trimmed)
+        return discNumberFolderPattern.firstMatch(in: trimmed, range: range) != nil
+    }
+
+    private func rootDiscRelativePath(discFolder: String) -> String {
+        if let local = source as? LocalSource {
+            var diskURL = local.rootURL
+            if root != "/" {
+                for component in SourcePath.components(root) {
+                    diskURL.appendPathComponent(component, isDirectory: true)
+                }
+            }
+            if diskURL.lastPathComponent.uppercased() == discFolder,
+               root != "/" || source.displayName.isEmpty || Self.isFoldedDiscPath(source.displayName) {
+                let parent = diskURL.deletingLastPathComponent()
+                let parentName = parent.lastPathComponent
+                if !parentName.isEmpty, parentName != "/" {
+                    if Self.isDiscNumberFolder(parentName) {
+                        let grandParentName = parent.deletingLastPathComponent().lastPathComponent
+                        if !grandParentName.isEmpty, grandParentName != "/" {
+                            return "\(grandParentName)/\(parentName)/\(discFolder)"
+                        }
+                    }
+                    return "\(parentName)/\(discFolder)"
+                }
+                return discFolder
+            }
+        }
+        if root == "/" {
+            if source.displayName.isEmpty || Self.isFoldedDiscPath(source.displayName) {
+                return discFolder
+            }
+            return "\(source.displayName)/\(discFolder)"
+        }
+        let last = (root as NSString).lastPathComponent
+        if last.uppercased() == discFolder {
+            let parent = ((root as NSString).deletingLastPathComponent as NSString).lastPathComponent
+            if !parent.isEmpty, parent != "/" {
+                return "\(parent)/\(discFolder)"
+            }
+            return discFolder
+        }
+        return "\(last)/\(discFolder)"
+    }
+
+    private func bdmvSummary(path: String, entries: [SourceEntry], fallbackModified: Date?, fallbackSize: Int64?) async -> (size: Int64, modifiedAt: Date) {
+        let indexEntry = entries.first { !$0.isDirectory && $0.name.caseInsensitiveCompare("index.bdmv") == .orderedSame }
+        let movieObjEntry = entries.first { !$0.isDirectory && $0.name.caseInsensitiveCompare("MovieObject.bdmv") == .orderedSame }
+        let modifiedAt = indexEntry?.modified ?? movieObjEntry?.modified ?? fallbackModified ?? Date(timeIntervalSince1970: 0)
+        var size = indexEntry?.size ?? fallbackSize ?? 0
+        if [.local, .smb, .nfs].contains(source.kind),
+           let streamDir = entries.first(where: { $0.isDirectory && $0.name.caseInsensitiveCompare("STREAM") == .orderedSame }),
+           let streamFiles = try? await source.list(path: SourcePath.normalize(streamDir.path)) {
+            let m2tsSum = streamFiles
+                .filter { !$0.isDirectory && $0.fileExtension == "m2ts" }
+                .reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+            if m2tsSum > 0 { size = m2tsSum }
+        }
+        return (size, modifiedAt)
+    }
+
+    private func dvdSummary(entries: [SourceEntry], fallbackModified: Date?) -> (size: Int64, modifiedAt: Date) {
+        let ifoEntry = entries.first { !$0.isDirectory && $0.name.caseInsensitiveCompare("VIDEO_TS.IFO") == .orderedSame }
+        let vobEntries = entries.filter { !$0.isDirectory && $0.fileExtension == "vob" }
+        let vobSum = vobEntries.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let modifiedAt = ifoEntry?.modified ?? vobEntries.first?.modified ?? fallbackModified ?? Date(timeIntervalSince1970: 0)
+        return (vobSum, modifiedAt)
+    }
+
     func inventory() async throws -> ScanInventory {
         var files: [ScannedFile] = []; var unavailable: [String] = []; var visited = Set<String>(); var identities = Set<String>()
         var directoryIdentities = Set<String>()
+        let source = self.source
+        // Use the supported 115 listing endpoint. Fetch a few sibling pages while walking
+        // the current branch, with CloudRateLimiter retaining control of request starts.
+        let prefetch115 = (source as? CloudDriveSource)?.api.provider == .pan115
+        var prefetched: [String: Task<[SourceEntry], Error>] = [:]
+        defer { for task in prefetched.values { task.cancel() } }
+
+        func list(_ path: String) async throws -> [SourceEntry] {
+            if let task = prefetched.removeValue(forKey: path) {
+                return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            }
+            return try await source.list(path: path)
+        }
+
+        func included(_ entry: SourceEntry, in parent: String) -> Bool {
+            let path = SourcePath.normalize(entry.path)
+            return path != parent && path.hasPrefix(parent == "/" ? "/" : parent + "/")
+                && !excludedPaths.contains { path == $0 || path.hasPrefix($0 + "/") }
+                && !entry.name.hasPrefix(".") && !["@eadir", "#recycle", "$recycle.bin"].contains(entry.name.lowercased())
+        }
+
         func relative(_ path: String) -> String { root == "/" ? String(path.dropFirst()) : String(path.dropFirst(root.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
         func visit(_ path: String) async throws {
             try Task.checkCancellation()
             guard visited.insert(path).inserted else { return }
             if excludedPaths.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) { return }
             let entries: [SourceEntry]
-            do { entries = try await source.list(path: path) }
+            do { entries = try await list(path) }
             catch { if path == root { throw error }; unavailable.append(relative(path)); return }
             if entries.contains(where: { [".ignore", ".nomedia", ".plexignore"].contains($0.name) }) { return }
-            for entry in entries.sorted(by: { $0.path < $1.path }) {
+
+            // Handle the case where the configured source root itself is a BDMV or VIDEO_TS folder.
+            if path == root {
+                if Self.isBDMVEntries(entries) {
+                    let summary = await bdmvSummary(path: path, entries: entries, fallbackModified: nil, fallbackSize: nil)
+                    let rel = rootDiscRelativePath(discFolder: "BDMV")
+                    files.append(ScannedFile(relativePath: rel, url: resourceURL(connection: source.id, path: root),
+                        size: summary.size, modifiedAt: summary.modifiedAt))
+                    return
+                }
+                if Self.isDVDEntries(entries) {
+                    let summary = dvdSummary(entries: entries, fallbackModified: nil)
+                    let rel = rootDiscRelativePath(discFolder: "VIDEO_TS")
+                    files.append(ScannedFile(relativePath: rel, url: resourceURL(connection: source.id, path: root),
+                        size: summary.size, modifiedAt: summary.modifiedAt))
+                    return
+                }
+            }
+
+            let hasSiblingBDMV = entries.contains { $0.isDirectory && $0.name.uppercased() == "BDMV" }
+            let hasSiblingDVD = entries.contains { $0.isDirectory && $0.name.uppercased() == "VIDEO_TS" }
+
+            let children = entries.filter { included($0, in: path) }.sorted { $0.path < $1.path }
+            var ahead = children.lazy.filter(\.isDirectory).makeIterator()
+            func prefetchNext() {
+                guard prefetch115 else { return }
+                while prefetched.count < 4, let entry = ahead.next() {
+                    let directory = SourcePath.normalize(entry.path)
+                    let upper = entry.name.uppercased()
+                    guard prefetched[directory] == nil, !visited.contains(directory),
+                          !(upper == "CERTIFICATE" && hasSiblingBDMV),
+                          !(upper == "AUDIO_TS" && hasSiblingDVD) else { continue }
+                    prefetched[directory] = Task { try await source.list(path: directory) }
+                }
+            }
+            prefetchNext()
+            for entry in children {
                 try Task.checkCancellation()
                 let normalized = SourcePath.normalize(entry.path)
-                guard normalized != path, normalized.hasPrefix(path == "/" ? "/" : path + "/"),
-                      !entry.name.hasPrefix("."), !["@eadir", "#recycle", "$recycle.bin"].contains(entry.name.lowercased()) else { continue }
                 if entry.isDirectory {
-                    if let identity = entry.identity, !directoryIdentities.insert(identity).inserted { continue }
+                    if let identity = entry.identity, !directoryIdentities.insert(identity).inserted {
+                        prefetched.removeValue(forKey: normalized)?.cancel()
+                        prefetchNext()
+                        continue
+                    }
+                    let upper = entry.name.uppercased()
+                    if (upper == "CERTIFICATE" && hasSiblingBDMV) || (upper == "AUDIO_TS" && hasSiblingDVD) {
+                        visited.insert(normalized)
+                        continue
+                    }
+                    if upper == "BDMV", let children = try? await list(normalized), Self.isBDMVEntries(children) {
+                        visited.insert(normalized)
+                        let summary = await bdmvSummary(path: normalized, entries: children, fallbackModified: entry.modified, fallbackSize: entry.size)
+                        files.append(ScannedFile(relativePath: relative(normalized), url: resourceURL(connection: source.id, path: normalized),
+                            size: summary.size, modifiedAt: summary.modifiedAt))
+                        prefetchNext()
+                        continue
+                    }
+                    if upper == "VIDEO_TS", let children = try? await list(normalized), Self.isDVDEntries(children) {
+                        visited.insert(normalized)
+                        let summary = dvdSummary(entries: children, fallbackModified: entry.modified)
+                        files.append(ScannedFile(relativePath: relative(normalized), url: resourceURL(connection: source.id, path: normalized),
+                            size: summary.size, modifiedAt: summary.modifiedAt))
+                        prefetchNext()
+                        continue
+                    }
                     try await visit(normalized)
+                    prefetchNext()
                 }
                 else if entry.isVideo {
                     if let identity = entry.identity, !identities.insert(identity).inserted { continue }
@@ -135,8 +366,19 @@ final class SourceScanAdapter: LibraryScanAccess, @unchecked Sendable {
         return ScanInventory(files: files, unavailable: unavailable)
     }
     func probe(_ file: ScannedFile) async throws -> ProbeResult {
-        if !preCacheDetails { return ProbeResult() }
-        let item = try await source.playable(for: SourceEntry(name: file.url.lastPathComponent, isDirectory: false, path: file.url.path))
+        if skipRemoteProbe || !configuredPreCacheDetails { return ProbeResult() }
+        if file.relativePath.lowercased().hasSuffix(".strm") || file.url.pathExtension.lowercased() == "strm" {
+            return ProbeResult()
+        }
+        let foldedDisc = Self.isFoldedDiscPath(file.url.path) || Self.isFoldedDiscPath(file.relativePath)
+        if foldedDisc && ![SourceKind.local, .smb, .nfs].contains(source.kind) {
+            return ProbeResult()
+        }
+        let entryName = file.url.lastPathComponent == "/" ? (file.relativePath as NSString).lastPathComponent : file.url.lastPathComponent
+        let item = try await source.playable(for: SourceEntry(name: entryName, isDirectory: foldedDisc, path: file.url.path))
+        if foldedDisc && !item.url.isFileURL {
+            return ProbeResult()
+        }
         return try await prober.probe(item)
     }
 }
@@ -145,7 +387,10 @@ final class SourceScanAdapter: LibraryScanAccess, @unchecked Sendable {
 actor SourceLocalizer: MetadataLocalizer {
     let registry: SourceRegistry
     let directory: URL
-    init(registry: SourceRegistry, directory: URL) { self.registry = registry; self.directory = directory }
+    let cacheGovernance: CacheGovernance?
+    init(registry: SourceRegistry, directory: URL, cacheGovernance: CacheGovernance? = nil) {
+        self.registry = registry; self.directory = directory; self.cacheGovernance = cacheGovernance
+    }
     func localize(_ query: MetadataQuery) async throws -> MetadataQuery {
         guard let first = query.fileURLs.first, first.scheme == "freefuse", let host = first.host, let id = UUID(uuidString: host) else { return query }
         let source = try await registry.source(id: id)
@@ -178,12 +423,26 @@ actor SourceLocalizer: MetadataLocalizer {
         var result = query
         result.fileURLs = query.fileURLs.map(local); result.folderURL = query.folderURL.map(local)
         result.episodeFiles = query.episodeFiles.map { EpisodeFileRef(seasonNumber: $0.seasonNumber, episodeNumber: $0.episodeNumber, url: local($0.url)) }
+        if let cacheGovernance {
+            Task { try? await cacheGovernance.enforceL3Bounds() }
+        }
         return result
     }
 }
 
 enum ResourceReader {
-    static func read(_ item: PlayableItem, limit: Int) async throws -> Data {
+    static func subtitleItem(_ url: URL, for media: PlayableItem) -> PlayableItem {
+        let usesMediaCredentials = HTTPHeaderSanitizer.sameOrigin(url, media.url)
+        return PlayableItem(
+            url: url,
+            headers: usesMediaCredentials ? media.headers : [:],
+            authentication: usesMediaCredentials ? media.authentication : nil,
+            allowsCrossOriginRedirects: media.allowsCrossOriginRedirects,
+            proxyRoute: media.proxyRoute
+        )
+    }
+
+    static func read(_ item: PlayableItem, limit: Int, configuration: URLSessionConfiguration = .ephemeral) async throws -> Data {
         if let provider = item.reader {
             return try await Task.detached(priority: .utility) {
                 let reader = try provider.make(); defer { reader.cancel() }
@@ -211,9 +470,18 @@ enum ResourceReader {
         case .basic(let u, let p), .digest(let u, let p): credential = URLCredential(user: u, password: p, persistence: .forSession)
         case nil: break
         }
-        let session = URLSession(configuration: .ephemeral, delegate: ResourceAuth(credential: credential, host: item.url.host), delegateQueue: nil)
+        let sessionConfig = item.proxyRoute?.sessionConfiguration()
+            ?? (configuration.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.ephemeral
+        sessionConfig.httpShouldSetCookies = false
+        sessionConfig.httpCookieStorage = nil
+        let session = URLSession(
+            configuration: sessionConfig,
+            delegate: ResourceAuth(credential: credential, origin: item.url, allowCrossOrigin: item.allowsCrossOriginRedirects),
+            delegateQueue: nil
+        )
         defer { session.invalidateAndCancel() }
         let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), response.expectedContentLength <= limit else { throw BackendError.invalidResource }
         var data = Data()
         for try await byte in bytes { guard data.count < limit else { throw BackendError.invalidResource }; data.append(byte) }
@@ -222,14 +490,39 @@ enum ResourceReader {
 }
 
 private final class ResourceAuth: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let credential: URLCredential?; let host: String?
-    init(credential: URLCredential?, host: String?) { self.credential = credential; self.host = host }
+    let credential: URLCredential?
+    let origin: URL
+    let allowCrossOrigin: Bool
+    init(credential: URLCredential?, origin: URL, allowCrossOrigin: Bool) {
+        self.credential = credential
+        self.origin = origin
+        self.allowCrossOrigin = allowCrossOrigin
+    }
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let method = challenge.protectionSpace.authenticationMethod
-        if challenge.protectionSpace.host == host, challenge.previousFailureCount < 2,
+        let space = challenge.protectionSpace
+        let method = space.authenticationMethod
+        let originScheme = origin.scheme?.lowercased() ?? ""
+        let expectedPort = origin.port ?? (originScheme == "https" ? 443 : 80)
+        let expectedProto = originScheme == "https" ? NSURLProtectionSpaceHTTPS : NSURLProtectionSpaceHTTP
+        if space.host.lowercased() == origin.host?.lowercased(), space.port == expectedPort, space.protocol == expectedProto,
+           !space.isProxy(), challenge.previousFailureCount < 2,
            [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest].contains(method), let credential {
             completionHandler(.useCredential, credential)
         } else { completionHandler(.performDefaultHandling, nil) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let validated = HTTPHeaderSanitizer.validatedRedirect(
+            origin: origin,
+            previousHop: response.url,
+            newRequest: request,
+            allowCrossOrigin: allowCrossOrigin
+        ) else {
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(validated)
     }
 }

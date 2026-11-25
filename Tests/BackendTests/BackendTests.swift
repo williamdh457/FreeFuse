@@ -3,6 +3,7 @@ import FuseCore
 import GRDB
 import MediaLibrary
 import MediaSources
+import Network
 import XCTest
 @testable import FreeFuseBackend
 
@@ -850,5 +851,1003 @@ final class BackendTests: XCTestCase {
         XCTAssertEqual(after3.movies, 2)
         XCTAssertEqual(after3.totalFiles, 3)
         XCTAssertEqual(after3.missingFiles, 1)
+    }
+
+    // MARK: - Sub-M2A Integration Tests (302 Cross-Origin, STRM, SkipProbe, Disc Folding)
+
+    private final class LoopbackHTTPServer: @unchecked Sendable {
+        struct RecordedRequest: Sendable {
+            let method: String
+            let path: String
+            let headers: [String: String]
+        }
+
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "freefuse.test.loopback")
+        private let lock = NSLock()
+        private var recorded: [RecordedRequest] = []
+        private let handler: @Sendable (RecordedRequest, Data) -> (status: Int, headers: [String: String], body: Data)
+        private(set) var port: UInt16 = 0
+
+        init(handler: @escaping @Sendable (RecordedRequest, Data) -> (status: Int, headers: [String: String], body: Data)) throws {
+            self.handler = handler
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let l = try NWListener(using: params, on: .any)
+            self.listener = l
+            let ready = DispatchSemaphore(value: 0)
+            let portBox = LockedValue<UInt16>(0)
+            l.stateUpdateHandler = { state in
+                if case .ready = state {
+                    portBox.value = l.port?.rawValue ?? 0
+                    ready.signal()
+                } else if case .failed = state {
+                    ready.signal()
+                }
+            }
+            l.newConnectionHandler = { [weak self] conn in
+                self?.handle(conn)
+            }
+            l.start(queue: queue)
+            _ = ready.wait(timeout: .now() + 5)
+            port = portBox.value
+            if port == 0 {
+                l.cancel()
+                throw BackendError.invalidResource
+            }
+        }
+
+        deinit {
+            listener.cancel()
+        }
+
+        var requests: [RecordedRequest] {
+            lock.withLock { recorded }
+        }
+
+        func clearRequests() {
+            lock.withLock { recorded.removeAll() }
+        }
+
+        private func handle(_ conn: NWConnection) {
+            conn.start(queue: queue)
+            receiveHeaders(conn, buffer: Data())
+        }
+
+        private func receiveHeaders(_ conn: NWConnection, buffer: Data) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                guard let self else { conn.cancel(); return }
+                var buf = buffer
+                if let data { buf.append(data) }
+                let sep = Data("\r\n\r\n".utf8)
+                if let range = buf.range(of: sep) {
+                    let headerData = buf[..<range.lowerBound]
+                    let remainder = Data(buf[range.upperBound...])
+                    let headerText = String(decoding: headerData, as: UTF8.self)
+                    let lines = headerText.components(separatedBy: "\r\n")
+                    let requestLine = lines.first?.split(separator: " ") ?? []
+                    let method = requestLine.count > 0 ? String(requestLine[0]) : "GET"
+                    let rawTarget = requestLine.count > 1 ? String(requestLine[1]) : "/"
+                    let target = rawTarget.removingPercentEncoding ?? rawTarget
+                    var headers: [String: String] = [:]
+                    for line in lines.dropFirst() {
+                        if let colon = line.firstIndex(of: ":") {
+                            let k = line[..<colon].trimmingCharacters(in: .whitespaces)
+                            let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                            headers[k] = v
+                        }
+                    }
+                    let contentLength = headers.first { $0.key.lowercased() == "content-length" }.flatMap { Int($0.value) } ?? 0
+                    let rec = RecordedRequest(method: method, path: target, headers: headers)
+                    if remainder.count >= contentLength {
+                        self.respond(conn, request: rec, body: Data(remainder.prefix(contentLength)))
+                    } else {
+                        self.receiveBody(conn, request: rec, buffer: remainder, contentLength: contentLength)
+                    }
+                    return
+                }
+                if isComplete || error != nil { conn.cancel(); return }
+                self.receiveHeaders(conn, buffer: buf)
+            }
+        }
+
+        private func receiveBody(_ conn: NWConnection, request: RecordedRequest, buffer: Data, contentLength: Int) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                guard let self else { conn.cancel(); return }
+                var buf = buffer
+                if let data { buf.append(data) }
+                if buf.count >= contentLength || isComplete || error != nil {
+                    self.respond(conn, request: request, body: Data(buf.prefix(contentLength)))
+                    return
+                }
+                self.receiveBody(conn, request: request, buffer: buf, contentLength: contentLength)
+            }
+        }
+
+        private func respond(_ conn: NWConnection, request: RecordedRequest, body: Data) {
+            lock.withLock { recorded.append(request) }
+            let reply = handler(request, body)
+            let reason = switch reply.status {
+            case 200: "OK"
+            case 204: "No Content"
+            case 206: "Partial Content"
+            case 207: "Multi-Status"
+            case 302: "Found"
+            case 401: "Unauthorized"
+            case 404: "Not Found"
+            default: "Status"
+            }
+            var raw = "HTTP/1.1 \(reply.status) \(reason)\r\n"
+            raw += "Content-Length: \(reply.body.count)\r\n"
+            raw += "Connection: close\r\n"
+            for (k, v) in reply.headers {
+                raw += "\(k): \(v)\r\n"
+            }
+            raw += "\r\n"
+            var payload = Data(raw.utf8)
+            payload.append(reply.body)
+            conn.send(content: payload, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
+    }
+
+    private static func serveRange(_ fileData: Data, request: LoopbackHTTPServer.RecordedRequest) -> (status: Int, headers: [String: String], body: Data) {
+        let rangeVal = request.headers.first { $0.key.lowercased() == "range" }?.value
+        if let rangeVal, rangeVal.hasPrefix("bytes=") {
+            let parts = rangeVal.dropFirst(6).split(separator: "-")
+            let start = Int(parts.first ?? "0") ?? 0
+            let requestedEnd = parts.count > 1 ? (Int(parts[1]) ?? (fileData.count - 1)) : (fileData.count - 1)
+            let end = min(requestedEnd, fileData.count - 1)
+            guard start >= 0, start <= end, end < fileData.count else {
+                return (416, ["Content-Range": "bytes */\(fileData.count)"], Data())
+            }
+            let slice = fileData.subdata(in: start..<(end + 1))
+            return (206, [
+                "Accept-Ranges": "bytes",
+                "Content-Range": "bytes \(start)-\(end)/\(fileData.count)",
+                "Content-Type": "video/mp4",
+            ], slice)
+        }
+        return (200, ["Accept-Ranges": "bytes", "Content-Type": "video/mp4"], fileData)
+    }
+
+    func testDualPortMock302CrossOriginWebDAVAndEmbyPlaybackZeroHeaderLeak() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let sampleData = try Data(contentsOf: root.appendingPathComponent("Samples/Engine/avsync.mp4"))
+        let subtitleData = Data("1\n00:00:00,000 --> 00:00:01,500\nCrossOriginSub\n".utf8)
+
+        let serverB = try LoopbackHTTPServer { req, _ in
+            if req.path == "/cdn/avsync.mp4" {
+                return Self.serveRange(sampleData, request: req)
+            }
+            if req.path == "/cdn/sub.srt" {
+                return (200, ["Content-Type": "text/plain"], subtitleData)
+            }
+            return (404, [:], Data())
+        }
+        let portB = serverB.port
+
+        let serverA = try LoopbackHTTPServer { req, _ in
+            if req.method == "PROPFIND" {
+                let xml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Inception%20(2010).mp4</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>\(sampleData.count)</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Inception%20(2010).zh.srt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>\(subtitleData.count)</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+                return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+            }
+            if req.path == "/dav/Inception%20(2010).mp4" || req.path == "/dav/Inception (2010).mp4" {
+                return (302, ["Location": "http://127.0.0.1:\(portB)/cdn/avsync.mp4"], Data())
+            }
+            if req.path == "/dav/Inception%20(2010).zh.srt" || req.path == "/dav/Inception (2010).zh.srt" {
+                return (302, ["Location": "http://127.0.0.1:\(portB)/cdn/sub.srt"], Data())
+            }
+            if req.path == "/Items/m1/PlaybackInfo" {
+                let json = #"{"PlaySessionId":"emby-ps1","MediaSources":[{"Id":"v1","SupportsDirectPlay":true,"SupportsDirectStream":true,"DirectStreamUrl":"http://127.0.0.1:\#(portB)/cdn/avsync.mp4"}]}"#
+                return (200, ["Content-Type": "application/json"], Data(json.utf8))
+            }
+            if req.path.hasPrefix("/Users/uid/Items/m1") || req.path.hasPrefix("/Items/m1") {
+                let json = #"{"Id":"m1","Name":"Emby Redirect Movie","Type":"Movie","MediaSources":[{"Id":"v1","Container":"mp4","Size":\#(sampleData.count),"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264","Width":320,"Height":240},{"Index":1,"Type":"Audio","Codec":"aac"}]}]}"#
+                return (200, ["Content-Type": "application/json"], Data(json.utf8))
+            }
+            if req.path.hasPrefix("/Sessions/Playing") {
+                return (204, [:], Data())
+            }
+            return (404, [:], Data())
+        }
+
+        let keys = KeychainStore(service: "dev.freefuse.backend.302." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+
+        // 1) WebDAV 302 cross-origin video + subtitle playback
+        var webdav = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(serverA.port)/dav/")!, username: "alice", auth: .basic)
+        webdav.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        try await backend.addSource(webdav, password: "secret-password")
+        let scan = try await backend.scan(connectionID: webdav.id)
+        XCTAssertEqual(scan.added, 1)
+
+        let movies = try await backend.store.movies()
+        let movie = try XCTUnwrap(movies.first)
+        let session = try await backend.playback(for: .movie(movie.id))
+        try await session.start(muted: true)
+        let deadline = Date().addingTimeInterval(5)
+        var snap = await session.snapshot()
+        while snap.position <= 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            snap = await session.snapshot()
+        }
+        XCTAssertGreaterThan(snap.position, 0)
+        try await session.close()
+
+        let cdnRequests1 = serverB.requests
+        XCTAssertTrue(cdnRequests1.contains { $0.path == "/cdn/avsync.mp4" })
+        XCTAssertTrue(cdnRequests1.contains { $0.path == "/cdn/sub.srt" })
+        let sensitive = HTTPHeaderSanitizer.sensitiveAuthHeaderNames
+        for req in cdnRequests1 {
+            for k in req.headers.keys {
+                XCTAssertFalse(sensitive.contains(k.lowercased()), "WebDAV 302 leaked sensitive header \(k) to Server B on \(req.path)")
+            }
+        }
+
+        // 2) Emby cross-origin DirectStreamUrl playback
+        serverB.clearRequests()
+        let embyID = UUID()
+        let emby = JellyfinSource(
+            id: embyID,
+            displayName: "Emby Mock",
+            serverURL: URL(string: "http://127.0.0.1:\(serverA.port)")!,
+            username: "alice",
+            flavor: .emby,
+            accessToken: "emby-secret-token",
+            userID: "uid"
+        )
+        let embyReg = SourceRegistry(fileURL: dir.appendingPathComponent("emby-sources.json"), keychain: keys, factory: { _, _ in emby })
+        let embyBackend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir.appendingPathComponent("emby-db"), cacheDirectory: dir.appendingPathComponent("emby-cache"), onlineMetadata: false),
+            registry: embyReg
+        )
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("emby-db"), withIntermediateDirectories: true)
+        try await embyBackend.addSource(SourceConfiguration(id: embyID, kind: .emby, displayName: "Emby Mock", url: URL(string: "http://127.0.0.1:\(serverA.port)")!, username: "alice"))
+        let embySession = try await embyBackend.playbackServer(connectionID: embyID, itemID: "m1", options: .init(mode: .automatic))
+        try await embySession.start(muted: true)
+        let embyDeadline = Date().addingTimeInterval(5)
+        var embySnap = await embySession.snapshot()
+        while embySnap.position <= 0, Date() < embyDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+            embySnap = await embySession.snapshot()
+        }
+        XCTAssertGreaterThan(embySnap.position, 0)
+        try await embySession.close()
+
+        let cdnRequests2 = serverB.requests
+        XCTAssertTrue(cdnRequests2.contains { $0.path == "/cdn/avsync.mp4" })
+        for req in cdnRequests2 {
+            for k in req.headers.keys {
+                XCTAssertFalse(sensitive.contains(k.lowercased()), "Emby 302 leaked sensitive header \(k) to Server B")
+            }
+        }
+
+        // 3) ResourceReader rejects HTTPS -> HTTP downgrade and cross-origin when disabled
+        final class ResourceRedirectStub: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                let target = URL(string: "http://cdn.example/sub.srt")!
+                var next = URLRequest(url: target)
+                next.allHTTPHeaderFields = request.allHTTPHeaderFields
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+                client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: resp)
+            }
+        }
+        let stubCfg = URLSessionConfiguration.ephemeral
+        stubCfg.protocolClasses = [ResourceRedirectStub.self]
+        do {
+            _ = try await ResourceReader.read(
+                PlayableItem(url: URL(string: "https://origin.example/sub.srt")!, allowsCrossOriginRedirects: true),
+                limit: 1024,
+                configuration: stubCfg
+            )
+            XCTFail("Expected HTTPS->HTTP downgrade to be rejected by ResourceReader")
+        } catch {}
+    }
+
+    func testSTRMScanAndAntiRiskControlZeroProbePlayback() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let sampleData = try Data(contentsOf: root.appendingPathComponent("Samples/Engine/avsync.mp4"))
+
+        let serverB = try LoopbackHTTPServer { req, _ in
+            if req.path == "/cdn/avsync.mp4" {
+                return Self.serveRange(sampleData, request: req)
+            }
+            return (404, [:], Data())
+        }
+        let portB = serverB.port
+
+        let serverA = try LoopbackHTTPServer { req, _ in
+            if req.method == "PROPFIND" {
+                let xml = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Movie%20(2024).strm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>80</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Direct%20(2024).mkv</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>\(sampleData.count)</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+                return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+            }
+            if req.path == "/dav/Movie%20(2024).strm" || req.path == "/dav/Movie (2024).strm" {
+                let strm = "http://127.0.0.1:\(portB)/cdn/avsync.mp4|User-Agent=STRMClient/1.0\n"
+                return (200, ["Content-Type": "text/plain"], Data(strm.utf8))
+            }
+            if req.path == "/dav/Direct%20(2024).mkv" || req.path == "/dav/Direct (2024).mkv" {
+                return Self.serveRange(sampleData, request: req)
+            }
+            return (404, [:], Data())
+        }
+
+        let keys = KeychainStore(service: "dev.freefuse.backend.strm." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+
+        // Case 1: WebDAV .strm auto-skips probe even when preCacheDetails = true & skipRemoteProbe = false
+        var strmSource = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(serverA.port)/dav/")!, username: "u", auth: .basic)
+        strmSource.indexing = SourceIndexingOptions(preCacheDetails: true, preCacheArtwork: true, excludedPaths: ["/Direct (2024).mkv"], skipRemoteProbe: false)
+        try await backend.addSource(strmSource, password: "p")
+
+        let scan1 = try await backend.scan(connectionID: strmSource.id)
+        XCTAssertEqual(scan1.added, 1)
+        XCTAssertEqual(serverB.requests.count, 0, "scan() must never probe .strm target URL")
+
+        let movies = try await backend.store.movies()
+        let strmMovie = try XCTUnwrap(movies.first { $0.movie.title == "Movie" })
+        let strmSession = try await backend.playback(for: .movie(strmMovie.id))
+        XCTAssertEqual(serverB.requests.count, 0, "playback(for:) must skip prepareDetails probe for .strm")
+
+        try await strmSession.start(muted: true)
+        let deadline = Date().addingTimeInterval(5)
+        var snap = await strmSession.snapshot()
+        while snap.position <= 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            snap = await strmSession.snapshot()
+        }
+        XCTAssertGreaterThan(snap.position, 0)
+        try await strmSession.close()
+        XCTAssertTrue(serverB.requests.contains { $0.headers["User-Agent"] == "STRMClient/1.0" })
+
+        // Case 2: Source-level skipRemoteProbe = true skips probing regular .mkv on scan & playback
+        serverA.clearRequests()
+        var skipSource = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(serverA.port)/dav/")!, username: "u", auth: .basic)
+        skipSource.indexing = SourceIndexingOptions(preCacheDetails: true, preCacheArtwork: true, excludedPaths: ["/Movie (2024).strm"], skipRemoteProbe: true)
+        try await backend.addSource(skipSource, password: "p")
+
+        let scan2 = try await backend.scan(connectionID: skipSource.id)
+        XCTAssertEqual(scan2.added, 1)
+        XCTAssertFalse(serverA.requests.contains { $0.path.contains("Direct") }, "skipRemoteProbe must prevent scan probe")
+
+        let allMovies2 = try await backend.store.movies()
+        let directMovie = try XCTUnwrap(allMovies2.first { $0.movie.title == "Direct" })
+        let versions = try await backend.store.versions(of: .movie(directMovie.id))
+        XCTAssertEqual(versions.first?.file.probeState, "deferred")
+
+        // Incremental rescan preserves deferred without re-probing
+        let rescan = try await backend.scan(connectionID: skipSource.id)
+        XCTAssertEqual(rescan.unchanged, 1)
+        XCTAssertEqual(rescan.updated, 0)
+
+        let directSession = try await backend.playback(for: .movie(directMovie.id))
+        XCTAssertFalse(serverA.requests.contains { $0.path.contains("Direct") }, "skipRemoteProbe must skip prepareDetails before playback")
+        try await directSession.start(muted: true)
+        try await directSession.close()
+
+        // Case 3: Local .strm & HLS .strm & disallowed file:// rejection
+        let localDir = dir.appendingPathComponent("local-strm", isDirectory: true)
+        try FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
+        let validSTRM = localDir.appendingPathComponent("Local (2024).strm")
+        try "http://127.0.0.1:\(portB)/cdn/avsync.mp4\n".write(to: validSTRM, atomically: true, encoding: .utf8)
+        let badSTRM = localDir.appendingPathComponent("Evil (2024).strm")
+        try "file:///etc/passwd\n".write(to: badSTRM, atomically: true, encoding: .utf8)
+
+        let directURLSession = await backend.playback(url: validSTRM)
+        try await directURLSession.start(muted: true)
+        let directSnap = await directURLSession.snapshot()
+        XCTAssertGreaterThanOrEqual(directSnap.duration, 1)
+        try await directURLSession.close()
+
+        let hlsSTRM = localDir.appendingPathComponent("Stream (2024).strm")
+        try "https://cdn.example/live/index.m3u8\n".write(to: hlsSTRM, atomically: true, encoding: .utf8)
+        let hlsItem = try STRMParser.parse(fileURL: hlsSTRM)
+        XCTAssertEqual(hlsItem.url.pathExtension.lowercased(), "m3u8")
+
+        XCTAssertThrowsError(try STRMParser.parse(fileURL: badSTRM)) { err in
+            XCTAssertEqual(err as? STRMError, .disallowedScheme("file"))
+        }
+    }
+
+    func testSourceScanAdapterDiscFoldingBDMVAndVideoTS() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let mediaRoot = dir.appendingPathComponent("Media", isDirectory: true)
+
+        // 1) Local BDMV structure
+        let bdmvDir = mediaRoot.appendingPathComponent("Movies/Avatar (2009)/BDMV", isDirectory: true)
+        let bdmvStream = bdmvDir.appendingPathComponent("STREAM", isDirectory: true)
+        let bdmvBackup = bdmvDir.appendingPathComponent("BACKUP", isDirectory: true)
+        let certDir = mediaRoot.appendingPathComponent("Movies/Avatar (2009)/CERTIFICATE", isDirectory: true)
+        try FileManager.default.createDirectory(at: bdmvStream, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bdmvBackup, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: certDir, withIntermediateDirectories: true)
+        try Data("INDX0200".utf8).write(to: bdmvDir.appendingPathComponent("index.bdmv"))
+        try Data("MOBJ0200".utf8).write(to: bdmvDir.appendingPathComponent("MovieObject.bdmv"))
+        try Data(repeating: 0x47, count: 192).write(to: bdmvStream.appendingPathComponent("00000.m2ts"))
+        try Data(repeating: 0x47, count: 192).write(to: bdmvStream.appendingPathComponent("00001.m2ts"))
+        try Data("INDX0200".utf8).write(to: bdmvBackup.appendingPathComponent("index.bdmv"))
+        try Data("CERT".utf8).write(to: certDir.appendingPathComponent("id.bdmv"))
+
+        // 2) Local VIDEO_TS structure with real small VOB from ffmpeg
+        let vtsDir = mediaRoot.appendingPathComponent("Movies/Concert (2020)/VIDEO_TS", isDirectory: true)
+        let audioTS = mediaRoot.appendingPathComponent("Movies/Concert (2020)/AUDIO_TS", isDirectory: true)
+        try FileManager.default.createDirectory(at: vtsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: audioTS, withIntermediateDirectories: true)
+        try Data("DVDVIDEO-VMG".utf8).write(to: vtsDir.appendingPathComponent("VIDEO_TS.IFO"))
+        let vob1 = vtsDir.appendingPathComponent("VTS_01_1.VOB")
+        let ffmpeg = Process(); ffmpeg.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        ffmpeg.arguments = [
+            "-nostdin", "-loglevel", "error", "-y",
+            "-i", root.appendingPathComponent("Samples/Engine/avsync.mp4").path,
+            "-t", "1.5", "-target", "ntsc-dvd", vob1.path,
+        ]
+        ffmpeg.standardOutput = FileHandle.nullDevice; ffmpeg.standardError = FileHandle.nullDevice
+        try ffmpeg.run(); ffmpeg.waitUntilExit()
+        XCTAssertEqual(ffmpeg.terminationStatus, 0)
+        try Data(repeating: 0x00, count: 512).write(to: vtsDir.appendingPathComponent("VTS_01_0.VOB"))
+
+        let localSource = LocalSource(rootURL: mediaRoot)
+        let adapter = SourceScanAdapter(source: localSource, options: SourceIndexingOptions(preCacheDetails: false))
+        let inv = try await adapter.inventory()
+        XCTAssertEqual(inv.files.map(\.relativePath).sorted(), [
+            "Movies/Avatar (2009)/BDMV",
+            "Movies/Concert (2020)/VIDEO_TS",
+        ])
+
+        // Scan into FreeFuseBackend & verify DVD folded entry plays through DiscDetector/DVDSource
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir.appendingPathComponent("db"), cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false)
+        )
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("db"), withIntermediateDirectories: true)
+        var localCfg = SourceConfiguration.local(mediaRoot)
+        localCfg.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        try await backend.addSource(localCfg)
+        let summary = try await backend.scan(connectionID: localCfg.id)
+        XCTAssertEqual(summary.added, 2)
+
+        let movies = try await backend.store.movies()
+        let titles = Set(movies.map(\.movie.title))
+        XCTAssertEqual(titles, ["Avatar", "Concert"])
+
+        let concert = try XCTUnwrap(movies.first { $0.movie.title == "Concert" })
+        let dvdSession = try await backend.playback(for: .movie(concert.id))
+        try await dvdSession.start(muted: true)
+        let dvdDeadline = Date().addingTimeInterval(5)
+        var dvdSnap = await dvdSession.snapshot()
+        while dvdSnap.position <= 0, Date() < dvdDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+            dvdSnap = await dvdSession.snapshot()
+        }
+        XCTAssertGreaterThan(dvdSnap.position, 0)
+        try await dvdSession.close()
+
+        // 3) Remote WebDAV BDMV & VIDEO_TS folding skips directory Range probe and returns controlled unsupported error on resolve
+        let davServer = try LoopbackHTTPServer { req, _ in
+            guard req.method == "PROPFIND" else {
+                return (404, [:], Data())
+            }
+            let xml: String
+            switch req.path {
+            case "/dav/":
+                xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Avatar%20(2009)/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Concert%20(2020)/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+            case "/dav/Avatar%20(2009)/", "/dav/Avatar (2009)/":
+                xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/Avatar%20(2009)/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Avatar%20(2009)/BDMV/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+            case "/dav/Avatar%20(2009)/BDMV/", "/dav/Avatar (2009)/BDMV/":
+                xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/Avatar%20(2009)/BDMV/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Avatar%20(2009)/BDMV/index.bdmv</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>16</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Avatar%20(2009)/BDMV/STREAM/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+            case "/dav/Concert%20(2020)/", "/dav/Concert (2020)/":
+                xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/Concert%20(2020)/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Concert%20(2020)/VIDEO_TS/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+            case "/dav/Concert%20(2020)/VIDEO_TS/", "/dav/Concert (2020)/VIDEO_TS/":
+                xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/Concert%20(2020)/VIDEO_TS/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Concert%20(2020)/VIDEO_TS/VIDEO_TS.IFO</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>32</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/Concert%20(2020)/VIDEO_TS/VTS_01_1.VOB</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>4096</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+            default:
+                return (404, [:], Data())
+            }
+            return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+        }
+
+        let davKeys = KeychainStore(service: "dev.freefuse.backend.davdisc." + UUID().uuidString)
+        defer { try? davKeys.deleteEverything() }
+        let davRegistry = SourceRegistry(fileURL: dir.appendingPathComponent("dav-sources.json"), keychain: davKeys)
+        let davBackend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir.appendingPathComponent("dav-db"), cacheDirectory: dir.appendingPathComponent("dav-cache"), onlineMetadata: false),
+            registry: davRegistry
+        )
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("dav-db"), withIntermediateDirectories: true)
+        var davCfg = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(davServer.port)/dav/")!, username: "u", auth: .none)
+        davCfg.indexing = SourceIndexingOptions(preCacheDetails: true, preCacheArtwork: false)
+        try await davBackend.addSource(davCfg)
+        let davSummary = try await davBackend.scan(connectionID: davCfg.id)
+        XCTAssertEqual(davSummary.added, 2)
+        XCTAssertEqual(davSummary.probeFailures, 0)
+        XCTAssertTrue(davServer.requests.allSatisfy { $0.method == "PROPFIND" }, "Remote folded disc must not receive GET Range probes")
+
+        let davFileIDRaw = try await davBackend.database.reader.read { db in
+            try Int64.fetchOne(db, sql: "SELECT id FROM media_file WHERE path LIKE '%BDMV' LIMIT 1")
+        }
+        let davFileID = try XCTUnwrap(davFileIDRaw)
+        do {
+            _ = try await davBackend.resolve(fileID: davFileID)
+            XCTFail("Expected BackendError.unsupported for remote non-mounted BDMV directory")
+        } catch BackendError.unsupported {
+            // expected
+        }
+    }
+
+    func testRemoteWebDAVRootIsBDMVSkipsProbeAndRejectsPlayback() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let rootServer = try LoopbackHTTPServer { req, _ in
+            guard req.method == "PROPFIND" else {
+                return (404, [:], Data())
+            }
+            let xml: String
+            switch req.path {
+            case "/bdmv_root/":
+                xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/bdmv_root/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/bdmv_root/index.bdmv</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>16</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/bdmv_root/MovieObject.bdmv</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>16</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/bdmv_root/STREAM/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+            default:
+                return (404, [:], Data())
+            }
+            return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+        }
+
+        let keys = KeychainStore(service: "dev.freefuse.backend.davrootbdmv." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+        var cfg = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(rootServer.port)/bdmv_root/")!, username: "u", auth: .none)
+        cfg.displayName = "DiscRootMovie (2022)"
+        cfg.indexing = SourceIndexingOptions(preCacheDetails: true, preCacheArtwork: false)
+        try await backend.addSource(cfg)
+
+        let summary = try await backend.scan(connectionID: cfg.id)
+        XCTAssertEqual(summary.added, 1)
+        XCTAssertEqual(summary.probeFailures, 0)
+        XCTAssertTrue(rootServer.requests.allSatisfy { $0.method == "PROPFIND" }, "Remote root-is-BDMV must not trigger GET probe")
+
+        let movies = try await backend.store.movies()
+        let movie = try XCTUnwrap(movies.first)
+        do {
+            _ = try await backend.playback(for: .movie(movie.id))
+            XCTFail("Expected BackendError.unsupported for remote root-is-BDMV playback")
+        } catch BackendError.unsupported {
+            // expected
+        }
+        XCTAssertTrue(rootServer.requests.allSatisfy { $0.method == "PROPFIND" })
+    }
+
+    func testAuthenticatedWebDAVSTRMSidecarSubtitlesLoadWithZeroCDNLeak() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let sampleData = try Data(contentsOf: root.appendingPathComponent("Samples/Engine/avsync.mp4"))
+        let subtitleText = "1\n00:00:00,000 --> 00:00:02,000\nAuthenticated WebDAV STRM Subtitle\n"
+        let subtitleData = Data(subtitleText.utf8)
+
+        let cdnServer = try LoopbackHTTPServer { req, _ in
+            if req.path == "/cdn/avsync.mp4" {
+                return Self.serveRange(sampleData, request: req)
+            }
+            return (404, [:], Data())
+        }
+        let cdnPort = cdnServer.port
+
+        let expectedCred = Data("alice:secret-pw".utf8).base64EncodedString()
+        let expectedAuth = "Basic \(expectedCred)"
+        let davServer = try LoopbackHTTPServer { req, _ in
+            let authHeader = req.headers.first { $0.key.lowercased() == "authorization" }?.value
+            guard authHeader == expectedAuth else {
+                return (401, ["WWW-Authenticate": "Basic realm=\"authdav\""], Data())
+            }
+            if req.method == "PROPFIND" {
+                let xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/authdav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/authdav/Inception%20(2010).strm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>96</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/authdav/Inception%20(2010).srt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>\(subtitleData.count)</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+                return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+            }
+            if req.path == "/authdav/Inception%20(2010).strm" || req.path == "/authdav/Inception (2010).strm" {
+                return (200, ["Content-Type": "text/plain"], Data("http://127.0.0.1:\(cdnPort)/cdn/avsync.mp4|User-Agent=STRMSubAgent/1.0\n".utf8))
+            }
+            if req.path == "/authdav/Inception%20(2010).srt" || req.path == "/authdav/Inception (2010).srt" {
+                return (200, ["Content-Type": "application/x-subrip"], subtitleData)
+            }
+            return (404, [:], Data())
+        }
+
+        let keys = KeychainStore(service: "dev.freefuse.backend.authdavstrm." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+        var cfg = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(davServer.port)/authdav/")!, username: "alice", auth: .basic)
+        cfg.indexing = SourceIndexingOptions(preCacheDetails: true, preCacheArtwork: false)
+        try await backend.addSource(cfg, password: "secret-pw")
+
+        let scan = try await backend.scan(connectionID: cfg.id)
+        XCTAssertEqual(scan.added, 1)
+        let movies = try await backend.store.movies()
+        let movie = try XCTUnwrap(movies.first)
+
+        let session = try await backend.playback(for: .movie(movie.id))
+        let stagedSubs = await session.currentPlayable.externalSubtitles
+        XCTAssertEqual(stagedSubs.count, 1)
+        XCTAssertEqual(stagedSubs.first?.isFileURL, true)
+
+        try await session.start(muted: true)
+        XCTAssertNotNil(session.engine.subtitleSource)
+        XCTAssertNotNil(session.engine.subtitles.track)
+        XCTAssertNil(session.engine.lastSubtitleError)
+
+        let deadline = Date().addingTimeInterval(5)
+        var snap = await session.snapshot()
+        while snap.position <= 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            snap = await session.snapshot()
+        }
+        XCTAssertGreaterThan(snap.position, 0)
+        try await session.close()
+
+        let srtReqs = davServer.requests.filter { $0.method == "GET" && $0.path.hasSuffix(".srt") }
+        XCTAssertTrue(srtReqs.contains { req in
+            req.headers.first { $0.key.lowercased() == "authorization" }?.value == expectedAuth
+        })
+        let sensitive = HTTPHeaderSanitizer.sensitiveAuthHeaderNames
+        XCTAssertFalse(cdnServer.requests.isEmpty)
+        for req in cdnServer.requests {
+            for k in req.headers.keys {
+                XCTAssertFalse(sensitive.contains(k.lowercased()), "Leaked sensitive header \(k) to CDN")
+            }
+            XCTAssertEqual(req.headers["User-Agent"], "STRMSubAgent/1.0")
+        }
+    }
+
+    // MARK: - M2 Integration Gate Regression Tests
+
+    func testIncompleteDiscFoldersDoNotCollapseInSourceScanAdapterAndPreservePlayableFiles() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let mediaRoot = dir.appendingPathComponent("Media", isDirectory: true)
+
+        func writeFile(_ rel: String, data: Data) throws {
+            let url = mediaRoot.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+
+        // 1) Partial BDMV: MovieObject.bdmv only (no index.bdmv) + playable .m2ts must NOT collapse.
+        try writeFile("MovieObjectOnly (2024)/BDMV/MovieObject.bdmv", data: Data("MOBJ0200".utf8))
+        try writeFile("MovieObjectOnly (2024)/BDMV/STREAM/00001.m2ts", data: Data(repeating: 0x47, count: 192))
+
+        // 2) Partial DVD: VIDEO_TS.IFO only (no VOB) must NOT collapse.
+        try writeFile("IFOOnlyDVD (2024)/VIDEO_TS/VIDEO_TS.IFO", data: Data("DVDVIDEO-VMG".utf8))
+
+        // 3) Partial DVD: zero-byte VTS_01_1.VOB must NOT collapse.
+        try writeFile("ZeroVOBDVD (2024)/VIDEO_TS/VIDEO_TS.IFO", data: Data("DVDVIDEO-VMG".utf8))
+        try writeFile("ZeroVOBDVD (2024)/VIDEO_TS/VTS_01_1.VOB", data: Data())
+
+        // 4) Partial DVD: non-contiguous VTS_01_2.VOB (missing VTS_01_1.VOB) must NOT collapse.
+        try writeFile("MissingPart1DVD (2024)/VIDEO_TS/VIDEO_TS.IFO", data: Data("DVDVIDEO-VMG".utf8))
+        try writeFile("MissingPart1DVD (2024)/VIDEO_TS/VTS_01_2.VOB", data: Data(repeating: 0x01, count: 512))
+
+        // 5) Partial DVD: menu VTS_01_0.VOB only must NOT collapse.
+        try writeFile("MenuOnlyDVD (2024)/VIDEO_TS/VTS_01_0.VOB", data: Data(repeating: 0x02, count: 512))
+
+        // 6) Valid BDMV & valid DVD DO collapse.
+        try writeFile("ValidBDMV (2024)/BDMV/index.bdmv", data: Data("INDX0200".utf8))
+        try writeFile("ValidBDMV (2024)/BDMV/STREAM/00000.m2ts", data: Data(repeating: 0x47, count: 192))
+        try writeFile("ValidDVD (2024)/VIDEO_TS/VTS_01_1.VOB", data: Data(repeating: 0x03, count: 512))
+        try writeFile("ValidDVD (2024)/VIDEO_TS/VTS_01_2.VOB", data: Data(repeating: 0x04, count: 512))
+
+        let localSource = LocalSource(rootURL: mediaRoot)
+        let adapter = SourceScanAdapter(source: localSource, options: SourceIndexingOptions(preCacheDetails: false))
+        let inv = try await adapter.inventory()
+        let relPaths = Set(inv.files.map(\.relativePath))
+
+        XCTAssertTrue(relPaths.contains("ValidBDMV (2024)/BDMV"))
+        XCTAssertTrue(relPaths.contains("ValidDVD (2024)/VIDEO_TS"))
+        XCTAssertFalse(relPaths.contains("ValidBDMV (2024)/BDMV/STREAM/00000.m2ts"))
+        XCTAssertFalse(relPaths.contains("ValidDVD (2024)/VIDEO_TS/VTS_01_1.VOB"))
+
+        XCTAssertFalse(relPaths.contains("MovieObjectOnly (2024)/BDMV"))
+        XCTAssertTrue(relPaths.contains("MovieObjectOnly (2024)/BDMV/STREAM/00001.m2ts"))
+        XCTAssertFalse(relPaths.contains("IFOOnlyDVD (2024)/VIDEO_TS"))
+        XCTAssertFalse(relPaths.contains("ZeroVOBDVD (2024)/VIDEO_TS"))
+        XCTAssertFalse(relPaths.contains("MissingPart1DVD (2024)/VIDEO_TS"))
+        XCTAssertTrue(relPaths.contains("MissingPart1DVD (2024)/VIDEO_TS/VTS_01_2.VOB"))
+        XCTAssertFalse(relPaths.contains("MenuOnlyDVD (2024)/VIDEO_TS"))
+        XCTAssertTrue(relPaths.contains("MenuOnlyDVD (2024)/VIDEO_TS/VTS_01_0.VOB"))
+
+        // Also verify unit-level predicates for nil-size remote entries vs zero-size entries.
+        XCTAssertFalse(SourceScanAdapter.isBDMVEntries([
+            SourceEntry(name: "MovieObject.bdmv", isDirectory: false, size: 16, path: "/BDMV/MovieObject.bdmv"),
+        ]))
+        XCTAssertTrue(SourceScanAdapter.isBDMVEntries([
+            SourceEntry(name: "INDEX.BDMV", isDirectory: false, size: 16, path: "/BDMV/INDEX.BDMV"),
+        ]))
+        XCTAssertFalse(SourceScanAdapter.isDVDEntries([
+            SourceEntry(name: "VIDEO_TS.IFO", isDirectory: false, size: 32, path: "/VIDEO_TS/VIDEO_TS.IFO"),
+            SourceEntry(name: "VTS_01_0.VOB", isDirectory: false, size: 512, path: "/VIDEO_TS/VTS_01_0.VOB"),
+            SourceEntry(name: "VTS_01_2.VOB", isDirectory: false, size: 512, path: "/VIDEO_TS/VTS_01_2.VOB"),
+        ]))
+        XCTAssertFalse(SourceScanAdapter.isDVDEntries([
+            SourceEntry(name: "VTS_01_1.VOB", isDirectory: false, size: 0, path: "/VIDEO_TS/VTS_01_1.VOB"),
+        ]))
+        XCTAssertTrue(SourceScanAdapter.isDVDEntries([
+            SourceEntry(name: "VTS_01_1.VOB", isDirectory: false, size: nil, path: "/VIDEO_TS/VTS_01_1.VOB"),
+        ]))
+
+        // Verify FreeFuseBackend.scan preserves loose playable files instead of collapsing incomplete discs.
+        let dbDir = dir.appendingPathComponent("db", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dbDir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false)
+        )
+        var cfg = SourceConfiguration.local(mediaRoot)
+        cfg.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        try await backend.addSource(cfg)
+        _ = try await backend.scan(connectionID: cfg.id)
+
+        let storedPaths = try await backend.database.reader.read { db in
+            try String.fetchAll(db, sql: "SELECT path FROM media_file WHERE isMissing = 0")
+        }
+        XCTAssertTrue(storedPaths.contains("MovieObjectOnly (2024)/BDMV/STREAM/00001.m2ts"))
+        XCTAssertTrue(storedPaths.contains("MissingPart1DVD (2024)/VIDEO_TS/VTS_01_2.VOB"))
+        XCTAssertFalse(storedPaths.contains("MovieObjectOnly (2024)/BDMV"))
+        XCTAssertFalse(storedPaths.contains("IFOOnlyDVD (2024)/VIDEO_TS"))
+        XCTAssertFalse(storedPaths.contains("ZeroVOBDVD (2024)/VIDEO_TS"))
+        XCTAssertFalse(storedPaths.contains("MissingPart1DVD (2024)/VIDEO_TS"))
+    }
+
+    func testPrepareArtworkSkipsDemuxerAndFrameGrabForSTRMAndSkipRemoteProbe() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let sampleData = try Data(contentsOf: root.appendingPathComponent("Samples/Engine/avsync.mp4"))
+        let tinyPNG = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+
+        let targetVideoServer = try LoopbackHTTPServer { req, _ in
+            if req.path == "/cdn/strm-video.mp4" {
+                return Self.serveRange(sampleData, request: req)
+            }
+            return (404, [:], Data())
+        }
+        let targetPort = targetVideoServer.port
+
+        let davServer = try LoopbackHTTPServer { req, _ in
+            if req.method == "PROPFIND" {
+                let xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/NoPosterSTRM%20(2024).strm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>80</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/WithPosterSTRM%20(2024).strm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>80</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/SkipProbeDirect%20(2024).mkv</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>\(sampleData.count)</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+                return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+            }
+            if req.path == "/dav/NoPosterSTRM%20(2024).strm" || req.path == "/dav/NoPosterSTRM (2024).strm"
+                || req.path == "/dav/WithPosterSTRM%20(2024).strm" || req.path == "/dav/WithPosterSTRM (2024).strm" {
+                return (200, ["Content-Type": "text/plain"], Data("http://127.0.0.1:\(targetPort)/cdn/strm-video.mp4\n".utf8))
+            }
+            if req.path == "/dav/SkipProbeDirect%20(2024).mkv" || req.path == "/dav/SkipProbeDirect (2024).mkv" {
+                return Self.serveRange(sampleData, request: req)
+            }
+            if req.path == "/posters/strm-poster.png" {
+                return (200, ["Content-Type": "image/png"], tinyPNG)
+            }
+            return (404, [:], Data())
+        }
+
+        let keys = KeychainStore(service: "dev.freefuse.backend.artprobe." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+
+        // 1) WebDAV source containing .strm files (preCacheDetails/preCacheArtwork enabled, skipRemoteProbe = false)
+        var strmCfg = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(davServer.port)/dav/")!, username: "u", auth: .none)
+        strmCfg.indexing = SourceIndexingOptions(preCacheDetails: true, preCacheArtwork: true, excludedPaths: ["/SkipProbeDirect (2024).mkv"], skipRemoteProbe: false)
+        try await backend.addSource(strmCfg)
+        let strmScan = try await backend.scan(connectionID: strmCfg.id)
+        XCTAssertEqual(strmScan.added, 2)
+        XCTAssertEqual(targetVideoServer.requests.count, 0, "scan() must not probe .strm target URL")
+
+        let moviesAfterStrm = try await backend.store.movies()
+        let noPosterStrm = try XCTUnwrap(moviesAfterStrm.first { $0.movie.title == "NoPosterSTRM" })
+        let withPosterStrm = try XCTUnwrap(moviesAfterStrm.first { $0.movie.title == "WithPosterSTRM" })
+
+        // Simulate UI ArtworkLoader on-demand fallback (both preferEmbedded = false and true) with no posterURL.
+        for preferEmbedded in [false, true] {
+            do {
+                _ = try await backend.prepareArtwork(for: .movie(noPosterStrm.id), preferEmbedded: preferEmbedded)
+                XCTFail("Expected BackendError.imageUnavailable for .strm without poster/cache")
+            } catch BackendError.imageUnavailable {
+                // expected
+            }
+        }
+        XCTAssertEqual(targetVideoServer.requests.count, 0, "prepareArtwork UI fallback must issue 0 requests to .strm target video URL")
+
+        // When online posterURL IS present on .strm movie, poster download still works without probing video stream.
+        let posterURLString = "http://127.0.0.1:\(davServer.port)/posters/strm-poster.png"
+        try await backend.database.writer.write { db in
+            try db.execute(sql: "UPDATE movie SET posterURL = ? WHERE id = ?", arguments: [posterURLString, withPosterStrm.id])
+        }
+        let downloadedPoster = try await backend.prepareArtwork(for: .movie(withPosterStrm.id), preferEmbedded: true)
+        XCTAssertEqual(downloadedPoster.origin, "metadata")
+        XCTAssertEqual(targetVideoServer.requests.count, 0, "prepareArtwork with posterURL must still issue 0 requests to .strm target video URL")
+
+        // Direct resolve(fileID:) outside prepareArtwork still resolves the .strm target normally.
+        let strmVersions = try await backend.store.versions(of: .movie(noPosterStrm.id))
+        let strmFileID = try XCTUnwrap(strmVersions.first?.file.id)
+        let resolvedSTRM = try await backend.resolve(fileID: strmFileID)
+        XCTAssertEqual(resolvedSTRM.url.absoluteString, "http://127.0.0.1:\(targetPort)/cdn/strm-video.mp4")
+
+        // 2) WebDAV source with skipRemoteProbe = true and regular .mkv (no posterURL)
+        davServer.clearRequests()
+        var skipCfg = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(davServer.port)/dav/")!, username: "u", auth: .none)
+        skipCfg.indexing = SourceIndexingOptions(
+            preCacheDetails: true,
+            preCacheArtwork: true,
+            excludedPaths: ["/NoPosterSTRM (2024).strm", "/WithPosterSTRM (2024).strm"],
+            skipRemoteProbe: true
+        )
+        try await backend.addSource(skipCfg)
+        let skipScan = try await backend.scan(connectionID: skipCfg.id)
+        XCTAssertEqual(skipScan.added, 1)
+        XCTAssertFalse(davServer.requests.contains { $0.path.contains("SkipProbeDirect") }, "scan() must not GET skipRemoteProbe file")
+
+        let allMovies = try await backend.store.movies()
+        let skipMovie = try XCTUnwrap(allMovies.first { $0.movie.title == "SkipProbeDirect" })
+        for preferEmbedded in [false, true] {
+            do {
+                _ = try await backend.prepareArtwork(for: .movie(skipMovie.id), preferEmbedded: preferEmbedded)
+                XCTFail("Expected BackendError.imageUnavailable for skipRemoteProbe without poster/cache")
+            } catch BackendError.imageUnavailable {
+                // expected
+            }
+        }
+        XCTAssertFalse(davServer.requests.contains { $0.path.contains("SkipProbeDirect") }, "prepareArtwork UI fallback must issue 0 requests to skipRemoteProbe file")
+    }
+
+    func testLocalSourceRootIsDiscFolderExtractsOuterMovieTitle() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1) LocalSource(rootURL: .../Inception (2010)/BDMV) with default displayName ("BDMV")
+        let inceptionBDMV = dir.appendingPathComponent("Inception (2010)/BDMV", isDirectory: true)
+        try FileManager.default.createDirectory(at: inceptionBDMV.appendingPathComponent("STREAM", isDirectory: true), withIntermediateDirectories: true)
+        try Data("INDX0200".utf8).write(to: inceptionBDMV.appendingPathComponent("index.bdmv"))
+
+        // 2) LocalSource(rootURL: .../Avatar (2009)/Disc 1/BDMV) with default displayName ("BDMV")
+        let avatarBDMV = dir.appendingPathComponent("Avatar (2009)/Disc 1/BDMV", isDirectory: true)
+        try FileManager.default.createDirectory(at: avatarBDMV, withIntermediateDirectories: true)
+        try Data("INDX0200".utf8).write(to: avatarBDMV.appendingPathComponent("index.bdmv"))
+
+        // 3) LocalSource(rootURL: .../Concert (2020)/VIDEO_TS) with default displayName ("VIDEO_TS")
+        let concertVTS = dir.appendingPathComponent("Concert (2020)/VIDEO_TS", isDirectory: true)
+        try FileManager.default.createDirectory(at: concertVTS, withIntermediateDirectories: true)
+        try Data("DVDVIDEO-VMG".utf8).write(to: concertVTS.appendingPathComponent("VIDEO_TS.IFO"))
+        try Data(repeating: 0x05, count: 512).write(to: concertVTS.appendingPathComponent("VTS_01_1.VOB"))
+
+        let inv1 = try await SourceScanAdapter(source: LocalSource(rootURL: inceptionBDMV)).inventory()
+        XCTAssertEqual(inv1.files.map(\.relativePath), ["Inception (2010)/BDMV"])
+
+        let inv2 = try await SourceScanAdapter(source: LocalSource(rootURL: avatarBDMV)).inventory()
+        XCTAssertEqual(inv2.files.map(\.relativePath), ["Avatar (2009)/Disc 1/BDMV"])
+
+        let inv3 = try await SourceScanAdapter(source: LocalSource(rootURL: concertVTS)).inventory()
+        XCTAssertEqual(inv3.files.map(\.relativePath), ["Concert (2020)/VIDEO_TS"])
+
+        let dbDir = dir.appendingPathComponent("db", isDirectory: true)
+        try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dbDir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false)
+        )
+
+        var cfg1 = SourceConfiguration.local(inceptionBDMV)
+        cfg1.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        var cfg2 = SourceConfiguration.local(avatarBDMV)
+        cfg2.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        var cfg3 = SourceConfiguration.local(concertVTS)
+        cfg3.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+
+        try await backend.addSource(cfg1)
+        try await backend.addSource(cfg2)
+        try await backend.addSource(cfg3)
+        _ = try await backend.scan(connectionID: cfg1.id)
+        _ = try await backend.scan(connectionID: cfg2.id)
+        _ = try await backend.scan(connectionID: cfg3.id)
+
+        let movies = try await backend.store.movies()
+        let byTitle = Dictionary(uniqueKeysWithValues: movies.map { ($0.movie.title, $0) })
+        XCTAssertNil(byTitle["BDMV"])
+        XCTAssertNil(byTitle["VIDEO_TS"])
+        XCTAssertEqual(byTitle["Inception"]?.movie.year, 2010)
+        XCTAssertEqual(byTitle["Avatar"]?.movie.year, 2009)
+        XCTAssertEqual(byTitle["Concert"]?.movie.year, 2020)
+
+        // Verify resolved playable paths still point to the local disc directories and are accepted by DiscDetector.
+        let inceptionMovie = try XCTUnwrap(byTitle["Inception"])
+        let inceptionVersions = try await backend.store.versions(of: .movie(inceptionMovie.id))
+        let inceptionFileID = try XCTUnwrap(inceptionVersions.first?.file.id)
+        let resolvedInception = try await backend.resolve(fileID: inceptionFileID)
+        XCTAssertEqual(resolvedInception.url.standardizedFileURL.path, inceptionBDMV.standardizedFileURL.path)
+        if case .bluray? = DiscDetector.detect(resolvedInception.url.path) {} else {
+            XCTFail("Expected DiscDetector to recognize resolved local root BDMV")
+        }
+
+        let concertMovie = try XCTUnwrap(byTitle["Concert"])
+        let concertVersions = try await backend.store.versions(of: .movie(concertMovie.id))
+        let concertFileID = try XCTUnwrap(concertVersions.first?.file.id)
+        let resolvedConcert = try await backend.resolve(fileID: concertFileID)
+        XCTAssertEqual(resolvedConcert.url.standardizedFileURL.path, concertVTS.standardizedFileURL.path)
+        if case .dvd? = DiscDetector.detect(resolvedConcert.url.path) {} else {
+            XCTFail("Expected DiscDetector to recognize resolved local root VIDEO_TS")
+        }
     }
 }

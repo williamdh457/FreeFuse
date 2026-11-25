@@ -45,6 +45,17 @@ public enum OnlineSubtitleError: Error, LocalizedError {
     }
 }
 
+public enum SubtitleDownloadPayload {
+    /// Online providers return a raw subtitle member. The host never extracts an archive.
+    public static func isUnpackedResponse(_ data: Data) -> Bool {
+        guard !data.isEmpty, !data.starts(with: [0x50, 0x4b]), !data.starts(with: [0x52, 0x61, 0x72, 0x21]),
+              !data.starts(with: [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]), !data.starts(with: [0x1f, 0x8b]) else { return false }
+        let prefix = String(decoding: data.prefix(256), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{feff}"))).lowercased()
+        return !prefix.hasPrefix("<html") && !prefix.hasPrefix("<!doctype") && !prefix.hasPrefix("{\"error\"")
+    }
+}
+
 /// OpenSubtitles.com REST v1 client (Infuse's built-in subtitle search uses the same service).
 /// Credentials come from the Keychain; nothing is written to sources.json or SQLite.
 public actor OpenSubtitlesClient {
@@ -97,13 +108,23 @@ public actor OpenSubtitlesClient {
         req.httpBody = try JSONSerialization.data(withJSONObject: ["file_id": sub.id, "sub_format": ext == "ass" || ext == "ssa" ? ext : "srt"])
         let data = try await send(req)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let link = (obj["link"] as? String).flatMap(URL.init(string:)) else {
+              let link = (obj["link"] as? String).flatMap(URL.init(string:)), SubtitleRedirectPolicy.isSecureDownload(link) else {
             if let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["message"] as? String { throw OnlineSubtitleError.quotaExceeded(msg) }
             throw OnlineSubtitleError.invalidResponse
         }
-        let (file, response) = try await session.data(from: link)
-        guard (response as? HTTPURLResponse)?.statusCode ?? 200 < 400, !file.isEmpty else { throw OnlineSubtitleError.invalidResponse }
+        let limit = 16 << 20
+        let (bytes, response) = try await session.bytes(from: link, delegate: SubtitleRedirectPolicy.download)
+        defer { bytes.task.cancel() }
+        guard let status = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(status),
+              response.expectedContentLength <= limit else { throw OnlineSubtitleError.invalidResponse }
+        var file = Data()
+        for try await byte in bytes {
+            guard file.count < limit else { throw OnlineSubtitleError.invalidResponse }
+            file.append(byte)
+        }
+        guard SubtitleDownloadPayload.isUnpackedResponse(file) else { throw OnlineSubtitleError.invalidResponse }
         try Self.normalizedText(file).write(to: local, options: .atomic)
+        try? CacheGovernance.enforceL3DirectoryBounds(l3Root: cacheDirectory)
         return local
     }
 
@@ -115,7 +136,9 @@ public actor OpenSubtitlesClient {
         let data = try await send(req, authorize: false)
         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         token = obj?["token"] as? String
-        if let host = obj?["base_url"] as? String, let url = URL(string: "https://\(host)/api/v1/") { base = url }
+        if let host = (obj?["base_url"] as? String)?.lowercased(),
+           host.hasSuffix(".opensubtitles.com"), let url = URL(string: "https://\(host)/api/v1/"),
+           url.host() == host, url.user == nil, url.port == nil { base = url }
     }
 
     private func send(_ request: URLRequest, authorize: Bool = true) async throws -> Data {
@@ -126,7 +149,7 @@ public actor OpenSubtitlesClient {
         if req.httpBody != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if authorize, let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         req.timeoutInterval = 20
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, delegate: SubtitleRedirectPolicy.api)
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
             let message = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["message"] as? String
@@ -225,8 +248,29 @@ extension BackendSecrets {
 
 extension FreeFuseBackend {
     /// Client built from Keychain credentials, or nil when no API key is configured.
+    /// Stores downloaded subtitles inside L3 `TempCache/subtitles/`.
     public nonisolated func openSubtitlesClient() -> OpenSubtitlesClient? {
-        guard let c = BackendSecrets().openSubtitles() else { return nil }
-        return OpenSubtitlesClient(apiKey: c.apiKey, username: c.username, password: c.password, cacheDirectory: configuration.cacheDirectory)
+        BackendSecrets().makeOpenSubtitlesClient(cacheDirectory: cacheGovernance.l3Directory)
+    }
+}
+
+final class SubtitleRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    static let api = SubtitleRedirectPolicy(allowDownloadRedirect: false)
+    static let download = SubtitleRedirectPolicy(allowDownloadRedirect: true)
+    private let allowDownloadRedirect: Bool
+
+    private init(allowDownloadRedirect: Bool) { self.allowDownloadRedirect = allowDownloadRedirect }
+
+    static func isSecureDownload(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && ProxyConfiguration.allowsTarget(url)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard allowDownloadRedirect, let url = request.url, Self.isSecureDownload(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(URLRequest(url: url))
     }
 }
