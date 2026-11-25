@@ -1,7 +1,8 @@
 import Foundation
 
 /// 飞牛影视 (FnOS Trim Media) native server adapter implementing `ServerLibrary`.
-public actor FnOSClient: ServerLibrary {
+public actor FnOSClient: ServerLibrary, InvalidatableHTTPSource {
+    nonisolated func invalidateHTTPConnections() { http.retire() }
     public nonisolated let id: UUID
     public nonisolated let kind: SourceKind = .fnos
     public nonisolated let displayName: String
@@ -13,6 +14,7 @@ public actor FnOSClient: ServerLibrary {
     private let canonicalOrigin: String
     private let password: String?
     private let keychain: KeychainStore?
+    public nonisolated let proxyRoute: SourceProxyRoute?
     private let http: HTTPClient
     private var inFlightLogin: Task<Void, Error>?
     private var pagedSeenIDs: [String: Set<String>] = [:]
@@ -22,7 +24,8 @@ public actor FnOSClient: ServerLibrary {
     public init(id: UUID = UUID(), displayName: String? = nil, serverURL: URL, username: String,
                 password: String? = nil, accessToken: String? = nil, userID: String? = nil,
                 allowInsecureHTTP: Bool = false, configRevision: Int = 0,
-                keychain: KeychainStore? = nil, session: URLSession? = nil) throws {
+                keychain: KeychainStore? = nil, session: URLSession? = nil,
+                proxyRoute: SourceProxyRoute? = nil) throws {
         try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
         guard let origin = NASServerValidation.canonicalOrigin(serverURL) else {
             throw MediaSourceError.invalidConfiguration("服务器地址无效")
@@ -36,7 +39,8 @@ public actor FnOSClient: ServerLibrary {
         self.canonicalOrigin = origin
         self.password = password
         self.keychain = keychain
-        self.http = HTTPClient(session: session)
+        self.proxyRoute = proxyRoute
+        self.http = HTTPClient(session: proxyRoute.map { URLSession(configuration: $0.sessionConfiguration()) } ?? session)
         var token = accessToken
         var uid = userID
         if token == nil, let keychain, let saved = try? keychain.session(for: id) {
@@ -289,7 +293,7 @@ public actor FnOSClient: ServerLibrary {
             resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil,
             linkRefresher: LinkRefresher(expires: link.expires) {
                 try await self.refreshStreamLink(for: itemCopy, version: chosenCopy)
-            }
+            }, proxyRoute: proxyRoute
         )
     }
 

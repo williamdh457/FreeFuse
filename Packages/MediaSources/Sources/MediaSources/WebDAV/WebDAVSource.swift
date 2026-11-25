@@ -1,8 +1,10 @@
+import CryptoKit
 import Foundation
 import Synchronization
 
 /// WebDAV share (PROPFIND Depth: 1), Basic or Digest auth.
-public final class WebDAVSource: MediaSource {
+public final class WebDAVSource: InvalidatableHTTPSource {
+    func invalidateHTTPConnections() { http.retire() }
     public enum AuthScheme: String, Codable, Sendable {
         /// Send nothing first, then answer whatever the server challenges with (Digest preferred).
         case automatic
@@ -23,6 +25,7 @@ public final class WebDAVSource: MediaSource {
     public let authScheme: AuthScheme
 
     private let http: HTTPClient
+    private let proxyRoute: SourceProxyRoute?
     private struct AuthState {
         var resolved: AuthScheme?
         var digest: DigestAuthenticator?
@@ -30,14 +33,16 @@ public final class WebDAVSource: MediaSource {
     private let state = Mutex(AuthState())
 
     public init(id: UUID = UUID(), displayName: String? = nil, baseURL: URL, username: String? = nil,
-                password: String? = nil, authScheme: AuthScheme = .automatic, session: URLSession? = nil) {
+                password: String? = nil, authScheme: AuthScheme = .automatic, session: URLSession? = nil,
+                proxyRoute: SourceProxyRoute? = nil) {
         self.id = id
         self.displayName = displayName ?? baseURL.host() ?? baseURL.absoluteString
         self.baseURL = baseURL
         self.username = username
         self.password = password
         self.authScheme = (username == nil && authScheme == .automatic) ? .none : authScheme
-        self.http = HTTPClient(session: session)
+        self.proxyRoute = proxyRoute
+        self.http = HTTPClient(session: proxyRoute.map { URLSession(configuration: $0.sessionConfiguration()) } ?? session)
         if self.authScheme != .automatic { state.withLock { $0.resolved = self.authScheme } }
     }
 
@@ -58,10 +63,30 @@ public final class WebDAVSource: MediaSource {
 
     public func playable(for entry: SourceEntry) async throws -> PlayableItem {
         let url = baseURL.appendingSourcePath(entry.path)
-        var subs: [URL] = []
+        let siblingSubs: [SourceEntry]
         if let siblings = try? await list(path: SourcePath.parent(entry.path)) {
-            subs = SourcePath.sidecarSubtitles(for: entry, in: siblings).map { baseURL.appendingSourcePath($0.path) }
+            siblingSubs = SourcePath.sidecarSubtitles(for: entry, in: siblings)
+        } else {
+            siblingSubs = []
         }
+        if entry.fileExtension == "strm" || url.pathExtension.lowercased() == "strm" {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            let data: Data
+            do {
+                data = try await perform(req, maxBytes: STRMParser.maxFileSize)
+            } catch MediaSourceError.decoding(let msg) where msg.localizedCaseInsensitiveContains("Oversized") {
+                throw STRMError.fileTooLarge
+            }
+            guard data.count <= STRMParser.maxFileSize else {
+                throw STRMError.fileTooLarge
+            }
+            let target = try STRMParser.parse(data: data)
+            let subs = await downloadSTRMSidecarSubtitles(siblingSubs)
+            return PlayableItem(url: target.url, headers: target.headers, externalSubtitles: subs,
+                                title: entry.name, allowsCrossOriginRedirects: true, proxyRoute: proxyRoute)
+        }
+        let subs = siblingSubs.map { baseURL.appendingSourcePath($0.path) }
         var headers: [String: String] = [:]
         var auth: PlaybackAuthentication?
         if let h = authorizationHeader(method: "GET", url: url) { headers["Authorization"] = h }
@@ -73,7 +98,74 @@ public final class WebDAVSource: MediaSource {
             }
         }
         return PlayableItem(url: url, headers: headers, externalSubtitles: subs, authentication: auth,
-                            title: entry.name)
+                            title: entry.name, allowsCrossOriginRedirects: true, proxyRoute: proxyRoute)
+    }
+
+    private static var strmSubtitleCacheDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("FreeFuse/TempCache/subtitles/webdav-strm", isDirectory: true)
+    }
+
+    private func downloadSTRMSidecarSubtitles(_ entries: [SourceEntry]) async -> [URL] {
+        guard !entries.isEmpty else { return [] }
+        let maxSubtitleBytes = 4 << 20
+        let dir = Self.strmSubtitleCacheDirectory
+        var staged: [URL] = []
+        for sub in entries.prefix(16) where (sub.size ?? 0) <= maxSubtitleBytes {
+            let ext = sub.fileExtension.isEmpty ? "srt" : sub.fileExtension
+            let cacheInput = "\(id.uuidString)|\(sub.path)|\(sub.size ?? -1)|\(sub.modified?.timeIntervalSince1970 ?? 0)"
+            let cacheKey = SHA256.hash(data: Data(cacheInput.utf8)).map { String(format: "%02x", $0) }.joined()
+            let file = dir.appendingPathComponent("\(cacheKey).\(ext)")
+            if FileManager.default.fileExists(atPath: file.path) {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+                staged.append(file)
+                continue
+            }
+            let subURL = baseURL.appendingSourcePath(sub.path)
+            var req = URLRequest(url: subURL)
+            req.httpMethod = "GET"
+            guard let data = try? await perform(req, maxBytes: maxSubtitleBytes), !data.isEmpty, data.count <= maxSubtitleBytes else {
+                continue
+            }
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try data.write(to: file, options: .atomic)
+                staged.append(file)
+            } catch {
+                continue
+            }
+        }
+        Self.pruneSTRMSubtitleCache(in: dir)
+        return staged
+    }
+
+    private static func pruneSTRMSubtitleCache(in dir: URL, maxBytes: Int64 = 128 << 20, ttl: TimeInterval = 30 * 86_400) {
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let now = Date()
+        var kept: [(url: URL, size: Int64, modified: Date)] = []
+        for url in children {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let mod = vals.contentModificationDate ?? .distantPast
+            if now.timeIntervalSince(mod) > ttl {
+                try? fm.removeItem(at: url)
+                continue
+            }
+            kept.append((url, Int64(vals.fileSize ?? 0), mod))
+        }
+        var total = kept.reduce(Int64(0)) { $0 + $1.size }
+        guard total > maxBytes else { return }
+        kept.sort { $0.modified < $1.modified }
+        for item in kept where total > maxBytes {
+            if (try? fm.removeItem(at: item.url)) != nil {
+                total -= item.size
+            }
+        }
     }
 
     public func testConnection() async throws {
@@ -129,14 +221,18 @@ public final class WebDAVSource: MediaSource {
     func send(_ request: URLRequest) async throws -> Data { try await perform(request) }
 
     /// Run a request, answering at most one 401 challenge (two when a Digest nonce went stale).
-    private func perform(_ request: URLRequest) async throws -> Data {
+    private func perform(_ request: URLRequest, maxBytes: Int? = nil) async throws -> Data {
         var attempt = 0
         while true {
             var req = request
             if let h = authorizationHeader(method: req.httpMethod ?? "GET", url: req.url!) {
                 req.setValue(h, forHTTPHeaderField: "Authorization")
             }
-            let (data, resp) = try await http.raw(req)
+            let (data, resp) = if let maxBytes {
+                try await http.raw(req, maxBytes: maxBytes)
+            } else {
+                try await http.raw(req)
+            }
             if resp.statusCode == 401, attempt < 2, let username, let password,
                let header = resp.value(forHTTPHeaderField: "WWW-Authenticate") {
                 attempt += 1

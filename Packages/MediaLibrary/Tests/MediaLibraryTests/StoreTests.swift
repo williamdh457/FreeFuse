@@ -5,6 +5,62 @@ import Testing
 
 @Suite("LibraryStore")
 struct StoreTests {
+    @Test func profilesMigrateAndIsolatePersonalStateAndLateWrites() async throws {
+        let queue = try DatabaseQueue(configuration: LibraryDatabase.makeConfiguration())
+        try LibraryDatabase.migrator.migrate(queue, upTo: "v11_nfo_metadata")
+        let movieID = try await queue.write { db in
+            let source = try Source(name: "Profile fixture", rootPath: "/profile-fixture").insertAndFetch(db)
+            let movie = try Movie(title: "Shared fixture").insertAndFetch(db)
+            let file = try MediaFile(sourceID: source.id!, path: "fixture.mkv", url: "file:///profile-fixture/fixture.mkv",
+                                     fileName: "fixture.mkv", size: 123, modifiedAt: .distantPast).insertAndFetch(db)
+            try FileLink(mediaFileID: file.id!, movieID: movie.id).insert(db)
+            try db.execute(sql: "INSERT INTO playback_state (movieID, position, duration, lastPlayedAt, updatedAt) VALUES (?, 90, 600, ?, ?)",
+                           arguments: [movie.id, Date(), Date()])
+            try db.execute(sql: "INSERT INTO favorite (movieID, createdAt) VALUES (?, ?)", arguments: [movie.id, Date()])
+            try db.execute(sql: "INSERT INTO playlist (id, name, createdAt, updatedAt) VALUES (1, 'Server list', ?, ?)",
+                           arguments: [Date(), Date()])
+            try db.execute(sql: "INSERT INTO server_group (connectionID, groupID, kind, playlistID) VALUES ('fixture', 'p1', 'playlist', 1)")
+            return movie.id!
+        }
+        let database = try LibraryDatabase(writer: queue)
+        let store = LibraryStore(database: database)
+        let item = MediaItemRef.movie(movieID)
+        #expect(try await store.continueWatching().first?.playback?.position == 90)
+        #expect(try await store.isFavorite(item))
+        #expect(try await store.playlists().map(\.name) == ["Server list"])
+
+        let guest = try await store.createProfile(name: "Guest")
+        let guestID = try #require(guest.id)
+        try await store.switchProfile(id: guestID)
+        #expect(try await store.continueWatching().isEmpty)
+        #expect(try await store.movieDetail(id: movieID)?.isFavorite == false)
+        #expect(try await store.playlists().isEmpty)
+        try await store.updatePlaybackProgress(item, position: 120, duration: 600)
+        try await store.setUserRating(item, 8)
+        try await store.setWatchlisted(item, true)
+        let playlist = try await store.createPlaylist(name: "Guest's list")
+        let playlistID = try #require(playlist.id)
+        try await store.addToPlaylist(item, playlistID: playlistID)
+        #expect(try await store.playlistEntries(playlistID: playlistID).map(\.ref) == [item])
+
+        // Late callbacks retain the owner captured before switching.
+        try await store.switchProfile(id: LibraryProfile.defaultID)
+        try await store.updatePlaybackProgress(item, position: 200, duration: 600, profileID: guestID)
+        #expect(try await store.continueWatching().first?.playback?.position == 90)
+        #expect(try await store.userRating(item) == nil)
+        #expect(try await store.watchlistRefs().isEmpty)
+        #expect(try await store.playlistEntries(playlistID: playlistID).isEmpty)
+        #expect(try await store.playlists().map(\.name) == ["Server list"])
+        try await store.switchProfile(id: guestID)
+        #expect(try await store.continueWatching().first?.playback?.position == 200)
+        #expect(try await store.userRating(item) == 8)
+        #expect(try await store.watchlistRefs() == [item])
+        try await store.deleteProfile(id: guestID)
+        #expect(try await store.activeProfileID() == LibraryProfile.defaultID)
+        #expect(try await store.playbackState(for: item, profileID: guestID) == nil)
+        #expect(try await store.isFavorite(item))
+    }
+
     func movie(_ store: LibraryStore, _ title: String) async throws -> MovieListItem {
         try #require(try await store.movies().first { $0.movie.title == title })
     }
@@ -278,5 +334,449 @@ struct StoreTests {
         #expect(counts.episodes == 0)
         #expect(counts.movies == 4)
         #expect(try await store.search("黑镜").isEmpty)
+    }
+
+    // MARK: F7.1 Continue Watching Removal
+
+    @Test func removeMovieFromContinueWatchingAndRestoreOnReplay() async throws {
+        let (_, store, _) = try await scanSamples()
+        let inception = try await movie(store, "Inception")
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+        try await store.updatePlaybackProgress(.movie(inception.id), position: 600, duration: 8880, at: t0)
+        #expect(try await store.continueWatching().map(\.ref) == [.movie(inception.id)])
+
+        try await store.removeFromContinueWatching(.movie(inception.id))
+        #expect(try await store.continueWatching().isEmpty)
+
+        // Resume position & watched state remain intact.
+        let state = try #require(try await store.playbackState(for: .movie(inception.id)))
+        #expect(state.position == 600)
+        #expect(state.isWatched == false)
+        #expect(state.hiddenFromContinueWatching == true)
+
+        // Replaying restores it to Continue Watching.
+        try await store.updatePlaybackProgress(.movie(inception.id), position: 650, duration: 8880,
+                                               at: t0.addingTimeInterval(60))
+        #expect(try await store.continueWatching().map(\.ref) == [.movie(inception.id)])
+    }
+
+    @Test func removeInProgressEpisodeDoesNotFallBackToUpNext() async throws {
+        let (_, store, _) = try await scanSamples()
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let eps = try await store.episodes(seriesID: bb.id, season: 1)
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+        try await store.updatePlaybackProgress(.episode(eps[0].id), position: 1190, duration: 1200, at: t0)
+        try await store.updatePlaybackProgress(.episode(eps[1].id), position: 120, duration: 1200, at: t0.addingTimeInterval(60))
+        #expect(try await store.continueWatching().map(\.ref) == [.episode(eps[1].id)])
+
+        // Removing in-progress E2 must NOT fall back to E1 and resurrect E2 as Up Next.
+        try await store.removeFromContinueWatching(.episode(eps[1].id))
+        #expect(try await store.continueWatching().isEmpty)
+
+        // Playing E2 again restores E2.
+        try await store.updatePlaybackProgress(.episode(eps[1].id), position: 240, duration: 1200, at: t0.addingTimeInterval(120))
+        #expect(try await store.continueWatching().map(\.ref) == [.episode(eps[1].id)])
+    }
+
+    @Test func removeUpNextSeriesAndRestoreWhenNextEpisodePlayed() async throws {
+        let (_, store, _) = try await scanSamples()
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let eps = try await store.episodes(seriesID: bb.id, season: 1)
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+        try await store.updatePlaybackProgress(.episode(eps[0].id), position: 1190, duration: 1200, at: t0)
+        var cw = try await store.continueWatching()
+        #expect(cw.map(\.ref) == [.episode(eps[1].id)])
+        #expect(cw[0].isUpNext == true)
+
+        // Removing Up Next E2 must hide the series without skipping to E3.
+        try await store.removeFromContinueWatching(.episode(eps[1].id))
+        #expect(try await store.continueWatching().isEmpty)
+
+        // Marking E2 watched (or playing it) restores E3 as Up Next.
+        try await store.setWatched(.episode(eps[1].id), watched: true)
+        cw = try await store.continueWatching()
+        #expect(cw.map(\.ref) == [.episode(eps[2].id)])
+        #expect(cw[0].isUpNext == true)
+    }
+
+    @Test func removeSeriesFromContinueWatchingRespectsLimit() async throws {
+        let (_, store, _) = try await scanSamples()
+        let allMovies = try await store.movies(sort: .title)
+        let allSeries = try await store.allSeries()
+        let bb = try #require(allSeries.first { $0.series.title == "Breaking Bad" })
+        let heijing = try #require(allSeries.first { $0.series.title == "黑镜" })
+        let bbEps = try await store.episodes(seriesID: bb.id, season: 1)
+        let hjEps = try await store.episodes(seriesID: heijing.id, season: 1)
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+        try await store.updatePlaybackProgress(.movie(allMovies[0].id), position: 300, duration: 5000, at: t0)
+        try await store.updatePlaybackProgress(.movie(allMovies[1].id), position: 300, duration: 5000, at: t0.addingTimeInterval(10))
+        try await store.updatePlaybackProgress(.episode(bbEps[0].id), position: 1190, duration: 1200, at: t0.addingTimeInterval(20))
+        try await store.updatePlaybackProgress(.episode(hjEps[0].id), position: 1190, duration: 1200, at: t0.addingTimeInterval(30))
+
+        // Hide the newest movie and newest Up Next series.
+        try await store.removeFromContinueWatching(.movie(allMovies[1].id))
+        try await store.removeFromContinueWatching(.episode(hjEps[1].id))
+
+        let limited = try await store.continueWatching(limit: 2)
+        #expect(limited.count == 2)
+        #expect(Set(limited.map(\.ref)) == [.episode(bbEps[1].id), .movie(allMovies[0].id)])
+    }
+
+    @Test func continueWatchingDeduplicatesSameTimestampWatchedEpisodes() async throws {
+        let (_, store, _) = try await scanSamples()
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let eps = try await store.episodes(seriesID: bb.id, season: 1)
+        let sameDate = Date(timeIntervalSince1970: 1_500_000)
+
+        try await store.updatePlaybackProgress(.episode(eps[0].id), position: 950, duration: 1000, at: sameDate)
+        try await store.updatePlaybackProgress(.episode(eps[1].id), position: 950, duration: 1000, at: sameDate)
+
+        let cw = try await store.continueWatching(limit: 20)
+        #expect(cw.count == 1)
+        #expect(cw.map(\.ref) == [.episode(eps[2].id)])
+        #expect(cw[0].isUpNext == true)
+    }
+
+    // MARK: F7.2 Collection Sorting & Reordering
+
+    @Test func collectionSortOrderSwitchingAndUndatedNullsLast() async throws {
+        let (db, store, _) = try await scanSamples()
+        let matrix = try await movie(store, "The Matrix")
+        let inception = try await movie(store, "Inception")
+        let dune = try await movie(store, "Dune Part Two")
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+
+        // Create an undated movie and a series with firstAirDate.
+        let undatedID = try await db.writer.write { db -> Int64 in
+            try db.execute(sql: "UPDATE movie SET releaseDate = '2010-07-16' WHERE id = ?", arguments: [inception.id])
+            try db.execute(sql: "UPDATE series SET firstAirDate = '2008-01-20' WHERE id = ?", arguments: [bb.id])
+            let m = try Movie(title: "Untitled Mystery", year: nil).insertAndFetch(db)
+            return m.id!
+        }
+
+        let col = try await store.createCollection(name: "Mixed")
+        try await store.addToCollection(.movie(undatedID), collectionID: col.id!)
+        try await store.addToCollection(.movie(dune.id), collectionID: col.id!)
+        try await store.addToCollection(.movie(matrix.id), collectionID: col.id!)
+        try await store.addToCollection(.series(bb.id), collectionID: col.id!)
+        try await store.addToCollection(.movie(inception.id), collectionID: col.id!)
+
+        // Custom collection defaults to manual order.
+        #expect(try await store.collectionItems(collectionID: col.id!).map(\.title)
+                == ["Untitled Mystery", "Dune Part Two", "The Matrix", "Breaking Bad", "Inception"])
+
+        // ReleaseDate ascending: undated ALWAYS last.
+        let asc = try await store.collectionItems(collectionID: col.id!, sortOrder: .releaseDate, ascending: true)
+        #expect(asc.map(\.title) == ["The Matrix", "Breaking Bad", "Inception", "Dune Part Two", "Untitled Mystery"])
+
+        // ReleaseDate descending: undated STILL last.
+        let desc = try await store.collectionItems(collectionID: col.id!, sortOrder: .releaseDate, ascending: false)
+        #expect(desc.map(\.title) == ["Dune Part Two", "Inception", "Breaking Bad", "The Matrix", "Untitled Mystery"])
+
+        // Title sort.
+        let byTitle = try await store.collectionItems(collectionID: col.id!, sortOrder: .title, ascending: true)
+        #expect(byTitle.map(\.title) == ["Breaking Bad", "Dune Part Two", "Inception", "The Matrix", "Untitled Mystery"])
+
+        // Persist sortOrder on collection.
+        try await store.setCollectionSortOrder(id: col.id!, sortOrder: .releaseDate)
+        #expect(try await store.collection(id: col.id!)?.effectiveSortOrder == .releaseDate)
+        #expect(try await store.collectionItems(collectionID: col.id!).map(\.title)
+                == ["The Matrix", "Breaking Bad", "Inception", "Dune Part Two", "Untitled Mystery"])
+    }
+
+    @Test func collectionManualReorderAndScopeSafety() async throws {
+        let (db, store, _) = try await scanSamples()
+        let matrix = try await movie(store, "The Matrix")
+        let inception = try await movie(store, "Inception")
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let moviesSourceID = try #require(try await store.sources().first { $0.name == "Movies" }?.id)
+
+        let col = try await store.createCollection(name: "Custom")
+        try await store.addToCollection(.movie(matrix.id), collectionID: col.id!)
+        try await store.addToCollection(.series(bb.id), collectionID: col.id!)
+        try await store.addToCollection(.movie(inception.id), collectionID: col.id!)
+
+        try await store.moveCollectionItem(collectionID: col.id!, from: 2, to: 0)
+        #expect(try await store.collectionItems(collectionID: col.id!).map(\.title)
+                == ["Inception", "The Matrix", "Breaking Bad"])
+
+        // Reordering within movie-only scope must keep series (out of scope) without deleting it.
+        let movieScope = SourceScope(sourceIDs: [moviesSourceID])
+        let scoped = try await store.collectionItems(collectionID: col.id!, scope: movieScope)
+        #expect(scoped.map(\.title) == ["Inception", "The Matrix"])
+        try await store.reorderCollectionItems(collectionID: col.id!, orderedRefs: [.movie(matrix.id), .movie(inception.id)])
+        #expect(try await store.collectionItems(collectionID: col.id!).map(\.title)
+                == ["The Matrix", "Inception", "Breaking Bad"])
+
+        // Server-managed collections reject manual reordering.
+        try await db.writer.write { db in
+            try db.execute(sql: """
+                INSERT INTO server_group (connectionID, groupID, kind, collectionID)
+                VALUES ('conn-1', 'grp-1', 'collection', ?)
+                """, arguments: [col.id!])
+        }
+        #expect(try await store.isServerManagedCollection(id: col.id!) == true)
+        await #expect(throws: LibraryActionError.self) {
+            try await store.moveCollectionItem(collectionID: col.id!, from: 0, to: 1)
+        }
+        await #expect(throws: LibraryActionError.self) {
+            try await store.reorderCollectionItems(collectionID: col.id!, orderedRefs: [.movie(inception.id)])
+        }
+    }
+
+    // MARK: F7.3 Unidentified Files & Manual Match Helpers
+
+    @Test func unidentifiedFilesDetectsFilenameFallbackAndExcludesMatchedOrServerItems() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Unknown Movie (2024).mkv")
+        try tmp.file("Matched Movie (2010).mkv")
+        try tmp.file("Anime/Mystery Show S01E01-E02.mkv")
+        try tmp.file("Extras/Trailer-trailer.mkv")
+
+        let db = try LibraryDatabase.inMemory()
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let localSource = try await scanner.addLocalSource(name: "Local", path: tmp.url.path)
+        _ = try await scanner.scanAndWait(sourceID: localSource.id!)
+
+        let store = LibraryStore(database: db)
+        let http = try TMDBTests().makeStub()
+        let pipeline = MetadataPipeline(providers: [NFOProvider(), TMDBProvider(credential: .apiKey("k"), http: http), FilenameMetadataProvider()])
+        let manager = MetadataManager(database: db, pipeline: pipeline)
+
+        // Add an unlinked file and a server-owned fallback-looking item.
+        try await db.writer.write { db in
+            let matched = try #require(try Movie.filter(Column("title") == "Matched Movie").fetchOne(db))
+            _ = try db.execute(sql: "UPDATE movie SET metadataSource = 'tmdb', posterURL = 'https://x/p.jpg' WHERE id = ?", arguments: [matched.id!])
+
+            let unlinkedFile = try MediaFile(sourceID: localSource.id!, path: "orphan/clip.mkv", url: "file:///orphan/clip.mkv",
+                                             fileName: "clip.mkv", size: 100, modifiedAt: Date()).insertAndFetch(db)
+            _ = unlinkedFile
+
+            let srv = try Source(name: "Emby", kind: .emby, rootPath: "freefuse-source://emby/1").insertAndFetch(db)
+            let srvFile = try MediaFile(sourceID: srv.id!, path: "srv/item", url: "freefuse://emby/item", fileName: "Server Film.mkv",
+                                        size: 100, modifiedAt: Date()).insertAndFetch(db)
+            let srvMovie = try Movie(title: "Server Film", matchKey: "server:c:1", metadataSource: "filename").insertAndFetch(db)
+            try FileLink(mediaFileID: srvFile.id!, movieID: srvMovie.id!).insert(db)
+            try db.execute(sql: """
+                INSERT INTO server_binding (connectionID, libraryID, itemID, versionID, mediaFileID, movieID)
+                VALUES ('c', 'lib', 'item', 'v1', ?, ?)
+                """, arguments: [srvFile.id!, srvMovie.id!])
+        }
+
+        var items = try await store.unidentifiedFiles()
+        var counts = try await store.counts()
+        #expect(counts.unidentifiedFiles == items.count)
+        // Expected: Unknown Movie, Mystery Show S01E01-E02 (deduped to 1), orphan/clip.mkv.
+        // Excluded: Matched Movie, Trailer extra, Server Film.
+        #expect(Set(items.map(\.file.fileName)) == ["Unknown Movie (2024).mkv", "Mystery Show S01E01-E02.mkv", "clip.mkv"])
+
+        let showItem = try #require(items.first { $0.file.fileName == "Mystery Show S01E01-E02.mkv" })
+        if case .series = showItem.targetRef {} else { Issue.record("Expected series targetRef for episode") }
+        #expect(showItem.seasonNumber == 1)
+        #expect(showItem.episodeNumber == 1)
+
+        // Offline filtering on unidentifiedFiles.
+        try await store.setOnline(false, sourceIDs: [localSource.id!])
+        #expect(try await store.unidentifiedFiles(scope: SourceScope(hideOffline: true)).isEmpty)
+        let offlineVisible = try await store.unidentifiedFiles(scope: SourceScope(hideOffline: false))
+        #expect(offlineVisible.allSatisfy { $0.isOffline })
+        try await store.setOnline(true, sourceIDs: [localSource.id!])
+
+        // Applying manual match removes Unknown Movie from unidentifiedFiles.
+        let unknownItem = try #require(items.first { $0.file.fileName == "Unknown Movie (2024).mkv" })
+        let target = try #require(unknownItem.targetRef)
+        let candidate = MetadataCandidate(provider: "tmdb", kind: .movie, providerID: "27205", title: "盗梦空间", tmdbID: 27205)
+        try await manager.apply(candidate, to: target)
+
+        items = try await store.unidentifiedFiles()
+        counts = try await store.counts()
+        #expect(counts.unidentifiedFiles == items.count)
+        #expect(!items.contains { $0.file.fileName == "Unknown Movie (2024).mkv" })
+    }
+
+    @Test func ensureLinkAndReclassifyWorkForUnidentifiedFiles() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Wrongly Movie (2024).mkv")
+        let db = try LibraryDatabase.inMemory()
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        _ = try await scanner.scanAndWait(sourceID: source.id!)
+
+        let store = LibraryStore(database: db)
+        let movieItem = try #require(try await store.movies().first)
+        #expect(movieItem.movie.title == "Wrongly Movie")
+
+        // Reclassify movie → series, then series → movie.
+        let seriesRef = try await store.reclassify(.movie(movieItem.id), to: .series)
+        guard case .series(let seriesID) = seriesRef else {
+            Issue.record("Expected .series ref"); return
+        }
+        #expect(try await store.movies().isEmpty)
+        #expect(try await store.allSeries().map(\.id) == [seriesID])
+
+        let movieRef = try await store.reclassify(seriesRef, to: .movie)
+        guard case .movie(let newMovieID) = movieRef else {
+            Issue.record("Expected .movie ref"); return
+        }
+        #expect(try await store.allSeries().isEmpty)
+        #expect(try await store.movies().map(\.id) == [newMovieID])
+
+        // EnsureLink on an unlinked media_file creates a valid rematch target.
+        let orphanID = try await db.writer.write { db -> Int64 in
+            try MediaFile(sourceID: source.id!, path: "orphan/Show.S01E05.mkv", url: "file:///orphan/Show.S01E05.mkv",
+                          fileName: "Show.S01E05.mkv", size: 50, modifiedAt: Date()).insertAndFetch(db).id!
+        }
+        let linkedRef = try await store.ensureLink(forFileID: orphanID, as: .series)
+        if case .series = linkedRef {} else { Issue.record("Expected .series target from ensureLink") }
+    }
+
+    @Test func unidentifiedFilesIncludesEmptyMetadataSourceAndPreservesOnEmptyRefresh() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("UnmatchedMovie (2024).mkv")
+        try tmp.file("ShowEmpty/Season 1/ShowEmpty S01E01.mkv")
+
+        let db = try LibraryDatabase.inMemory()
+        // Pipeline without FilenameMetadataProvider produces empty `sources`.
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [NFOProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), metadata: manager)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        _ = try await scanner.scanAndWait(sourceID: source.id!)
+
+        let store = LibraryStore(database: db)
+        let movie = try #require(try await store.movies().first)
+        #expect(movie.movie.metadataSource == "filename")
+        let series = try #require(try await store.allSeries().first)
+        #expect(series.series.metadataSource == "filename")
+
+        #expect(try await store.unidentifiedFiles().count == 2)
+        #expect(try await store.counts().unidentifiedFiles == 2)
+
+        // Legacy empty string `""` in database must also be surfaced.
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE movie SET metadataSource = '' WHERE id = ?", arguments: [movie.id])
+            try db.execute(sql: "UPDATE series SET metadataSource = '' WHERE id = ?", arguments: [series.id])
+        }
+        #expect(try await store.unidentifiedFiles().count == 2)
+        #expect(try await store.counts().unidentifiedFiles == 2)
+    }
+
+    @Test func reclassifyDeduplicatesCollectionItemsAndPreservesUserRating() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("DualWork (2024).mkv")
+        let db = try LibraryDatabase.inMemory()
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        _ = try await scanner.scanAndWait(sourceID: source.id!)
+
+        let store = LibraryStore(database: db)
+        let movieItem = try #require(try await store.movies().first)
+        try await store.setUserRating(.movie(movieItem.id), 8.5)
+
+        // Create a pre-existing series and put both the movie and that series in the same collection.
+        let existingSeriesID = try await db.writer.write { db -> Int64 in
+            let s = try Series(title: "DualWork", year: 2024, metadataSource: "filename").insertAndFetch(db)
+            return s.id!
+        }
+        let col = try await store.createCollection(name: "DedupCol")
+        try await store.addToCollection(.movie(movieItem.id), collectionID: col.id!)
+        try await store.addToCollection(.series(existingSeriesID), collectionID: col.id!)
+
+        let seriesRef = try await store.reclassify(.movie(movieItem.id), to: .series)
+        #expect(seriesRef == .series(existingSeriesID))
+        #expect(try await store.userRating(.series(existingSeriesID)) == 8.5)
+        let rowCount = try await db.reader.read { db in
+            try CollectionItem.filter(Column("collectionID") == col.id!).fetchCount(db)
+        }
+        #expect(rowCount == 1)
+
+        // Reverse direction: series -> movie (with user_rating + pre-existing movie in same collection).
+        let existingMovieID = try await db.writer.write { db -> Int64 in
+            let m = try Movie(title: "DualWork", year: 2024, metadataSource: "filename").insertAndFetch(db)
+            return m.id!
+        }
+        try await store.addToCollection(.movie(existingMovieID), collectionID: col.id!)
+        let movieRef = try await store.reclassify(.series(existingSeriesID), to: .movie)
+        #expect(movieRef == .movie(existingMovieID))
+        #expect(try await store.userRating(.movie(existingMovieID)) == 8.5)
+        let reverseRowCount = try await db.reader.read { db in
+            try CollectionItem.filter(Column("collectionID") == col.id!).fetchCount(db)
+        }
+        #expect(reverseRowCount == 1)
+    }
+
+    @Test func migrationV10BackwardCompatibility() async throws {
+        let queue = try DatabaseQueue(configuration: LibraryDatabase.makeConfiguration())
+        try LibraryDatabase.migrator.migrate(queue, upTo: "v9_user_rating")
+        try await queue.write { db in
+            let now = Date()
+            try db.execute(sql: """
+                INSERT INTO source (name, kind, rootPath, isEnabled, createdAt, isOnline)
+                VALUES ('S', 'local', '/tmp/s', 1, ?, 1)
+                """, arguments: [now])
+            let srcID = db.lastInsertedRowID
+            try db.execute(sql: """
+                INSERT INTO movie (title, sortTitle, year, releaseDate, matchKey, addedAt, updatedAt)
+                VALUES ('Sequel', 'Sequel', 2020, '2020-05-01', 'sequel|2020', ?, ?),
+                       ('First', 'First', 2010, '2010-05-01', 'first|2010', ?, ?)
+                """, arguments: [now, now, now, now])
+            let m2 = try Int64.fetchOne(db, sql: "SELECT id FROM movie WHERE title = 'Sequel'")!
+            let m1 = try Int64.fetchOne(db, sql: "SELECT id FROM movie WHERE title = 'First'")!
+            try db.execute(sql: """
+                INSERT INTO media_file (sourceID, path, url, fileName, size, modifiedAt, addedAt, updatedAt)
+                VALUES (?, 'a.mkv', 'file:///a.mkv', 'a.mkv', 10, ?, ?, ?),
+                       (?, 'b.mkv', 'file:///b.mkv', 'b.mkv', 10, ?, ?, ?)
+                """, arguments: [srcID, now, now, now, srcID, now, now, now])
+            let files = try Int64.fetchAll(db, sql: "SELECT id FROM media_file ORDER BY id")
+            try db.execute(sql: "INSERT INTO file_link (mediaFileID, movieID, createdAt) VALUES (?, ?, ?), (?, ?, ?)",
+                           arguments: [files[0], m2, now, files[1], m1, now])
+            try db.execute(sql: "INSERT INTO playback_state (movieID, position, isWatched, playCount, lastPlayedAt, updatedAt) VALUES (?, 10, 0, 0, ?, ?)",
+                           arguments: [m1, now, now])
+            try db.execute(sql: "INSERT INTO collection (name, tmdbCollectionID, createdAt, updatedAt) VALUES ('TMDB Legacy', 555, ?, ?)",
+                           arguments: [now, now])
+            let colID = db.lastInsertedRowID
+            try db.execute(sql: "INSERT INTO collection_item (collectionID, movieID, position, addedAt) VALUES (?, ?, 0, ?), (?, ?, 1, ?)",
+                           arguments: [colID, m2, now, colID, m1, now])
+        }
+
+        // Migrate v9 -> v10_library_gaps
+        let db = try LibraryDatabase(writer: queue)
+        let store = LibraryStore(database: db)
+
+        let ps = try #require(try await db.reader.read { try PlaybackState.fetchOne($0) })
+        #expect(ps.hiddenFromContinueWatching == false)
+        #expect(try await store.continueWatching().count == 1)
+
+        let col = try #require(try await store.collections().first)
+        #expect(col.sortOrder == nil)
+        #expect(col.effectiveSortOrder == .releaseDate)
+        #expect(try await store.collectionItems(collectionID: col.id!).map(\.title) == ["First", "Sequel"])
+    }
+
+    @Test func updatePlaybackProgressWithCompletionTriggersOnlyOnThresholdTransition() async throws {
+        let (_, store, _) = try await scanSamples()
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let ep = try #require(try await store.episodes(seriesID: bb.id, season: 1).first)
+
+        let early = try await store.updatePlaybackProgressWithCompletion(.episode(ep.id), position: 100, duration: 1000)
+        #expect(early.state.isWatched == false)
+        #expect(early.reachedThreshold == false)
+
+        let threshold = try await store.updatePlaybackProgressWithCompletion(.episode(ep.id), position: 920, duration: 1000)
+        #expect(threshold.state.isWatched == true)
+        #expect(threshold.reachedThreshold == true)
+
+        // Early stop while re-watching an already-watched episode stays watched,
+        // without falsely reporting threshold completion for this playback.
+        let rewatch = try await store.updatePlaybackProgressWithCompletion(.episode(ep.id), position: 100, duration: 1000)
+        #expect(rewatch.state.isWatched == true)
+        #expect(rewatch.reachedThreshold == false)
     }
 }

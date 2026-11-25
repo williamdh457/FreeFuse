@@ -94,6 +94,13 @@ public enum LibraryItem: Sendable, Hashable, Identifiable {
         case .series(let s): s.series.title
         }
     }
+
+    public var isOffline: Bool {
+        switch self {
+        case .movie(let m): m.isOffline
+        case .series(let s): s.isOffline
+        }
+    }
 }
 
 public struct SeasonListItem: Sendable, Hashable, Identifiable {
@@ -287,6 +294,30 @@ public struct PlaylistSummary: Sendable, Hashable, Identifiable {
     }
 }
 
+public struct UnidentifiedFileItem: Sendable, Hashable, Identifiable {
+    public var file: MediaFile
+    public var sourceName: String
+    public var sourceKind: SourceKind
+    public var isOffline: Bool
+    /// Target suitable for `RematchSheet` (`.movie(id)` or `.series(id)`, or `nil` if unlinked).
+    public var targetRef: MediaItemRef?
+    /// Direct library item reference (`.movie(id)` or `.episode(id)`).
+    public var itemRef: MediaItemRef?
+    public var linkedTitle: String?
+    public var seasonNumber: Int?
+    public var episodeNumber: Int?
+
+    public var id: Int64 { file.id ?? -1 }
+
+    public init(file: MediaFile, sourceName: String, sourceKind: SourceKind, isOffline: Bool,
+                targetRef: MediaItemRef? = nil, itemRef: MediaItemRef? = nil,
+                linkedTitle: String? = nil, seasonNumber: Int? = nil, episodeNumber: Int? = nil) {
+        self.file = file; self.sourceName = sourceName; self.sourceKind = sourceKind; self.isOffline = isOffline
+        self.targetRef = targetRef; self.itemRef = itemRef; self.linkedTitle = linkedTitle
+        self.seasonNumber = seasonNumber; self.episodeNumber = episodeNumber
+    }
+}
+
 public struct LibraryCounts: Sendable, Equatable {
     public var movies: Int
     public var series: Int
@@ -294,6 +325,13 @@ public struct LibraryCounts: Sendable, Equatable {
     public var extras: Int
     public var files: Int
     public var missingFiles: Int
+    public var unidentifiedFiles: Int
+
+    public init(movies: Int, series: Int, episodes: Int, extras: Int,
+                files: Int, missingFiles: Int, unidentifiedFiles: Int = 0) {
+        self.movies = movies; self.series = series; self.episodes = episodes; self.extras = extras
+        self.files = files; self.missingFiles = missingFiles; self.unidentifiedFiles = unidentifiedFiles
+    }
 }
 
 // MARK: - Filters
@@ -353,6 +391,12 @@ public struct MovieFilter: Sendable, Hashable {
 
 public enum MovieSort: Sendable, Hashable {
     case title, dateAdded, releaseDate
+}
+
+public enum CollectionSortOrder: String, Codable, Sendable, CaseIterable, Hashable {
+    case releaseDate
+    case manual
+    case title
 }
 
 public typealias LibraryObservation<T> = ValueObservation<ValueReducers.Fetch<T>>

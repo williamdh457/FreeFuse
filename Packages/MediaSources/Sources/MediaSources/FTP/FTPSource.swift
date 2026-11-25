@@ -36,20 +36,29 @@ public final class FTPSource: MediaSource, @unchecked Sendable {
     public func playable(for entry: SourceEntry) async throws -> PlayableItem {
         let c = connection
         let path = SourcePath.normalize(entry.path)
-        var size = entry.size
-        if size == nil { size = try await Task.detached { try c.size(of: path) }.value }
-        let known = size
-        var item = PlayableItem(url: c.url(for: path, directory: false, withCredentials: false), title: entry.name,
-                                reader: ReaderProvider { FTPReader(connection: c, path: path, size: known) })
+        var subs: [URL] = []
         // Sidecar subtitles are small: fetch them now so the player can open them as files.
         if let siblings = try? await list(path: SourcePath.parent(path)) {
             for sub in SourcePath.sidecarSubtitles(for: entry, in: siblings) {
                 if let local = try? await Task.detached(operation: { try c.download(sub.path, limit: 8 << 20) }).value {
-                    item.externalSubtitles.append(local)
+                    subs.append(local)
                 }
             }
         }
-        return item
+        if entry.fileExtension == "strm" {
+            let local = try await Task.detached { try c.download(path, limit: STRMParser.maxFileSize) }.value
+            defer { try? FileManager.default.removeItem(at: local) }
+            let data = try Data(contentsOf: local)
+            let target = try STRMParser.parse(data: data)
+            return PlayableItem(url: target.url, headers: target.headers, externalSubtitles: subs,
+                                title: entry.name, allowsCrossOriginRedirects: true)
+        }
+        var size = entry.size
+        if size == nil { size = try await Task.detached { try c.size(of: path) }.value }
+        let known = size
+        return PlayableItem(url: c.url(for: path, directory: false, withCredentials: false),
+                            externalSubtitles: subs, title: entry.name,
+                            reader: ReaderProvider { FTPReader(connection: c, path: path, size: known) })
     }
 
     public func testConnection() async throws {
@@ -290,8 +299,9 @@ final class FTPReader: RandomAccessReader, @unchecked Sendable {
                     cond.broadcast()
                     return out
                 }
-                if s.finished, s.error == nil { return Data() }   // EOF
-                if restarts >= 2 { throw s.error ?? MediaSourceError.unsupported("FTP stream ended") }
+                if s.finished, !s.cancelled, s.error == nil { return Data() }   // EOF
+                if !s.cancelled, restarts >= 2 { throw s.error ?? MediaSourceError.unsupported("FTP stream ended") }
+                if s.cancelled { continue }
             }
             restarts += 1
             startStream(at: offset)

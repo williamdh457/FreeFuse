@@ -422,6 +422,21 @@ public final class LibraryDatabase: Sendable {
                 t.primaryKey(["connectionID", "itemID"])
             }
         }
+        migrator.registerMigration("v10_library_gaps") { db in
+            try db.alter(table: "playback_state") { t in
+                t.add(column: "hiddenFromContinueWatching", .boolean).notNull().defaults(to: false)
+            }
+            try db.alter(table: "collection") { t in
+                t.add(column: "sortOrder", .text)
+            }
+        }
+
+        migrator.registerMigration("v11_nfo_metadata") { db in
+            for table in ["movie", "series"] {
+                try db.alter(table: table) { $0.add(column: "nfoDetails", .text) }
+            }
+        }
+        migrator.registerMigration("v12_library_profiles", migrate: Self.migrateProfiles)
 
         return migrator
     }

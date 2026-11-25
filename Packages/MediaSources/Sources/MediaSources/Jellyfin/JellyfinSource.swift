@@ -2,7 +2,9 @@ import Foundation
 
 /// Jellyfin and Emby (same API lineage). Direct Mode: browse by server metadata, stream the original file
 /// (`/Videos/{id}/stream?static=true`), report progress back.
-public actor JellyfinSource: ServerLibrary {
+public actor JellyfinSource: ServerLibrary, InvalidatableHTTPSource {
+    nonisolated func invalidateHTTPConnections() { http.retire() }
+    nonisolated func ensureActiveHTTPConnection() throws { try http.checkActive() }
     public nonisolated let id: UUID
     public nonisolated let kind: SourceKind
     public nonisolated let displayName: String
@@ -17,6 +19,8 @@ public actor JellyfinSource: ServerLibrary {
 
     private let password: String?
     private let keychain: KeychainStore?
+    private let configRevision: Int
+    public nonisolated let proxyRoute: SourceProxyRoute?
     private let http: HTTPClient
     public private(set) var accessToken: String?
     public private(set) var userID: String?
@@ -27,7 +31,8 @@ public actor JellyfinSource: ServerLibrary {
                 password: String? = nil, flavor: SourceKind = .jellyfin, accessToken: String? = nil,
                 userID: String? = nil, keychain: KeychainStore? = nil, deviceID: String? = nil,
                 clientName: String = "FreeFuse", clientVersion: String = "0.1",
-                deviceName: String = Host.current().localizedName ?? "Mac", session: URLSession? = nil) {
+                deviceName: String = Host.current().localizedName ?? "Mac", session: URLSession? = nil,
+                proxyRoute: SourceProxyRoute? = nil, configRevision: Int = 0) {
         precondition(flavor == .jellyfin || flavor == .emby)
         self.id = id
         self.kind = flavor
@@ -40,7 +45,9 @@ public actor JellyfinSource: ServerLibrary {
         self.clientName = clientName
         self.clientVersion = clientVersion
         self.deviceName = deviceName
-        self.http = HTTPClient(session: session)
+        self.proxyRoute = proxyRoute
+        self.configRevision = configRevision
+        self.http = HTTPClient(session: proxyRoute.map { URLSession(configuration: $0.sessionConfiguration()) } ?? session)
         var token = accessToken
         var uid = userID
         if token == nil, let keychain, let saved = try? keychain.session(for: id) {
@@ -111,9 +118,15 @@ public actor JellyfinSource: ServerLibrary {
             throw MediaSourceError.decoding("AuthenticationResult: \(error)")
         }
         guard let token = result.AccessToken, let uid = result.User?.Id else { throw MediaSourceError.authenticationFailed }
+        if let keychain {
+            let saved = KeychainStore.ServerSession(token: token, userID: uid, origin: NASServerValidation.canonicalOrigin(serverURL),
+                                                    username: username, configRevision: configRevision)
+            guard try keychain.setSessionIfCurrent(saved, expectedRevision: configRevision, for: id) else {
+                throw MediaSourceError.authenticationFailed
+            }
+        }
         accessToken = token
         userID = uid
-        try? keychain?.setSession(KeychainStore.ServerSession(token: token, userID: uid), for: id)
     }
 
     /// Tell the server to drop the token, and forget it locally.
@@ -261,7 +274,8 @@ public actor JellyfinSource: ServerLibrary {
         let subs = (v?.subtitleStreams ?? []).filter(\.isExternal).compactMap(\.url)
         return PlayableItem(url: c.url!, headers: authHeaders(), externalSubtitles: subs, title: full.title,
                             itemID: item.id, mediaSourceID: v?.id,
-                            resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil)
+                            resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil,
+                            allowsCrossOriginRedirects: true, proxyRoute: proxyRoute)
     }
 
     /// Negotiate using PlaybackInfo rather than guessing a transcode URL. Each replacement gets a new
@@ -317,8 +331,15 @@ public actor JellyfinSource: ServerLibrary {
         let sessionID = info.PlaySessionId ?? UUID().uuidString
         if allowOriginal, source.SupportsDirectPlay == true || source.SupportsDirectStream == true {
             var playable = try await self.playable(for: full, version: selected)
-            if let direct = source.DirectStreamUrl { playable.url = try ServerStreamURL.resolve(direct, base: serverURL) }
-            else { playable.url = try ServerStreamURL.resolve(playable.url.absoluteString, base: serverURL) }
+            if let direct = source.DirectStreamUrl {
+                playable.url = try ServerStreamURL.resolve(direct, base: serverURL, allowCrossOrigin: true)
+                if !ServerStreamURL.sameOrigin(playable.url, serverURL) {
+                    playable.headers = HTTPHeaderSanitizer.strippingAuthHeaders(from: playable.headers)
+                }
+            } else {
+                playable.url = try ServerStreamURL.resolve(playable.url.absoluteString, base: serverURL)
+            }
+            playable.allowsCrossOriginRedirects = true
             return ServerPlaybackSession(sourceID: id, playable: playable, playSessionID: sessionID,
                 playMethod: source.SupportsDirectPlay == true ? .directPlay : .directStream, requestedStartTime: options.startTime)
         }
@@ -338,7 +359,8 @@ public actor JellyfinSource: ServerLibrary {
         }
         negotiatedSessions.insert(returnedSession)
         let playable = PlayableItem(url: url, headers: authHeaders(), title: full.title, itemID: item.id,
-            mediaSourceID: selected.id, resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil)
+            mediaSourceID: selected.id, resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil,
+            proxyRoute: proxyRoute)
         return ServerPlaybackSession(sourceID: id, playable: playable, playSessionID: returnedSession, playMethod: .transcode,
             requestedStartTime: options.startTime, streamKind: .hls)
     }
@@ -525,5 +547,62 @@ extension JellyfinSource {
             }
         }
         return MediaSegment.sanitized(out, duration: runtime)
+    }
+}
+
+extension JellyfinSource {
+    struct TrickplayLayout: Codable, Sendable {
+        var Width: Int
+        var Height: Int
+        var TileWidth: Int
+        var TileHeight: Int
+        var ThumbnailCount: Int
+        var Interval: Int
+
+        var isValid: Bool {
+            (1...2048).contains(Width) && (1...2048).contains(Height)
+                && (1...64).contains(TileWidth) && (1...64).contains(TileHeight)
+                && (1...1_000_000).contains(ThumbnailCount) && (1...600_000).contains(Interval)
+        }
+    }
+
+    private struct TrickplayItem: Decodable { var Trickplay: [String: [String: TrickplayLayout]]? }
+
+    func trickplayLayout(itemID: String, mediaSourceID: String?) async throws -> TrickplayLayout? {
+        guard Self.validPreviewID(itemID) else { throw MediaSourceError.invalidConfiguration("Invalid media item ID") }
+        try await authenticate()
+        let path = "/Items/\(itemID)"
+        let info: TrickplayItem = try await get(path, query: ["userId": userID, "Fields": "Trickplay"])
+        guard let versions = info.Trickplay else { return nil }
+        let layouts: [String: TrickplayLayout]?
+        if let id = mediaSourceID, !id.isEmpty {
+            layouts = versions[id] ?? versions.first { $0.key.caseInsensitiveCompare(id) == .orderedSame }?.value
+        } else {
+            layouts = versions[itemID] ?? (versions.count == 1 ? versions.values.first : nil)
+        }
+        return layouts?.values.filter(\.isValid).min { abs($0.Width - 320) < abs($1.Width - 320) }
+    }
+
+    public func trickplayTile(itemID: String, width: Int, index: Int, mediaSourceID: String? = nil) async throws -> Data {
+        guard Self.validPreviewID(itemID), (1...2048).contains(width), (0...1_000_000).contains(index) else {
+            throw MediaSourceError.invalidConfiguration("Invalid Trickplay tile")
+        }
+        try await authenticate()
+        let req = makeRequest("/Videos/\(itemID)/Trickplay/\(width)/\(index).jpg", token: accessToken,
+                              query: ["MediaSourceId": mediaSourceID])
+        return try await http.boundedData(req, byteLimit: 16 << 20)
+    }
+
+    public func fetchEmbyBIF(itemID: String) async throws -> PlexBIFIndex {
+        guard kind == .emby, Self.validPreviewID(itemID) else { throw MediaSourceError.invalidConfiguration("Invalid Emby item ID") }
+        try await authenticate()
+        let req = makeRequest("/Videos/\(itemID)/index.bif", token: accessToken, query: ["Width": "320"])
+        return try await PlexBIFIndex(data: http.boundedData(req, byteLimit: 48 << 20))
+    }
+
+    private static func validPreviewID(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 128 && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
     }
 }

@@ -102,4 +102,38 @@ struct StoreTests {
         #expect(q.user == "bob" && q.host == "nas.local" && q.port == nil && q.share == "TV Shows")
         #expect(SMBSource.parseMountFrom("/dev/disk1s1") == nil)
     }
+
+    @Test func sourceRegistryStripsSignAndMigratesLegacyDirtyURLs() async throws {
+        let kc = KeychainStore(service: "dev.freefuse.test." + UUID().uuidString)
+        defer { try? kc.deleteEverything() }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ff-reg-sign-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("sources.json")
+
+        let dirty = SourceConfiguration.webdav(
+            URL(string: "https://user:secret@nas.local:5006/dav/?sign=abc123&token=xyz&keep=1")!,
+            username: "user"
+        )
+        struct LegacySourcesFile: Encodable {
+            let version: Int
+            let sources: [SourceConfiguration]
+        }
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let rawData = try enc.encode(LegacySourcesFile(version: 1, sources: [dirty]))
+        try rawData.write(to: file)
+
+        let reg = SourceRegistry(fileURL: file, keychain: kc)
+        let loaded = try #require(await reg.configurations.first)
+        let loadedURL = try #require(loaded.url?.absoluteString)
+        #expect(!loadedURL.contains("secret"))
+        #expect(!loadedURL.contains("sign="))
+        #expect(!loadedURL.contains("token="))
+        #expect(loadedURL.contains("keep=1"))
+
+        let migratedText = try String(contentsOf: file, encoding: .utf8)
+        #expect(!migratedText.contains("sign="))
+        #expect(!migratedText.contains("secret"))
+    }
 }

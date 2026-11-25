@@ -201,13 +201,24 @@ struct PlexDecodingTests {
         #expect(h["X-Plex-Token"] == "T" && h["X-Plex-Client-Identifier"] == "cid" && h["X-Plex-Product"] == "FreeFuse")
     }
 
-    @Test("Plex playable uses the Part key with X-Plex-Token")
+    @Test("Plex playable keeps the token in the same-origin request header")
     func playableURL() async throws {
         let src = PlexSource(serverURL: base, token: "TOK")
         let it = try #require(try items("plex_movies.json").last)
         let p = try await src.playable(for: it, version: it.versions[1])
-        #expect(p.url.absoluteString == "http://plex.lan:32400/library/parts/3003/1730000003/file.mp4?X-Plex-Token=TOK")
+        #expect(p.url.absoluteString == "http://plex.lan:32400/library/parts/3003/1730000003/file.mp4")
         #expect(p.mediaSourceID == "2003" && p.itemID == "102")
         #expect(p.headers["X-Plex-Token"] == "TOK")
+    }
+
+    @Test("Plex cross-origin stream keeps the CDN signature and strips server authentication")
+    func playableCrossOriginPart() async throws {
+        let source = PlexSource(serverURL: base, token: "TOK")
+        let item = try #require(try items("plex_movies.json").last)
+        var version = item.versions[1]
+        version.partKey = "https://cdn.example.invalid/file.mp4?X-Plex-Token=TOK&sig=fixture"
+        let playable = try await source.playable(for: item, version: version)
+        #expect(playable.url.absoluteString == "https://cdn.example.invalid/file.mp4?sig=fixture")
+        #expect(playable.headers["X-Plex-Token"] == nil)
     }
 }

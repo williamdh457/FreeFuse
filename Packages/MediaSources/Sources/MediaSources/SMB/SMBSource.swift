@@ -1,6 +1,21 @@
 import Darwin
 import Foundation
 import NetFS
+import Network
+
+/// One share discovered on an SMB server.
+public struct SMBShareInfo: Sendable, Hashable, Codable, Identifiable {
+    public let name: String
+    public let type: String
+    public let comment: String?
+    public var id: String { name }
+
+    public init(name: String, type: String = "Disk", comment: String? = nil) {
+        self.name = name
+        self.type = type
+        self.comment = comment
+    }
+}
 
 /// SMB share, mounted through NetFS and then browsed like a local folder.
 ///
@@ -21,6 +36,8 @@ public actor SMBSource: MediaSource {
     public private(set) var mountedURL: URL?
     /// True when this instance created the mount (and so may unmount it).
     private var ownsMount = false
+    /// Coalesces concurrent mount attempts so two `NetFSMountURLSync` calls never overlap on the same share.
+    private var activeMount: Task<(URL, Bool), Error>?
 
     public init(id: UUID = UUID(), displayName: String? = nil, host: String, port: Int? = nil, share: String,
                 username: String? = nil, password: String? = nil, mountPoint: URL? = nil) {
@@ -61,9 +78,34 @@ public actor SMBSource: MediaSource {
         _ = try FileManager.default.contentsOfDirectory(atPath: root.path)
     }
 
+    /// Checks whether an already-mounted share root is readable without triggering `NetFSMountURLSync`.
+    /// Returns `nil` when the share is not currently mounted.
+    public func probeExistingMount() -> Bool? {
+        let root: URL?
+        if let mountedURL, Self.isLiveMount(mountedURL) {
+            root = mountedURL
+        } else if let existing = Self.findExistingMount(host: host, port: port, share: share, user: username) {
+            mountedURL = existing
+            ownsMount = false
+            root = existing
+        } else {
+            mountedURL = nil
+            root = nil
+        }
+        guard let root else { return nil }
+        return (try? FileManager.default.contentsOfDirectory(atPath: root.path)) != nil
+    }
+
+    /// Lightweight pure-userspace TCP reachability check used only by background availability polling
+    /// to avoid invoking `NetFSMountURLSync` against unreachable hosts.
+    public func isServerReachable() async -> Bool {
+        await Self.isHostReachable(host: host, port: port ?? 445, timeout: 3)
+    }
+
     // MARK: Mounting
 
     /// Mount (or reuse an existing mount of the same share) and return the local root.
+    /// Preserves native NetFS fallbacks (e.g. `nsmb.conf` NetBIOS) while coalescing concurrent mounts.
     @discardableResult
     public func mount() async throws -> URL {
         if let mountedURL, Self.isLiveMount(mountedURL) { return mountedURL }
@@ -73,32 +115,40 @@ public actor SMBSource: MediaSource {
             ownsMount = false
             return existing
         }
-        if let mountPoint {
-            try? FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
-        }
+        if let activeMount { return try await activeMount.value.0 }
+        let host = self.host
+        let port = self.port
+        let share = self.share
         let url = shareURL
         let user = username
         let pass = password
         let mp = mountPoint
-        let result: (Int32, [String]) = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                cont.resume(returning: Self.mountSync(url: url, mountPoint: mp, user: user, password: pass))
+        let task = Task<(URL, Bool), Error> {
+            if let mp {
+                try? FileManager.default.createDirectory(at: mp, withIntermediateDirectories: true)
             }
-        }
-        let (status, points) = result
-        if status == EEXIST, let existing = Self.findExistingMount(host: host, port: port, share: share, user: username) {
-            mountedURL = existing
-            return existing
-        }
-        guard status == 0, let first = points.first else {
-            if status == EAUTH || status == EACCES || status == EPERM || status == Int32(-6600) {
-                throw MediaSourceError.authenticationFailed
+            let result: (Int32, [String]) = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: Self.mountSync(url: url, mountPoint: mp, user: user, password: pass))
+                }
             }
-            throw MediaSourceError.mountFailed(status)
+            let (status, points) = result
+            if status == EEXIST, let existing = Self.findExistingMount(host: host, port: port, share: share, user: user) {
+                return (existing, false)
+            }
+            guard status == 0, let first = points.first else {
+                if status == EAUTH || status == EACCES || status == EPERM || status == Int32(-6600) {
+                    throw MediaSourceError.authenticationFailed
+                }
+                throw MediaSourceError.mountFailed(status)
+            }
+            return (URL(fileURLWithPath: first, isDirectory: true), true)
         }
-        let root = URL(fileURLWithPath: first, isDirectory: true)
+        activeMount = task
+        defer { activeMount = nil }
+        let (root, owned) = try await task.value
         mountedURL = root
-        ownsMount = true
+        ownsMount = owned
         return root
     }
 
@@ -125,6 +175,41 @@ public actor SMBSource: MediaSource {
     }
 
     // MARK: Helpers (nonisolated, blocking)
+
+    /// Pure userspace TCP reachability probe; never touches NetFS or kernel filesystems.
+    static func isHostReachable(host: String, port: Int, timeout: TimeInterval = 3) async -> Bool {
+        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return false }
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            private let conn: NWConnection
+            private let cont: CheckedContinuation<Bool, Never>
+            init(conn: NWConnection, cont: CheckedContinuation<Bool, Never>) { self.conn = conn; self.cont = cont }
+            func finish(_ ok: Bool) {
+                lock.lock()
+                guard !done else { lock.unlock(); return }
+                done = true
+                lock.unlock()
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+                cont.resume(returning: ok)
+            }
+        }
+        return await withCheckedContinuation { cont in
+            let queue = DispatchQueue(label: "freefuse.tcp.probe", qos: .utility)
+            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+            let gate = Gate(conn: conn, cont: cont)
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: gate.finish(true)
+                case .failed, .cancelled: gate.finish(false)
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + timeout) { gate.finish(false) }
+        }
+    }
 
     /// Resolve symlinks in the existing part of the path (the leaf may not exist yet).
     static func resolved(_ url: URL) -> URL {
@@ -247,5 +332,280 @@ public actor SMBSource: MediaSource {
             hostPart = String(hostPart[..<colon])
         }
         return (user, hostPart, port, share)
+    }
+
+    // MARK: Safe SMB share enumeration
+
+    /// Validates host/username/port and builds `smbutil view` arguments without ever putting passwords in argv.
+    public static func buildEnumerateArguments(host: String, port: Int? = nil, username: String? = nil,
+                                               allowPrompt: Bool = false) throws -> [String] {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty,
+              !trimmedHost.hasPrefix("-"),
+              !trimmedHost.hasPrefix("/"),
+              trimmedHost.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              !trimmedHost.contains("@"), !trimmedHost.contains("/") else {
+            throw MediaSourceError.invalidConfiguration("无效的 SMB 主机地址")
+        }
+        if let port, !(1...65535).contains(port) {
+            throw MediaSourceError.invalidConfiguration("无效的 SMB 端口")
+        }
+        let cleanUser: String?
+        if let username = username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty {
+            guard username.rangeOfCharacter(from: .controlCharacters) == nil,
+                  !username.contains("@"), !username.contains("/"), !username.contains(":") else {
+                throw MediaSourceError.invalidConfiguration("无效的 SMB 用户名")
+            }
+            cleanUser = username
+        } else {
+            cleanUser = nil
+        }
+
+        let hostSpec = (port != nil && port != 445) ? "\(trimmedHost):\(port!)" : trimmedHost
+        let target: String
+        if let cleanUser {
+            let encodedUser = cleanUser.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? cleanUser
+            target = "//\(encodedUser)@\(hostSpec)"
+        } else {
+            target = "//\(hostSpec)"
+        }
+        return allowPrompt ? ["view", "-f", target] : ["view", "-N", target]
+    }
+
+    /// Parses `smbutil view` tabular output into `SMBShareInfo` entries.
+    public static func parseShareListOutput(_ output: String, includeAdministrative: Bool = false) -> [SMBShareInfo] {
+        var results: [SMBShareInfo] = []
+        var seen = Set<String>()
+        var pastHeader = false
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if !pastHeader {
+                if line.hasPrefix("---") {
+                    pastHeader = true
+                }
+                continue
+            }
+            if line.hasSuffix(" shares listed") || line.lowercased().hasPrefix("server ") { continue }
+            // Columns in `smbutil view` are separated by 2+ spaces (or tabs).
+            let parts = line.components(separatedBy: CharacterSet.whitespaces)
+            // Find the type token among known types (`Disk`, `Pipe`, `Printer`, `IPC`) from the right side,
+            // or split on runs of >= 2 spaces so share names with single spaces survive.
+            let columns = splitColumns(line)
+            guard !columns.isEmpty else { continue }
+            let name = columns[0]
+            let type = columns.count >= 2 ? columns[1] : "Disk"
+            let comment = columns.count >= 3 ? columns[2...].joined(separator: " ") : nil
+            _ = parts
+            if !includeAdministrative {
+                if type.caseInsensitiveCompare("Pipe") == .orderedSame
+                    || type.caseInsensitiveCompare("Printer") == .orderedSame
+                    || type.caseInsensitiveCompare("IPC") == .orderedSame
+                    || name.hasSuffix("$") {
+                    continue
+                }
+            }
+            guard !name.isEmpty, seen.insert(name).inserted else { continue }
+            results.append(SMBShareInfo(name: name, type: type, comment: comment?.isEmpty == true ? nil : comment))
+        }
+        return results
+    }
+
+    private static func splitColumns(_ line: String) -> [String] {
+        var cols: [String] = []
+        var current = ""
+        var spaceRun = 0
+        for ch in line {
+            if ch == " " || ch == "\t" {
+                spaceRun += 1
+                if spaceRun == 1 && ch == " " {
+                    current.append(ch)
+                } else if spaceRun >= 2 {
+                    let trimmed = current.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty { cols.append(trimmed) }
+                    current = ""
+                }
+            } else {
+                spaceRun = 0
+                current.append(ch)
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty { cols.append(tail) }
+        return cols
+    }
+
+    /// Safely enumerates visible shares on an SMB server.
+    /// Enforces a hard timeout and output byte limit, and never passes the password in CLI arguments or environment.
+    public static func enumerateShares(
+        host: String,
+        port: Int? = nil,
+        username: String? = nil,
+        password: String? = nil,
+        timeout: TimeInterval = 8,
+        maxOutputBytes: Int = 256 << 10
+    ) async throws -> [SMBShareInfo] {
+        let hasPassword = !(password?.isEmpty ?? true)
+        let args = try buildEnumerateArguments(host: host, port: port, username: username, allowPrompt: hasPassword)
+        let clampedTimeout = min(30, max(0.5, timeout))
+        let clampedLimit = min(1 << 20, max(4096, maxOutputBytes))
+        let secret = password
+
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let output = try runSMBUtilBounded(
+                        arguments: args,
+                        password: secret,
+                        timeout: clampedTimeout,
+                        maxOutputBytes: clampedLimit
+                    )
+                    continuation.resume(returning: parseShareListOutput(output))
+                } catch {
+                    continuation.resume(throwing: scrubSecret(error, secret: secret))
+                }
+            }
+        }
+    }
+
+    private static func scrubSecret(_ error: Error, secret: String?) -> Error {
+        guard let secret, !secret.isEmpty else { return error }
+        let desc = String(describing: error)
+        if desc.contains(secret) {
+            return MediaSourceError.authenticationFailed
+        }
+        return error
+    }
+
+    private static func runSMBUtilBounded(
+        arguments: [String],
+        password: String?,
+        timeout: TimeInterval,
+        maxOutputBytes: Int
+    ) throws -> String {
+        let executable = URL(fileURLWithPath: "/usr/bin/smbutil")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw MediaSourceError.unsupported("系统缺少 smbutil 工具")
+        }
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+
+        // Never pass password via argv or environment. When a password is provided, feed it
+        // over a pty after `smbutil` prompts, or run with `-N` when no password is needed.
+        var masterFD: Int32 = -1
+        var slaveFD: Int32 = -1
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+
+        if password != nil {
+            guard openpty(&masterFD, &slaveFD, nil, nil, nil) == 0 else {
+                throw MediaSourceError.mountFailed(errno)
+            }
+            let slaveHandle = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: false)
+            process.standardInput = slaveHandle
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+        }
+
+        defer {
+            if masterFD >= 0 { Darwin.close(masterFD) }
+            if slaveFD >= 0 { Darwin.close(slaveFD) }
+        }
+
+        final class StateBox: @unchecked Sendable {
+            let lock = NSLock()
+            var timedOut = false
+            var overflowed = false
+            var outData = Data()
+            var errData = Data()
+        }
+        let state = StateBox()
+        try process.run()
+        if slaveFD >= 0 {
+            Darwin.close(slaveFD)
+            slaveFD = -1
+        }
+        if let password, masterFD >= 0 {
+            let payload = Data((password + "\n").utf8)
+            _ = payload.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.write(masterFD, base, payload.count)
+            }
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            state.lock.withLock { state.timedOut = true }
+            if process.isRunning {
+                process.terminate()
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+
+        let group = DispatchGroup()
+        func drain(_ handle: FileHandle, intoErr: Bool) {
+            group.enter()
+            Thread.detachNewThread {
+                defer { group.leave() }
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    let exceeded = state.lock.withLock { () -> Bool in
+                        if intoErr {
+                            if state.errData.count + chunk.count > maxOutputBytes {
+                                state.overflowed = true
+                                return true
+                            }
+                            state.errData.append(chunk)
+                        } else {
+                            if state.outData.count + chunk.count > maxOutputBytes {
+                                state.overflowed = true
+                                return true
+                            }
+                            state.outData.append(chunk)
+                        }
+                        return false
+                    }
+                    if exceeded {
+                        if process.isRunning {
+                            process.terminate()
+                            kill(process.processIdentifier, SIGKILL)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        drain(outPipe.fileHandleForReading, intoErr: false)
+        drain(errPipe.fileHandleForReading, intoErr: true)
+
+        process.waitUntilExit()
+        group.wait()
+
+        let (timedOut, overflowed, outData, errData) = state.lock.withLock {
+            (state.timedOut, state.overflowed, state.outData, state.errData)
+        }
+        if timedOut {
+            throw MediaSourceError.mountFailed(ETIMEDOUT)
+        }
+        if overflowed {
+            throw MediaSourceError.decoding("SMB 共享列表输出超出限制")
+        }
+        guard process.terminationStatus == 0 else {
+            let errText = String(decoding: errData, as: UTF8.self).lowercased()
+            if errText.contains("auth") || errText.contains("denied") || errText.contains("password") {
+                throw MediaSourceError.authenticationFailed
+            }
+            throw MediaSourceError.mountFailed(process.terminationStatus)
+        }
+        return String(decoding: outData, as: UTF8.self)
     }
 }

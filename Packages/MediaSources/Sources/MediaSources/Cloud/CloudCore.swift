@@ -183,7 +183,7 @@ extension Data {
 /// persists every new token. A failed refresh surfaces as `authenticationFailed` (re-authorize).
 public actor OAuthSession {
     private static let persistenceLock = NSLock()
-    public let provider: CloudProvider
+    public nonisolated let provider: CloudProvider
     public let sourceID: UUID
     public nonisolated let credential: CloudAppCredential
     private let keychain: KeychainStore?
@@ -218,21 +218,24 @@ public actor OAuthSession {
     /// Forced refresh (after a 401). Shares an in-flight refresh.
     @discardableResult
     public func refresh() async throws -> OAuthToken {
-        if let inflight {
-            let previous = token
-            return try commitRefresh(try await inflight.value, previous: previous)
-        }
+        if let inflight { return try await inflight.value }
         let current = token, cred = credential, refresher = refresher
-        let task = Task { try await refresher(current, cred) }
+        // Commit the single-flight refresh once against the exact `current` snapshot passed to `refresher`;
+        // if waiters called `commitRefresh` later with a newer `token` as `previous`, concurrent keychain
+        // `extra` writes made before the waiter joined would look "deleted" by the refresher.
+        let task = Task<OAuthToken, Error> {
+            let fresh: OAuthToken
+            do {
+                fresh = try await refresher(current, cred)
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                throw MediaSourceError.authenticationFailed
+            }
+            return try self.commitRefresh(fresh, previous: current)
+        }
         inflight = task
         defer { inflight = nil }
-        do {
-            let fresh = try await task.value
-            return try commitRefresh(fresh, previous: current)
-        } catch {
-            if error is CancellationError || Task.isCancelled { throw CancellationError() }
-            throw MediaSourceError.authenticationFailed
-        }
+        return try await task.value
     }
 
     private func commitRefresh(_ refreshed: OAuthToken, previous: OAuthToken) throws -> OAuthToken {
@@ -298,6 +301,7 @@ public struct CloudHTTP: Sendable {
         while true {
             attempt += 1
             let req = try await request(method, url, query: query, body: body, headers: headers)
+            if let provider = auth?.provider { try await CloudRateLimiter.shared.acquire(for: provider) }
             let (data, response) = try await CloudTransfer.read(req, session: session)
             let status = response.statusCode
             if (200..<300).contains(status) || statuses.contains(status) { return data }
@@ -306,16 +310,32 @@ public struct CloudHTTP: Sendable {
                 try await auth.refresh()
                 continue
             }
-            if (status == 429 || status >= 500), attempt < Self.maxAttempts {
-                let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
-                try await Task.sleep(for: .seconds(min(retryAfter ?? pow(2, Double(attempt - 1)), 30)))
-                continue
+            let idempotent = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].contains(method.uppercased())
+            if status == 429 || (status >= 500 && idempotent && attempt < Self.maxAttempts) {
+                let numeric = response.value(forHTTPHeaderField: "Retry-After").flatMap(Self.retryAfter)
+                let wait = Duration.seconds(max(0.05, min(numeric ?? pow(2, Double(attempt - 1)), 30)))
+                if status == 429, let provider = auth?.provider {
+                    await CloudRateLimiter.shared.throttle(provider, for: wait)
+                }
+                if attempt < Self.maxAttempts {
+                    try await Task.sleep(for: wait)
+                    continue
+                }
             }
             if status == 401 || status == 403 { throw MediaSourceError.authenticationFailed }
             if status == 404 { throw MediaSourceError.notFound(url.path) }
             // Responses and URLs can echo access tokens. Do not surface them to logs/UI.
             throw MediaSourceError.httpStatus(status, nil)
         }
+    }
+
+    private static func retryAfter(_ value: String) -> Double? {
+        if let seconds = Double(value), seconds.isFinite, seconds >= 0 { return seconds }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value).map { max(0, $0.timeIntervalSinceNow) }
     }
 
     func request(_ method: String, _ url: URL, query: [String: String], body: Body, headers: [String: String]) async throws -> URLRequest {
@@ -439,6 +459,8 @@ public struct CloudPage: Sendable {
     public var items: [CloudItem]
     /// Opaque continuation (cursor / page token / offset), nil at the end.
     public var next: String?
+    /// Exact directory count for providers whose offset pagination guarantees one.
+    var expectedTotal: Int?
     public init(items: [CloudItem], next: String?) { self.items = items; self.next = next }
 }
 

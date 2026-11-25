@@ -97,8 +97,8 @@ extension ServerPlaybackSession {
 
 /// Only attach a server's credentials to its own HTTP origin and reverse-proxy base path.
 /// A server-provided cross-origin source must be explicitly integrated by a separate unauthenticated path.
-enum ServerStreamURL {
-    static func resolve(_ raw: String, base: URL) throws -> URL {
+public enum ServerStreamURL {
+    public static func resolve(_ raw: String, base: URL, allowCrossOrigin: Bool = false) throws -> URL {
         guard var components = URLComponents(string: raw), !raw.hasPrefix("//") else {
             throw MediaSourceError.decoding("invalid server stream URL")
         }
@@ -113,18 +113,33 @@ enum ServerStreamURL {
             let slashBase = base.absoluteString.hasSuffix("/") ? base : base.appendingPathComponent("")
             url = components.url(relativeTo: slashBase)?.absoluteURL
         }
-        guard let url, sameOrigin(url, base), url.user == nil, url.password == nil,
-              base.path == "/" || base.path.isEmpty || url.path == base.path || url.path.hasPrefix("/" + base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/") else {
+        guard let url, url.user == nil, url.password == nil,
+              let urlScheme = url.scheme?.lowercased(), ["http", "https"].contains(urlScheme) else {
             throw MediaSourceError.invalidConfiguration("server stream URL is outside the authenticated origin")
+        }
+        if base.scheme?.lowercased() == "https", urlScheme != "https" {
+            throw MediaSourceError.invalidConfiguration("refused HTTPS to HTTP downgrade")
+        }
+        let isSameOrigin = sameOrigin(url, base)
+        if !allowCrossOrigin {
+            guard isSameOrigin else {
+                throw MediaSourceError.invalidConfiguration("server stream URL is outside the authenticated origin")
+            }
+        }
+        if isSameOrigin {
+            guard base.path == "/" || base.path.isEmpty || url.path == base.path || url.path.hasPrefix("/" + base.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/") else {
+                throw MediaSourceError.invalidConfiguration("server stream URL is outside the authenticated origin")
+            }
         }
         guard var clean = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw MediaSourceError.decoding("invalid server stream URL") }
         let sensitive = Set(["api_key", "apikey", "x-plex-token", "access_token", "token"])
-        clean.queryItems = clean.queryItems?.filter { !sensitive.contains($0.name.lowercased()) }
+        let filtered = clean.queryItems?.filter { !sensitive.contains($0.name.lowercased()) }
+        clean.queryItems = (filtered?.isEmpty == true) ? nil : filtered
         clean.fragment = nil
         guard let result = clean.url else { throw MediaSourceError.decoding("invalid server stream URL") }
         return result
     }
-    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+    public static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
         func port(_ url: URL) -> Int? { url.port ?? (url.scheme?.lowercased() == "https" ? 443 : url.scheme?.lowercased() == "http" ? 80 : nil) }
         return ["http", "https"].contains(a.scheme?.lowercased() ?? "") && a.scheme?.lowercased() == b.scheme?.lowercased()
             && a.host?.lowercased() == b.host?.lowercased() && port(a) == port(b)

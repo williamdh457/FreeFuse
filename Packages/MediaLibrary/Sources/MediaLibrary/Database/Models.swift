@@ -87,6 +87,7 @@ public struct Movie: Codable, Sendable, Hashable, Identifiable, FetchableRecord,
     public var title: String
     public var originalTitle: String?
     public var sortTitle: String
+    public var nfoDetails: NFODetails? = nil
     public var year: Int?
     public var releaseDate: String?
     public var overview: String?
@@ -137,6 +138,7 @@ public struct Series: Codable, Sendable, Hashable, Identifiable, FetchableRecord
     public var title: String
     public var originalTitle: String?
     public var sortTitle: String
+    public var nfoDetails: NFODetails? = nil
     public var year: Int?
     public var firstAirDate: String?
     public var overview: String?
@@ -333,6 +335,7 @@ public struct SeriesGenre: Codable, Sendable, Hashable, FetchableRecord, Persist
 public struct PlaybackState: Codable, Sendable, Hashable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "playback_state"
     public var id: Int64?
+    public var profileID: Int64
     public var movieID: Int64?
     public var episodeID: Int64?
     /// File that was last played (which version).
@@ -345,13 +348,15 @@ public struct PlaybackState: Codable, Sendable, Hashable, Identifiable, Fetchabl
     public var playCount: Int
     public var lastPlayedAt: Date?
     public var updatedAt: Date
+    public var hiddenFromContinueWatching: Bool = false
 
-    public init(id: Int64? = nil, movieID: Int64? = nil, episodeID: Int64? = nil, mediaFileID: Int64? = nil,
+    public init(id: Int64? = nil, profileID: Int64 = LibraryProfile.defaultID, movieID: Int64? = nil, episodeID: Int64? = nil, mediaFileID: Int64? = nil,
                 position: Double = 0, duration: Double? = nil, isWatched: Bool = false, playCount: Int = 0,
-                lastPlayedAt: Date? = nil, updatedAt: Date = Date()) {
-        self.id = id; self.movieID = movieID; self.episodeID = episodeID; self.mediaFileID = mediaFileID
+                lastPlayedAt: Date? = nil, updatedAt: Date = Date(), hiddenFromContinueWatching: Bool = false) {
+        self.id = id; self.profileID = profileID; self.movieID = movieID; self.episodeID = episodeID; self.mediaFileID = mediaFileID
         self.position = position; self.duration = duration; self.isWatched = isWatched; self.playCount = playCount
         self.lastPlayedAt = lastPlayedAt; self.updatedAt = updatedAt
+        self.hiddenFromContinueWatching = hiddenFromContinueWatching
     }
 
     /// 0...1 when the duration is known.
@@ -367,13 +372,14 @@ public struct PlaybackState: Codable, Sendable, Hashable, Identifiable, Fetchabl
 public struct WatchlistEntry: Codable, Sendable, Hashable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "watchlist"
     public var id: Int64?
+    public var profileID: Int64
     public var movieID: Int64?
     public var seriesID: Int64?
     public var episodeID: Int64?
     public var createdAt: Date
 
-    public init(id: Int64? = nil, movieID: Int64? = nil, seriesID: Int64? = nil, episodeID: Int64? = nil, createdAt: Date = Date()) {
-        self.id = id; self.movieID = movieID; self.seriesID = seriesID; self.episodeID = episodeID; self.createdAt = createdAt
+    public init(id: Int64? = nil, profileID: Int64 = LibraryProfile.defaultID, movieID: Int64? = nil, seriesID: Int64? = nil, episodeID: Int64? = nil, createdAt: Date = Date()) {
+        self.id = id; self.profileID = profileID; self.movieID = movieID; self.seriesID = seriesID; self.episodeID = episodeID; self.createdAt = createdAt
     }
     public var item: MediaItemRef? { MediaItemRef(movieID: movieID, seriesID: seriesID, episodeID: episodeID) }
 }
@@ -410,14 +416,15 @@ public struct PersonWork: Codable, Sendable, Hashable, Identifiable {
 public struct Favorite: Codable, Sendable, Hashable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "favorite"
     public var id: Int64?
+    public var profileID: Int64
     public var movieID: Int64?
     public var seriesID: Int64?
     public var episodeID: Int64?
     public var createdAt: Date
 
-    public init(id: Int64? = nil, movieID: Int64? = nil, seriesID: Int64? = nil, episodeID: Int64? = nil,
+    public init(id: Int64? = nil, profileID: Int64 = LibraryProfile.defaultID, movieID: Int64? = nil, seriesID: Int64? = nil, episodeID: Int64? = nil,
                 createdAt: Date = Date()) {
-        self.id = id; self.movieID = movieID; self.seriesID = seriesID; self.episodeID = episodeID
+        self.id = id; self.profileID = profileID; self.movieID = movieID; self.seriesID = seriesID; self.episodeID = episodeID
         self.createdAt = createdAt
     }
 
@@ -432,13 +439,19 @@ public struct Collection: Codable, Sendable, Hashable, Identifiable, FetchableRe
     public var posterURL: String?
     /// Set for automatic TMDB collections ("belongs_to_collection").
     public var tmdbCollectionID: Int?
+    public var sortOrder: String? = nil
     public var createdAt: Date
     public var updatedAt: Date
 
     public init(id: Int64? = nil, name: String, overview: String? = nil, posterURL: String? = nil,
-                tmdbCollectionID: Int? = nil, createdAt: Date = Date(), updatedAt: Date = Date()) {
+                tmdbCollectionID: Int? = nil, sortOrder: String? = nil, createdAt: Date = Date(), updatedAt: Date = Date()) {
         self.id = id; self.name = name; self.overview = overview; self.posterURL = posterURL
-        self.tmdbCollectionID = tmdbCollectionID; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.tmdbCollectionID = tmdbCollectionID; self.sortOrder = sortOrder
+        self.createdAt = createdAt; self.updatedAt = updatedAt
+    }
+
+    public var effectiveSortOrder: CollectionSortOrder {
+        sortOrder.flatMap(CollectionSortOrder.init(rawValue:)) ?? (tmdbCollectionID != nil ? .releaseDate : .manual)
     }
 }
 
@@ -463,12 +476,13 @@ public struct CollectionItem: Codable, Sendable, Hashable, Identifiable, Fetchab
 public struct Playlist: Codable, Sendable, Hashable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "playlist"
     public var id: Int64?
+    public var profileID: Int64?
     public var name: String
     public var createdAt: Date
     public var updatedAt: Date
 
-    public init(id: Int64? = nil, name: String, createdAt: Date = Date(), updatedAt: Date = Date()) {
-        self.id = id; self.name = name; self.createdAt = createdAt; self.updatedAt = updatedAt
+    public init(id: Int64? = nil, profileID: Int64? = nil, name: String, createdAt: Date = Date(), updatedAt: Date = Date()) {
+        self.id = id; self.profileID = profileID; self.name = name; self.createdAt = createdAt; self.updatedAt = updatedAt
     }
 }
 
@@ -538,14 +552,15 @@ extension Extra {
 public struct UserRating: Codable, Sendable, Hashable, Identifiable, FetchableRecord, PersistableRecord {
     public static let databaseTableName = "user_rating"
     public var id: Int64?
+    public var profileID: Int64
     public var movieID: Int64?
     public var seriesID: Int64?
     public var episodeID: Int64?
     /// nil = cleared (tombstone).
     public var value: Double?
     public var updatedAt: Date
-    public init(id: Int64? = nil, movieID: Int64? = nil, seriesID: Int64? = nil, episodeID: Int64? = nil, value: Double?, updatedAt: Date = Date()) {
-        self.id = id; self.movieID = movieID; self.seriesID = seriesID; self.episodeID = episodeID; self.value = value; self.updatedAt = updatedAt
+    public init(id: Int64? = nil, profileID: Int64 = LibraryProfile.defaultID, movieID: Int64? = nil, seriesID: Int64? = nil, episodeID: Int64? = nil, value: Double?, updatedAt: Date = Date()) {
+        self.id = id; self.profileID = profileID; self.movieID = movieID; self.seriesID = seriesID; self.episodeID = episodeID; self.value = value; self.updatedAt = updatedAt
     }
     public var item: MediaItemRef? { MediaItemRef(movieID: movieID, seriesID: seriesID, episodeID: episodeID) }
 }

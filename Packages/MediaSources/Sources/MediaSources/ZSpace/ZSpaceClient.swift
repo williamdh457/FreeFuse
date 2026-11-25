@@ -1,7 +1,8 @@
 import Foundation
 
 /// 极空间极影视 (ZSpace) native server adapter implementing `ServerLibrary`.
-public actor ZSpaceClient: ServerLibrary {
+public actor ZSpaceClient: ServerLibrary, InvalidatableHTTPSource {
+    nonisolated func invalidateHTTPConnections() { http.retire() }
     public nonisolated let id: UUID
     public nonisolated let kind: SourceKind = .zspace
     public nonisolated let displayName: String
@@ -22,6 +23,7 @@ public actor ZSpaceClient: ServerLibrary {
     private let canonicalOrigin: String
     private let password: String?
     private let keychain: KeychainStore?
+    public nonisolated let proxyRoute: SourceProxyRoute?
     private let http: HTTPClient
     private var inFlightLogin: Task<Void, Error>?
     private var nextScanID: Int = 1
@@ -33,7 +35,8 @@ public actor ZSpaceClient: ServerLibrary {
     public init(id: UUID = UUID(), displayName: String? = nil, serverURL: URL, username: String,
                 password: String? = nil, accessToken: String? = nil, userID: String? = nil,
                 allowInsecureHTTP: Bool = false, configRevision: Int = 0,
-                keychain: KeychainStore? = nil, session: URLSession? = nil) throws {
+                keychain: KeychainStore? = nil, session: URLSession? = nil,
+                proxyRoute: SourceProxyRoute? = nil) throws {
         try NASServerValidation.validateURL(serverURL, allowInsecureHTTP: allowInsecureHTTP)
         guard let origin = NASServerValidation.canonicalOrigin(serverURL) else {
             throw MediaSourceError.invalidConfiguration("服务器地址无效")
@@ -47,7 +50,8 @@ public actor ZSpaceClient: ServerLibrary {
         self.canonicalOrigin = origin
         self.password = password
         self.keychain = keychain
-        self.http = HTTPClient(session: session)
+        self.proxyRoute = proxyRoute
+        self.http = HTTPClient(session: proxyRoute.map { URLSession(configuration: $0.sessionConfiguration()) } ?? session)
         var token = accessToken
         var uid = userID
         if token == nil, let keychain, let saved = try? keychain.session(for: id) {
@@ -362,7 +366,7 @@ public actor ZSpaceClient: ServerLibrary {
             resumePosition: item.playbackPosition > 0 ? item.playbackPosition : nil,
             linkRefresher: LinkRefresher(expires: link.expires) {
                 try await self.refreshStreamLink(for: itemCopy, version: chosenCopy)
-            }
+            }, proxyRoute: proxyRoute
         )
     }
 

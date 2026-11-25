@@ -36,9 +36,16 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
         var items: [CloudItem] = []
         var marker: String?
         var seenMarkers = Set<String>()
+        var expectedTotal: Int?
         for pageIndex in 0..<Self.maxPages {
             try Task.checkCancellation()
             let page = try await api.list(folder: folder, marker: marker)
+            if let total = page.expectedTotal {
+                guard expectedTotal == nil || expectedTotal == total else {
+                    throw MediaSourceError.decoding("云盘目录在分页期间发生变化，请重试")
+                }
+                expectedTotal = total
+            }
             items += page.items
             guard items.count <= 100_000 else { throw MediaSourceError.unsupported("云盘目录超过条目限制") }
             guard let next = page.next, !next.isEmpty else { break }
@@ -54,11 +61,17 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
             let typedID = "\(item.isFolder ? "d" : "f"):\(item.id)"
             let drive = item.extra["drive"] ?? item.extra["driveID"] ?? ""
             let identity = "\(api.provider.rawValue):\(drive):\(typedID)"
-            guard identities.insert(identity).inserted else { continue }
+            if !identities.insert(identity).inserted {
+                if expectedTotal != nil { throw MediaSourceError.decoding("云盘目录分页返回了重复项目，请重试") }
+                continue
+            }
             let name = UPnPSource.unique(UPnPSource.sanitize(item.name), &used)
             let p = SourcePath.join(dir, name)
             if item.isFolder { newFolders[p] = item } else { newFiles[p] = item }
             entries.append(SourceEntry(name: name, isDirectory: item.isFolder, size: item.size, modified: item.modified, path: p, identity: identity))
+        }
+        if let expectedTotal, entries.count != expectedTotal {
+            throw MediaSourceError.decoding("云盘目录分页返回了不完整的项目")
         }
         lock.withLock {
             // Commit only a complete listing; clear old descendants when a folder disappears/changes id.
@@ -78,15 +91,34 @@ public final class CloudDriveSource: MediaSource, @unchecked Sendable {
         let item = try await fileItem(path)
         let api = api
         let link = try Self.validatedLink(try await api.link(for: item))
-        var playable = PlayableItem(url: link.url, headers: link.headers, title: entry.name,
+        let siblings = lock.withLock { listings[SourcePath.parent(path)] } ?? []
+        var externalSubtitles: [URL] = []
+        for sub in SourcePath.sidecarSubtitles(for: entry, in: siblings).prefix(16) where (sub.size ?? 0) <= 4 << 20 {
+            if let url = try? await downloadSmall(sub) { externalSubtitles.append(url) }
+        }
+        if entry.fileExtension == "strm" {
+            let data: Data
+            if link.url.isFileURL {
+                data = try Data(contentsOf: link.url)
+            } else {
+                var req = URLRequest(url: link.url)
+                for (k, v) in link.headers { req.setValue(v, forHTTPHeaderField: k) }
+                let (downloaded, response) = try await CloudTransfer.read(req, session: session, limit: STRMParser.maxFileSize, allowCrossOrigin: api.linksRedirectCrossOrigin)
+                guard (200..<300).contains(response.statusCode) else {
+                    throw MediaSourceError.httpStatus(response.statusCode, nil)
+                }
+                data = downloaded
+            }
+            let target = try STRMParser.parse(data: data)
+            return PlayableItem(url: target.url, headers: target.headers, externalSubtitles: externalSubtitles,
+                                title: entry.name, allowsCrossOriginRedirects: true)
+        }
+        var playable = PlayableItem(url: link.url, headers: link.headers, externalSubtitles: externalSubtitles,
+                                    title: entry.name,
                                     linkRefresher: LinkRefresher(expires: link.expires) {
                                         try Self.validatedLink(try await api.refreshLink(for: item))
                                     })
         playable.allowsCrossOriginRedirects = api.linksRedirectCrossOrigin
-        let siblings = lock.withLock { listings[SourcePath.parent(path)] } ?? []
-        for sub in SourcePath.sidecarSubtitles(for: entry, in: siblings).prefix(16) where (sub.size ?? 0) <= 4 << 20 {
-            if let url = try? await downloadSmall(sub) { playable.externalSubtitles.append(url) }
-        }
         return playable
     }
 

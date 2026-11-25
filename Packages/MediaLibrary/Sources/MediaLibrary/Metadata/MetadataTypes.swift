@@ -22,18 +22,52 @@ public struct PersonCredit: Sendable, Codable, Hashable {
 }
 
 public struct CollectionInfo: Sendable, Codable, Hashable {
-    public var tmdbID: Int
+    public var tmdbID: Int?
     public var name: String
     public var posterURL: URL?
 
-    public init(tmdbID: Int, name: String, posterURL: URL? = nil) {
+    public init(tmdbID: Int? = nil, name: String, posterURL: URL? = nil) {
         self.tmdbID = tmdbID; self.name = name; self.posterURL = posterURL
+    }
+}
+
+/// Sidecar fields that have no equivalent in the normal library columns.
+public struct NFODetails: Sendable, Codable, Hashable {
+    public var mpaa: String?
+    public var studios: [String]
+    public var countries: [String]
+    public var tags: [String]
+    public var ids: [String: String]
+    public var lockData: Bool?
+
+    mutating func merge(_ other: Self) {
+        mpaa = mpaa ?? other.mpaa
+        if studios.isEmpty { studios = other.studios }
+        if countries.isEmpty { countries = other.countries }
+        if tags.isEmpty { tags = other.tags }
+        ids.merge(other.ids) { first, _ in first }
+        lockData = lockData ?? other.lockData
+    }
+
+    public init(mpaa: String? = nil, studios: [String] = [], countries: [String] = [],
+                tags: [String] = [], ids: [String: String] = [:], lockData: Bool? = nil) {
+        self.mpaa = mpaa; self.studios = studios; self.countries = countries
+        self.tags = tags; self.ids = ids; self.lockData = lockData
     }
 }
 
 public struct MovieMetadata: Sendable, Codable, Equatable {
     public var title: String?
     public var originalTitle: String?
+    public var sortTitle: String?
+    public var nfoDetails: NFODetails?
+    public var mpaa: String? { nfoDetails?.mpaa }
+    public var studios: [String] { nfoDetails?.studios ?? [] }
+    public var countries: [String] { nfoDetails?.countries ?? [] }
+    public var tags: [String] { nfoDetails?.tags ?? [] }
+    public var tvdbID: Int? { nfoDetails?.ids["tvdb"].flatMap(Int.init) }
+    public var lockData: Bool? { nfoDetails?.lockData }
+    public var bangumiID: Int? { nfoDetails?.ids["bangumi"].flatMap(Int.init) }
     public var year: Int?
     public var releaseDate: String?
     public var overview: String?
@@ -68,6 +102,11 @@ public struct MovieMetadata: Sendable, Codable, Equatable {
     public mutating func merge(_ other: MovieMetadata) {
         title = title ?? other.title
         originalTitle = originalTitle ?? other.originalTitle
+        sortTitle = sortTitle ?? other.sortTitle
+        if let details = other.nfoDetails {
+            if nfoDetails == nil { nfoDetails = details }
+            else { nfoDetails?.merge(details) }
+        }
         year = year ?? other.year
         releaseDate = releaseDate ?? other.releaseDate
         overview = overview ?? other.overview
@@ -144,6 +183,10 @@ public struct SeasonMetadata: Sendable, Codable, Equatable {
 public struct SeriesMetadata: Sendable, Codable, Equatable {
     public var title: String?
     public var originalTitle: String?
+    public var sortTitle: String?
+    public var nfoDetails: NFODetails?
+    public var lockData: Bool? { nfoDetails?.lockData }
+    public var bangumiID: Int? { nfoDetails?.ids["bangumi"].flatMap(Int.init) }
     public var year: Int?
     public var firstAirDate: String?
     public var overview: String?
@@ -177,6 +220,11 @@ public struct SeriesMetadata: Sendable, Codable, Equatable {
     public mutating func merge(_ other: SeriesMetadata) {
         title = title ?? other.title
         originalTitle = originalTitle ?? other.originalTitle
+        sortTitle = sortTitle ?? other.sortTitle
+        if let details = other.nfoDetails {
+            if nfoDetails == nil { nfoDetails = details }
+            else { nfoDetails?.merge(details) }
+        }
         year = year ?? other.year
         firstAirDate = firstAirDate ?? other.firstAirDate
         overview = overview ?? other.overview
@@ -248,6 +296,9 @@ public struct MetadataQuery: Sendable, Hashable {
     public var tmdbID: Int?
     public var imdbID: String?
     public var tvmazeID: Int?
+    public var bangumiID: Int?
+    /// Provider-local identity for an explicitly selected candidate.
+    public var providerItemID: String?
     /// Files of the work (movie versions, or every episode file).
     public var fileURLs: [URL]
     /// Movie folder, or series root folder.

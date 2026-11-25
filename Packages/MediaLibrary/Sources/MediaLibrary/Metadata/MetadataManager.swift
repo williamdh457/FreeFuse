@@ -133,10 +133,12 @@ public actor MetadataManager {
             }
             let seasons = try Int.fetchAll(db, sql: "SELECT seasonNumber FROM season WHERE seriesID = ? ORDER BY 1",
                                            arguments: [id])
-            return MetadataQuery(kind: .series, title: parsedTitle ?? series.title, year: series.year,
+            var query = MetadataQuery(kind: .series, title: parsedTitle ?? series.title, year: series.year,
                                  tmdbID: series.tmdbID, imdbID: series.imdbID, tvmazeID: series.tvmazeID,
                                  fileURLs: refs.map(\.url), folderURL: refs.first.map { Self.seriesFolder(for: $0.url) },
                                  seasonNumbers: seasons, episodeFiles: refs)
+            query.bangumiID = series.nfoDetails?.ids["bangumi"].flatMap(Int.init)
+            return query
         }
     }
 
@@ -170,7 +172,15 @@ public actor MetadataManager {
         try await database.writer.write { db in
             guard var movie = try Movie.fetchOne(db, key: id) else { throw MetadataError.itemNotFound }
             let now = Date()
-            if let title = md.title { movie.title = title; movie.sortTitle = TitleNormalizer.sortTitle(title) }
+            if let title = md.title, title != movie.title {
+                movie.title = title
+                if md.sources.contains("nfo") || md.sortTitle != nil || replaceIDs || movie.nfoDetails == nil {
+                    movie.sortTitle = TitleNormalizer.sortTitle(title)
+                }
+            }
+            movie.sortTitle = md.sortTitle ?? movie.sortTitle
+            if let details = md.nfoDetails { movie.nfoDetails = details }
+            if md.lockData == true { movie.isLocked = true }
             movie.originalTitle = md.originalTitle ?? (replaceIDs ? nil : movie.originalTitle)
             if let year = md.year { movie.year = year }
             movie.releaseDate = md.releaseDate ?? movie.releaseDate
@@ -188,7 +198,11 @@ public actor MetadataManager {
                 movie.tmdbID = movie.tmdbID ?? md.tmdbID
                 movie.imdbID = movie.imdbID ?? md.imdbID
             }
-            movie.metadataSource = md.sources.joined(separator: ",")
+            if !md.sources.isEmpty {
+                movie.metadataSource = md.sources.joined(separator: ",")
+            } else if movie.metadataSource?.isEmpty != false {
+                movie.metadataSource = "filename"
+            }
             movie.metadataUpdatedAt = now
             movie.updatedAt = now
 
@@ -215,7 +229,15 @@ public actor MetadataManager {
         try await database.writer.write { db in
             guard var series = try Series.fetchOne(db, key: id) else { throw MetadataError.itemNotFound }
             let now = Date()
-            if let title = md.title { series.title = title; series.sortTitle = TitleNormalizer.sortTitle(title) }
+            if let title = md.title, title != series.title {
+                series.title = title
+                if md.sources.contains("nfo") || md.sortTitle != nil || replaceIDs || series.nfoDetails == nil {
+                    series.sortTitle = TitleNormalizer.sortTitle(title)
+                }
+            }
+            series.sortTitle = md.sortTitle ?? series.sortTitle
+            if let details = md.nfoDetails { series.nfoDetails = details }
+            if md.lockData == true { series.isLocked = true }
             series.originalTitle = md.originalTitle ?? (replaceIDs ? nil : series.originalTitle)
             if let year = md.year { series.year = year }
             series.firstAirDate = md.firstAirDate ?? series.firstAirDate
@@ -234,7 +256,11 @@ public actor MetadataManager {
                 series.tvmazeID = series.tvmazeID ?? md.tvmazeID
                 series.imdbID = series.imdbID ?? md.imdbID
             }
-            series.metadataSource = md.sources.joined(separator: ",")
+            if !md.sources.isEmpty {
+                series.metadataSource = md.sources.joined(separator: ",")
+            } else if series.metadataSource?.isEmpty != false {
+                series.metadataSource = "filename"
+            }
             series.metadataUpdatedAt = now
             series.updatedAt = now
 
@@ -326,10 +352,17 @@ public actor MetadataManager {
     }
 
     static func addToAutomaticCollection(_ info: CollectionInfo, movieID: Int64, db: Database) throws {
-        var collection = try Collection.filter(Column("tmdbCollectionID") == info.tmdbID).fetchOne(db)
+        var collection: Collection?
+        if let tmdbID = info.tmdbID {
+            collection = try Collection.filter(Column("tmdbCollectionID") == tmdbID).fetchOne(db)
+        } else {
+            collection = try Collection.filter(Column("name") == info.name && Column("tmdbCollectionID") == nil)
+                .order(Column("id")).fetchOne(db)
+        }
         if collection == nil {
             collection = try Collection(name: info.name, posterURL: info.posterURL?.absoluteString,
-                                        tmdbCollectionID: info.tmdbID).insertAndFetch(db)
+                                        tmdbCollectionID: info.tmdbID,
+                                        sortOrder: CollectionSortOrder.releaseDate.rawValue).insertAndFetch(db)
         }
         guard let collectionID = collection?.id else { return }
         let exists = try CollectionItem.filter(Column("collectionID") == collectionID && Column("movieID") == movieID)
@@ -338,6 +371,29 @@ public actor MetadataManager {
             let position = try Int.fetchOne(db, sql: "SELECT IFNULL(MAX(position) + 1, 0) FROM collection_item WHERE collectionID = ?",
                                             arguments: [collectionID]) ?? 0
             try CollectionItem(collectionID: collectionID, movieID: movieID, position: position).insert(db)
+        }
+        guard collection?.sortOrder == CollectionSortOrder.releaseDate.rawValue else { return }
+        let orderedIDs = try Int64.fetchAll(db, sql: """
+            SELECT ci.id FROM collection_item ci
+            LEFT JOIN movie m ON m.id = ci.movieID
+            LEFT JOIN series s ON s.id = ci.seriesID
+            WHERE ci.collectionID = ?
+            ORDER BY
+              CASE WHEN COALESCE(NULLIF(TRIM(m.releaseDate), ''),
+                                 CASE WHEN m.year IS NOT NULL THEN printf('%04d-12-31', m.year) END,
+                                 NULLIF(TRIM(s.firstAirDate), ''),
+                                 CASE WHEN s.year IS NOT NULL THEN printf('%04d-12-31', s.year) END) IS NULL
+                   THEN 1 ELSE 0 END ASC,
+              COALESCE(NULLIF(TRIM(m.releaseDate), ''),
+                       CASE WHEN m.year IS NOT NULL THEN printf('%04d-12-31', m.year) END,
+                       NULLIF(TRIM(s.firstAirDate), ''),
+                       CASE WHEN s.year IS NOT NULL THEN printf('%04d-12-31', s.year) END) ASC,
+              COALESCE(m.sortTitle, s.sortTitle, '') ASC,
+              ci.id ASC
+            """, arguments: [collectionID])
+        for (index, itemID) in orderedIDs.enumerated() {
+            try db.execute(sql: "UPDATE collection_item SET position = ? WHERE id = ? AND position != ?",
+                           arguments: [index, itemID, index])
         }
     }
 

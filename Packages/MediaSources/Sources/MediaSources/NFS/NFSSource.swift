@@ -15,6 +15,7 @@ public actor NFSSource: MediaSource {
     public nonisolated let mountPoint: URL?
     public private(set) var mountedURL: URL?
     private var ownsMount = false
+    private var activeMount: Task<(URL, Bool), Error>?
 
     public init(id: UUID = UUID(), displayName: String? = nil, host: String, export: String, mountPoint: URL? = nil) {
         self.id = id
@@ -43,32 +44,61 @@ public actor NFSSource: MediaSource {
         _ = try FileManager.default.contentsOfDirectory(atPath: root.path)
     }
 
+    /// Checks whether an already-mounted NFS export is readable without triggering `NetFSMountURLSync`.
+    /// Returns `nil` when the export is not currently mounted.
+    public func probeExistingMount() -> Bool? {
+        let root: URL?
+        if let mountedURL, Self.isLiveMount(mountedURL) {
+            root = mountedURL
+        } else if let existing = Self.findExistingMount(host: host, export: export) {
+            mountedURL = existing
+            ownsMount = false
+            root = existing
+        } else {
+            mountedURL = nil
+            root = nil
+        }
+        guard let root else { return nil }
+        return (try? FileManager.default.contentsOfDirectory(atPath: root.path)) != nil
+    }
+
+    /// Lightweight pure-userspace reachability check for background polling only.
+    public func isServerReachable() async -> Bool {
+        await SMBSource.isHostReachable(host: host, port: 2049, timeout: 3)
+    }
+
     @discardableResult
     public func mount() async throws -> URL {
         if let mountedURL, Self.isLiveMount(mountedURL) { return mountedURL }
         mountedURL = nil
         if let existing = Self.findExistingMount(host: host, export: export) { mountedURL = existing; ownsMount = false; return existing }
-        if let mountPoint { try? FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true) }
-        let url = exportURL, mp = mountPoint
-        let (status, points): (Int32, [String]) = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let open = NSMutableDictionary()
-                open[kNAUIOptionKey as String] = kNAUIOptionNoUI as String
-                let opts = NSMutableDictionary()
-                opts[kNetFSSoftMountKey as String] = true
-                if mp != nil { opts[kNetFSMountAtMountDirKey as String] = true }
-                var out: Unmanaged<CFArray>?
-                let st = NetFSMountURLSync(url as CFURL, mp as CFURL?, nil, nil, open as CFMutableDictionary, opts as CFMutableDictionary, &out)
-                cont.resume(returning: (st, (out?.takeRetainedValue() as? [String]) ?? []))
+        if let activeMount { return try await activeMount.value.0 }
+        let host = self.host, export = self.export, url = exportURL, mp = mountPoint
+        let task = Task<(URL, Bool), Error> {
+            if let mp { try? FileManager.default.createDirectory(at: mp, withIntermediateDirectories: true) }
+            let (status, points): (Int32, [String]) = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let open = NSMutableDictionary()
+                    open[kNAUIOptionKey as String] = kNAUIOptionNoUI as String
+                    let opts = NSMutableDictionary()
+                    opts[kNetFSSoftMountKey as String] = true
+                    if mp != nil { opts[kNetFSMountAtMountDirKey as String] = true }
+                    var out: Unmanaged<CFArray>?
+                    let st = NetFSMountURLSync(url as CFURL, mp as CFURL?, nil, nil, open as CFMutableDictionary, opts as CFMutableDictionary, &out)
+                    cont.resume(returning: (st, (out?.takeRetainedValue() as? [String]) ?? []))
+                }
             }
+            if status == EEXIST, let existing = Self.findExistingMount(host: host, export: export) { return (existing, false) }
+            guard status == 0, let first = points.first else {
+                if status == EACCES || status == EPERM || status == EAUTH { throw MediaSourceError.authenticationFailed }
+                throw MediaSourceError.mountFailed(status)
+            }
+            return (URL(fileURLWithPath: first, isDirectory: true), true)
         }
-        if status == EEXIST, let existing = Self.findExistingMount(host: host, export: export) { mountedURL = existing; return existing }
-        guard status == 0, let first = points.first else {
-            if status == EACCES || status == EPERM || status == EAUTH { throw MediaSourceError.authenticationFailed }
-            throw MediaSourceError.mountFailed(status)
-        }
-        let root = URL(fileURLWithPath: first, isDirectory: true)
-        mountedURL = root; ownsMount = true
+        activeMount = task
+        defer { activeMount = nil }
+        let (root, owned) = try await task.value
+        mountedURL = root; ownsMount = owned
         return root
     }
 

@@ -182,6 +182,81 @@ struct CloudTests {
         #expect(page.items.isEmpty && page.next == nil)
     }
 
+    @Test("115 completes every offset page before publishing the directory")
+    func pan115CompletePagination() async throws {
+        let offsets = Locked<[Int]>([])
+        let session = CloudStub.session { request in
+            let query = try #require(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems)
+            let value = try #require(query.first { $0.name == "offset" }?.value)
+            let offset = try #require(Int(value))
+            offsets.update { $0.append(offset) }
+            #expect(request.url?.path == "/open/ufile/files")
+            #expect(query.first { $0.name == "limit" }?.value == "1150")
+            let rows: [[String: String]] = (offset..<min(offset + 1150, 2301)).map {
+                ["fid": "\($0)", "fn": "entry-\($0)", "fc": $0 == 0 ? "0" : "1"]
+            }
+            return (200, String(decoding: try JSONSerialization.data(withJSONObject: ["state": true, "count": 2301, "data": rows]), as: UTF8.self))
+        }
+        defer { session.invalidateAndCancel() }
+        let api = Pan115API(auth: auth(.pan115, session: session), session: session)
+        let source = CloudDriveSource(id: UUID(), api: api, session: session)
+        let entries = try await source.list(path: "/")
+        #expect(offsets.get() == [0, 1150, 2300])
+        #expect(entries.count == 2301)
+        #expect(entries.first { $0.name == "entry-0" }?.isDirectory == true)
+        #expect(entries.contains { $0.name == "entry-2300" })
+    }
+
+    @Test("115 rejects a changed total, overlapping pages, malformed rows and truncated results", arguments: ["changed-total", "duplicate", "malformed", "truncated"])
+    func pan115InvalidPagination(_ failure: String) async throws {
+        let session = CloudStub.session { request in
+            let query = try #require(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems)
+            if query.first(where: { $0.name == "offset" })?.value == "0" {
+                return (200, #"{"state":true,"count":2,"data":[{"fid":"a","fn":"first","fc":"1"}]}"#)
+            }
+            let json: String = switch failure {
+            case "changed-total": #"{"state":true,"count":1,"data":[]}"#
+            case "duplicate": #"{"state":true,"count":2,"data":[{"fid":"a","fn":"first","fc":"1"}]}"#
+            case "malformed": #"{"state":true,"count":2,"data":[{"fid":"b","fn":"last"}]}"#
+            default: #"{"state":true,"count":2,"data":[]}"#
+            }
+            return (200, json)
+        }
+        defer { session.invalidateAndCancel() }
+        let api = Pan115API(auth: auth(.pan115, session: session), session: session)
+        let source = CloudDriveSource(id: UUID(), api: api, session: session)
+        await #expect(throws: MediaSourceError.self) { _ = try await source.list(path: "/") }
+    }
+
+    @Test("Concurrent 115 requests share one token bucket and other providers remain independent")
+    func pan115ParallelRateLimit() async throws {
+        let limiter = CloudRateLimiter()
+        await limiter.configure(provider: .pan115, qps: 5, burst: 1)
+        let clock = ContinuousClock()
+        let start = clock.now
+        async let pan115: [ContinuousClock.Instant] = withThrowingTaskGroup(of: ContinuousClock.Instant.self) { group in
+            for _ in 0..<5 {
+                group.addTask {
+                    try await limiter.acquire(for: .pan115)
+                    return clock.now
+                }
+            }
+            var instants: [ContinuousClock.Instant] = []
+            for try await instant in group { instants.append(instant) }
+            return instants.sorted()
+        }
+        try await limiter.acquire(for: .box)
+        let independent = clock.now
+        let instants = try await pan115
+        #expect(instants.count == 5)
+        let last = try #require(instants.last)
+        #expect(independent < last)
+        #expect(start.duration(to: last) >= .milliseconds(760))
+        for (first, second) in zip(instants, instants.dropFirst()) {
+            #expect(first.duration(to: second) >= .milliseconds(160))
+        }
+    }
+
     @Test func folderRenameAndDeleteInvalidatesDescendants() async throws {
         let renamed = Locked(false), deleted = Locked(false)
         let api = TestDrive(listing: { folder, _ in

@@ -32,6 +32,7 @@ enum LibraryLinker {
             for number in parsed.episodes {
                 let episode = try findOrCreateEpisode(seriesID: seriesID, season: season, number: number,
                                                       title: parsed.episodes.count == 1 ? parsed.episodeTitle : nil,
+                                                      airDate: parsed.episodes.count == 1 ? parsed.airDate : nil,
                                                       in: db)
                 guard let episodeID = episode.id else { continue }
                 let hasPrimary = try FileLink.filter(Column("episodeID") == episodeID).fetchCount(db) > 0
@@ -148,13 +149,18 @@ enum LibraryLinker {
     }
 
     static func findOrCreateEpisode(seriesID: Int64, season: Season, number: Int, title: String?,
-                                    in db: Database) throws -> Episode {
-        if let e = try Episode.filter(Column("seriesID") == seriesID && Column("seasonNumber") == season.seasonNumber
+                                    airDate: String? = nil, in db: Database) throws -> Episode {
+        if var e = try Episode.filter(Column("seriesID") == seriesID && Column("seasonNumber") == season.seasonNumber
                                       && Column("episodeNumber") == number).fetchOne(db) {
+            if e.airDate == nil, let airDate {
+                e.airDate = airDate
+                e.updatedAt = Date()
+                try e.update(db)
+            }
             return e
         }
         return try Episode(seriesID: seriesID, seasonID: season.id!, seasonNumber: season.seasonNumber,
-                           episodeNumber: number, title: title).insertAndFetch(db)
+                           episodeNumber: number, title: title, airDate: airDate).insertAndFetch(db)
     }
 }
 

@@ -1,4 +1,28 @@
+import Darwin
 import Foundation
+
+/// Options controlling probe depth and disk IO throttling.
+public struct ProbeOptions: Sendable, Equatable {
+    public var lowImpact: Bool
+    public var probeSize: Int64?
+    public var analyzeDuration: Int64?
+    public var throttleDiskIO: Bool
+
+    public init(lowImpact: Bool = false, probeSize: Int64? = nil, analyzeDuration: Int64? = nil, throttleDiskIO: Bool = false) {
+        self.lowImpact = lowImpact
+        self.probeSize = probeSize
+        self.analyzeDuration = analyzeDuration
+        self.throttleDiskIO = throttleDiskIO
+    }
+
+    public static let standard = ProbeOptions()
+    public static let diskProtected = ProbeOptions(
+        lowImpact: true,
+        probeSize: 1_048_576,
+        analyzeDuration: 1_000_000,
+        throttleDiskIO: true
+    )
+}
 
 /// Technical information about a media file.
 public struct ProbeResult: Sendable, Equatable, Codable {
@@ -46,28 +70,136 @@ public struct FFProbeMediaProber: MediaProber {
     public static let defaultExecutablePaths = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe", "/usr/bin/ffprobe"]
 
     public let executableURL: URL
+    public let options: ProbeOptions
 
     /// Uses the first ffprobe found in `defaultExecutablePaths` unless a path is given.
-    public init(executablePath: String? = nil) {
+    public init(executablePath: String? = nil, options: ProbeOptions = .standard) {
         let path = executablePath
             ?? Self.defaultExecutablePaths.first { FileManager.default.isExecutableFile(atPath: $0) }
             ?? Self.defaultExecutablePaths[0]
         executableURL = URL(fileURLWithPath: path)
+        self.options = options
     }
 
     public func probe(url: URL) async throws -> ProbeResult {
+        try await probe(url: url, options: options)
+    }
+
+    public func probe(url: URL, options: ProbeOptions) async throws -> ProbeResult {
+        let probeArgs = Self.probeArguments(for: options)
+        if url.isFileURL {
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                if LibraryScanner.isBDMVDirectory(url) {
+                    if let mainStream = Self.largestDiscStreamFile(in: url, kind: .bdmv) {
+                        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+                            throw MediaProberError.executableNotFound(executableURL.path)
+                        }
+                        let data = try await run(
+                            arguments: ["-v", "error"] + probeArgs + ["-of", "json", "-show_format", "-show_streams", mainStream.path],
+                            throttleDiskIO: options.throttleDiskIO
+                        )
+                        var result = try Self.parse(json: data)
+                        if result.container == nil { result.container = "bdmv" }
+                        return result
+                    }
+                    return ProbeResult(container: "bdmv")
+                }
+                if LibraryScanner.isVideoTSDirectory(url) {
+                    if let mainVOB = Self.largestDiscStreamFile(in: url, kind: .videoTS) {
+                        guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+                            throw MediaProberError.executableNotFound(executableURL.path)
+                        }
+                        let data = try await run(
+                            arguments: ["-v", "error"] + probeArgs + ["-of", "json", "-show_format", "-show_streams", mainVOB.path],
+                            throttleDiskIO: options.throttleDiskIO
+                        )
+                        var result = try Self.parse(json: data)
+                        if result.container == nil { result.container = "video_ts" }
+                        return result
+                    }
+                    return ProbeResult(container: "video_ts")
+                }
+            }
+        }
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw MediaProberError.executableNotFound(executableURL.path)
         }
         let input = url.isFileURL ? url.path : url.absoluteString
-        let data = try await run(arguments: ["-v", "error", "-of", "json", "-show_format", "-show_streams", input])
+        let data = try await run(
+            arguments: ["-v", "error"] + probeArgs + ["-of", "json", "-show_format", "-show_streams", input],
+            throttleDiskIO: options.throttleDiskIO
+        )
         return try Self.parse(json: data)
     }
 
-    private func run(arguments: [String]) async throws -> Data {
+    public static func probeArguments(for options: ProbeOptions) -> [String] {
+        var args: [String] = []
+        if let probeSize = options.probeSize ?? (options.lowImpact ? 1_048_576 : nil) {
+            args += ["-probesize", String(probeSize)]
+        }
+        if let analyzeDuration = options.analyzeDuration ?? (options.lowImpact ? 1_000_000 : nil) {
+            args += ["-analyzeduration", String(analyzeDuration)]
+        }
+        return args
+    }
+
+    private enum DiscDirectoryKind { case bdmv, videoTS }
+
+    private static func largestDiscStreamFile(in dir: URL, kind: DiscDirectoryKind) -> URL? {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        switch kind {
+        case .bdmv:
+            guard let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]),
+                  let streamDir = children.first(where: {
+                      $0.lastPathComponent.lowercased() == "stream"
+                          && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                  }),
+                  let files = try? fm.contentsOfDirectory(at: streamDir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+            else { return nil }
+            return files.compactMap { url -> (URL, Int)? in
+                let ext = url.pathExtension.lowercased()
+                guard ext == "m2ts" || ext == "mts",
+                      let vals = try? url.resourceValues(forKeys: Set(keys)),
+                      vals.isRegularFile == true,
+                      let size = vals.fileSize, size > 0 else { return nil }
+                return (url, size)
+            }.max(by: { $0.1 < $1.1 })?.0
+
+        case .videoTS:
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+                return nil
+            }
+            let vobs = files.compactMap { url -> (URL, Int, Bool)? in
+                guard url.pathExtension.lowercased() == "vob",
+                      let vals = try? url.resourceValues(forKeys: Set(keys)),
+                      vals.isRegularFile == true,
+                      let size = vals.fileSize, size > 0 else { return nil }
+                let upper = url.lastPathComponent.uppercased()
+                let isTitleVOB = upper.hasPrefix("VTS_") && !upper.hasSuffix("_0.VOB") && upper != "VIDEO_TS.VOB"
+                return (url, size, isTitleVOB)
+            }
+            return vobs.filter(\.2).max(by: { $0.1 < $1.1 })?.0 ?? vobs.max(by: { $0.1 < $1.1 })?.0
+        }
+    }
+
+    private func run(arguments: [String], throttleDiskIO: Bool) async throws -> Data {
         let executableURL = executableURL
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
+                let previousPolicy: Int32
+                if throttleDiskIO {
+                    previousPolicy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD)
+                    _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE)
+                } else {
+                    previousPolicy = -1
+                }
+                defer {
+                    if throttleDiskIO, previousPolicy >= 0 {
+                        _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, previousPolicy)
+                    }
+                }
                 let process = Process()
                 process.executableURL = executableURL
                 process.arguments = arguments
@@ -81,11 +213,11 @@ public struct FFProbeMediaProber: MediaProber {
                     continuation.resume(throwing: error)
                     return
                 }
-                // Drain stderr concurrently so a chatty ffprobe cannot block on a full pipe.
+                // Drain stderr on a dedicated OS thread so heavy concurrent probing cannot starve DispatchQueue.global.
                 let errBox = DataBox()
                 let group = DispatchGroup()
                 group.enter()
-                DispatchQueue.global(qos: .utility).async {
+                Thread.detachNewThread {
                     errBox.data = err.fileHandleForReading.readDataToEndOfFile()
                     group.leave()
                 }

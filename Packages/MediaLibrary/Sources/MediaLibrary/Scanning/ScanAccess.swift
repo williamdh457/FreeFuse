@@ -23,6 +23,7 @@ public struct ScanInventory: Sendable {
 /// Implemented by the aggregate backend for remote sources; MediaLibrary never handles passwords or tokens.
 public protocol LibraryScanAccess: Sendable {
     var preCacheDetails: Bool { get }
+    var isDiskProtected: Bool { get }
     func inventory() async throws -> ScanInventory
     func probe(_ file: ScannedFile) async throws -> ProbeResult
 }
@@ -32,4 +33,7 @@ public protocol MetadataLocalizer: Sendable {
     func localize(_ query: MetadataQuery) async throws -> MetadataQuery
 }
 
-public extension LibraryScanAccess { var preCacheDetails: Bool { true } }
+public extension LibraryScanAccess {
+    var preCacheDetails: Bool { true }
+    var isDiskProtected: Bool { false }
+}

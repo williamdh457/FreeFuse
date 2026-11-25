@@ -152,19 +152,30 @@ struct Pan115API: CloudDriveAPI {
     }
 
     func list(folder: CloudItem?, marker: String?) async throws -> CloudPage {
-        let offset = Int(marker ?? "0") ?? 0
+        guard let offset = Int(marker ?? "0"), (0...100_000).contains(offset) else {
+            throw MediaSourceError.decoding("Invalid 115 page offset")
+        }
         let json = try await http.json("GET", url("https://proapi.115.com/open/ufile/files"),
                                        query: ["cid": folder?.id ?? "0", "limit": "\(Self.pageSize)", "offset": "\(offset)", "show_dir": "1", "aid": "1"])
         guard json["data"] is [[String: Any]] else { throw MediaSourceError.decoding("115 data missing") }
         let raw = J.dicts(json["data"])
         let items = raw.compactMap { e -> CloudItem? in
-            guard let id = J.string(e["fid"]), let name = J.string(e["fn"]) else { return nil }
-            let isFolder = J.string(e["fc"]) == "0"
+            guard let id = J.string(e["fid"]), !id.isEmpty,
+                  let name = J.string(e["fn"]), !name.isEmpty,
+                  let kind = J.string(e["fc"]), kind == "0" || kind == "1" else { return nil }
+            let isFolder = kind == "0"
             return CloudItem(id: id, name: name, isFolder: isFolder, size: J.number(e["fs"]), modified: J.date(e["upt"]),
                              extra: ["pickCode": J.string(e["pc"]) ?? ""])
         }
-        let total = Int(J.number(json["count"]) ?? 0)
-        return CloudPage(items: items, next: !raw.isEmpty && offset + raw.count < total ? "\(offset + raw.count)" : nil)
+        guard items.count == raw.count, let total = J.integer(json["count"]), total >= 0,
+              raw.count <= Self.pageSize, offset + raw.count <= total,
+              !raw.isEmpty || offset >= total else {
+            throw MediaSourceError.decoding("115 returned an incomplete directory page")
+        }
+        guard total <= 100_000 else { throw MediaSourceError.unsupported("115 目录超过条目限制") }
+        var page = CloudPage(items: items, next: offset + raw.count < total ? "\(offset + raw.count)" : nil)
+        page.expectedTotal = total
+        return page
     }
 
     func link(for file: CloudItem) async throws -> ResolvedLink {

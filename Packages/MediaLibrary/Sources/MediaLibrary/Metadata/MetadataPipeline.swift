@@ -21,6 +21,8 @@ public struct FilenameMetadataProvider: MetadataProvider {
 public protocol PipelineMetadata: Sendable {
     var title: String? { get }
     var year: Int? { get }
+    var lockData: Bool? { get }
+    var bangumiID: Int? { get }
     var tmdbID: Int? { get }
     var imdbID: String? { get }
     var posterURL: URL? { get set }
@@ -52,9 +54,11 @@ public struct MetadataPipeline: Sendable {
 
     /// NFO → TMDB (when `tmdb` is given) → TVmaze → file name.
     public static func standard(tmdb: TMDBCredential? = nil, language: String = "zh-CN", imageLanguage: String? = nil,
-                                http: any HTTPClient = URLSessionHTTPClient(), localizer: (any MetadataLocalizer)? = nil) -> MetadataPipeline {
+                                http: any HTTPClient = URLSessionHTTPClient(), localizer: (any MetadataLocalizer)? = nil,
+                                bangumiBaseURL: URL = BangumiProvider.defaultBaseURL) -> MetadataPipeline {
         var providers: [any MetadataProvider] = [NFOProvider(localizer: localizer)]
         if let tmdb { providers.append(TMDBProvider(credential: tmdb, language: language, imageLanguage: imageLanguage, http: http)) }
+        providers.append(BangumiProvider(baseURL: bangumiBaseURL, http: http))
         providers.append(TVmazeProvider(http: http))
         providers.append(FilenameMetadataProvider())
         return MetadataPipeline(providers: providers)
@@ -87,6 +91,7 @@ public struct MetadataPipeline: Sendable {
         var errors: [String] = []
         let localWinsEverything = preferLocalMetadata && preferLocalArtwork
         for provider in providers {
+            if local.lockData == true, provider.id != "filename" { continue }
             let combined = Self.combine(local, online, fallback, metadata: preferLocalMetadata, artwork: preferLocalArtwork)
             if combined.isComplete, localWinsEverything || online.title != nil { break }
             if provider.id == "filename", combined.title != nil { continue }
@@ -98,6 +103,7 @@ public struct MetadataPipeline: Sendable {
                 let now = Self.combine(local, online, fallback, metadata: preferLocalMetadata, artwork: preferLocalArtwork)
                 query.tmdbID = query.tmdbID ?? now.tmdbID
                 query.imdbID = query.imdbID ?? now.imdbID
+                query.bangumiID = query.bangumiID ?? now.bangumiID
                 if let series = now as? SeriesMetadata { query.tvmazeID = query.tvmazeID ?? series.tvmazeID }
                 if query.year == nil, T.self == MovieMetadata.self { query.year = now.year }
             } catch {
@@ -108,6 +114,8 @@ public struct MetadataPipeline: Sendable {
     }
 
     static func combine<T: PipelineMetadata>(_ local: T, _ online: T, _ fallback: T, metadata localFirst: Bool, artwork localArt: Bool) -> T {
+        let localFirst = localFirst || local.lockData == true
+        let localArt = localArt || local.lockData == true
         var result = localFirst ? local : online
         result.merge(localFirst ? online : local)
         result.merge(fallback)
@@ -138,8 +146,9 @@ public struct MetadataPipeline: Sendable {
         guard let provider = providers.first(where: { $0.id == candidate.provider }) else {
             throw MetadataError.providerNotFound(candidate.provider)
         }
-        let query = MetadataQuery(kind: .movie, title: candidate.title, year: candidate.year,
+        var query = MetadataQuery(kind: .movie, title: candidate.title, year: candidate.year,
                                   tmdbID: candidate.tmdbID, imdbID: candidate.imdbID, tvmazeID: candidate.tvmazeID)
+        query.providerItemID = candidate.providerID
         guard var md = try await provider.movieMetadata(for: query) else { throw MetadataError.itemNotFound }
         md.merge(MovieMetadata(title: candidate.title, year: candidate.year, overview: candidate.overview,
                                posterURL: candidate.posterURL))
@@ -150,9 +159,11 @@ public struct MetadataPipeline: Sendable {
         guard let provider = providers.first(where: { $0.id == candidate.provider }) else {
             throw MetadataError.providerNotFound(candidate.provider)
         }
-        let query = MetadataQuery(kind: .series, title: candidate.title, year: candidate.year,
+        var query = MetadataQuery(kind: .series, title: candidate.title, year: candidate.year,
                                   tmdbID: candidate.tmdbID, imdbID: candidate.imdbID, tvmazeID: candidate.tvmazeID,
                                   seasonNumbers: seasonNumbers)
+        if candidate.provider == "bangumi" { query.bangumiID = Int(candidate.providerID) }
+        query.providerItemID = candidate.providerID
         guard var md = try await provider.seriesMetadata(for: query) else { throw MetadataError.itemNotFound }
         md.merge(SeriesMetadata(title: candidate.title, year: candidate.year, overview: candidate.overview,
                                 posterURL: candidate.posterURL))

@@ -19,6 +19,7 @@ public protocol ServerChangeNotifying: Sendable {
 
 extension PlexSource: ServerChangeNotifying {
     public func changeNotifications() async throws -> AsyncThrowingStream<ServerChange, Error> {
+        try ensureActiveHTTPConnection()
         guard let token else { throw MediaSourceError.invalidConfiguration("Plex token missing") }
         var c = URLComponents(url: serverURL, resolvingAgainstBaseURL: false)!
         c.scheme = c.scheme == "https" ? "wss" : "ws"
@@ -28,7 +29,12 @@ extension PlexSource: ServerChangeNotifying {
         var req = URLRequest(url: c.url!)
         // Token in a header, never in the URL.
         for (k, v) in client.headers(token: token) { req.setValue(v, forHTTPHeaderField: k) }
-        let task = URLSession.shared.webSocketTask(with: req)
+        guard let url = req.url, proxyRoute == nil || ProxyConfiguration.allowsTarget(url) else {
+            throw MediaSourceError.invalidConfiguration("此 WebSocket 地址不支持代理")
+        }
+        let config = proxyRoute?.sessionConfiguration() ?? .ephemeral
+        let session = URLSession(configuration: config, delegate: NotificationRedirectPolicy(), delegateQueue: nil)
+        let task = session.webSocketTask(with: req)
         task.maximumMessageSize = 4 << 20
         task.resume()
         return AsyncThrowingStream { continuation in
@@ -48,7 +54,11 @@ extension PlexSource: ServerChangeNotifying {
                     continuation.finish()
                 } catch { continuation.finish(throwing: error) }
             }
-            continuation.onTermination = { _ in reader.cancel(); task.cancel(with: .goingAway, reason: nil) }
+            continuation.onTermination = { _ in
+                reader.cancel()
+                task.cancel(with: .goingAway, reason: nil)
+                session.finishTasksAndInvalidate()
+            }
         }
     }
 }

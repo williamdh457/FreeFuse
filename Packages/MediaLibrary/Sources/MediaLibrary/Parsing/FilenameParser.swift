@@ -26,17 +26,19 @@ public struct ParsedMedia: Sendable, Equatable, Codable {
     public var ownerIsSeries: Bool
     /// Secondary title, e.g. the English half of "霸王别姬 Farewell My Concubine".
     public var alternateTitle: String?
+    /// Episode air date in ISO `YYYY-MM-DD` format when parsed from date-based naming.
+    public var airDate: String?
 
     public init(kind: MediaKind, title: String, year: Int? = nil, season: Int? = nil, episode: Int? = nil,
                 episodeEnd: Int? = nil, episodeTitle: String? = nil, versionLabel: String? = nil,
                 edition: String? = nil, resolution: String? = nil, tmdbID: Int? = nil, imdbID: String? = nil,
                 extraKind: ExtraKind? = nil, ownerTitle: String? = nil, ownerYear: Int? = nil,
-                ownerIsSeries: Bool = false, alternateTitle: String? = nil) {
+                ownerIsSeries: Bool = false, alternateTitle: String? = nil, airDate: String? = nil) {
         self.kind = kind; self.title = title; self.year = year; self.season = season; self.episode = episode
         self.episodeEnd = episodeEnd; self.episodeTitle = episodeTitle; self.versionLabel = versionLabel
         self.edition = edition; self.resolution = resolution; self.tmdbID = tmdbID; self.imdbID = imdbID
         self.extraKind = extraKind; self.ownerTitle = ownerTitle; self.ownerYear = ownerYear
-        self.ownerIsSeries = ownerIsSeries; self.alternateTitle = alternateTitle
+        self.ownerIsSeries = ownerIsSeries; self.alternateTitle = alternateTitle; self.airDate = airDate
     }
 
     /// All episode numbers covered by the file.
@@ -52,11 +54,19 @@ public struct ParsedMedia: Sendable, Equatable, Codable {
 public enum FilenameParser {
     public static let videoExtensions: Set<String> = [
         "mkv", "mp4", "m4v", "mov", "avi", "wmv", "ts", "m2ts", "mts", "mpg", "mpeg", "webm",
-        "flv", "iso", "rmvb", "rm", "vob", "ogv", "3gp", "divx", "asf",
+        "flv", "iso", "rmvb", "rm", "vob", "ogv", "3gp", "divx", "asf", "strm",
     ]
 
     public static func isVideoFile(_ name: String) -> Bool {
         videoExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    static func isDiscNumberFolder(_ name: String) -> Bool {
+        P.discFolder.contains(name.trimmed)
+    }
+
+    static func isGenericName(_ name: String) -> Bool {
+        P.genericName.contains(name.trimmed)
     }
 
     public static func parse(url: URL) -> ParsedMedia { parse(path: url.path) }
@@ -96,9 +106,11 @@ public enum FilenameParser {
         }
 
         // 2. Episodes.
-        let stripped = stripTags(stem)
+        let (stripped, hadLeadingGroup) = stripTagsWithInfo(stem)
         let dirSeason = dirs.last.flatMap(seasonFolderInfo)
-        if var ep = parseEpisode(stem: stripped, inSeasonFolder: dirSeason != nil) {
+        if var ep = parseEpisode(stem: stripped, rawStem: stem, dirs: dirs,
+                                 inSeasonFolder: dirSeason != nil, hadLeadingGroup: hadLeadingGroup,
+                                 dirSeason: dirSeason) {
             var seriesTitle: String?
             var seriesYear: Int?
             if let dirSeason {
@@ -114,14 +126,21 @@ public enum FilenameParser {
             if seriesTitle?.isEmpty ?? true, let parent = dirs.last {
                 (seriesTitle, seriesYear) = cleanTitle(stripTags(parent))
             }
+            if seriesYear == nil, let parent = dirs.last, let title = seriesTitle, !title.isEmpty {
+                let folder = cleanTitle(stripTags(parent))
+                if folder.year != nil,
+                   TitleNormalizer.matchKey(title: folder.title, year: nil) == TitleNormalizer.matchKey(title: title, year: nil) {
+                    seriesYear = folder.year
+                }
+            }
             if ep.season == nil { ep.season = dirSeason?.season ?? 1 }
-            let episodeTitle = cleanTitle(ep.suffix).title
+            let episodeTitle = cleanEpisodeTitle(ep.suffix)
             return ParsedMedia(
                 kind: .episode, title: seriesTitle ?? "", year: seriesYear, season: ep.season,
                 episode: ep.episode, episodeEnd: ep.episodeEnd,
                 episodeTitle: episodeTitle.isEmpty ? nil : episodeTitle,
                 versionLabel: edition ?? resolution, edition: edition, resolution: resolution,
-                tmdbID: tmdbID, imdbID: imdbID)
+                tmdbID: tmdbID, imdbID: imdbID, airDate: ep.airDate)
         }
 
         // 3. Movies.
@@ -140,9 +159,16 @@ public enum FilenameParser {
         // Generic or empty file names: use the folder.
         let parent = dirs.last.map(stripTags)
         if let parent, title.isEmpty || P.genericName.contains(title) || P.genericName.contains(stem) {
-            let folder = cleanTitle(parent)
-            (title, alternate) = splitBilingual(folder.title)
-            year = year ?? folder.year
+            if P.discFolder.contains(parent.trimmed), dirs.count >= 2 {
+                let outer = cleanTitle(stripTags(dirs[dirs.count - 2]))
+                (title, alternate) = splitBilingual(outer.title)
+                year = year ?? outer.year
+                if versionLabel == nil { versionLabel = parent.trimmed }
+            } else {
+                let folder = cleanTitle(parent)
+                (title, alternate) = splitBilingual(folder.title)
+                year = year ?? folder.year
+            }
         } else if year == nil, let parent {
             // "The Matrix (1999)/The Matrix.mkv" → borrow the folder's year.
             let folder = cleanTitle(parent)
@@ -223,19 +249,25 @@ public enum FilenameParser {
         var season: Int?
         var episode: Int
         var episodeEnd: Int?
+        var airDate: String?
         var prefix: String
         var suffix: String
     }
 
     static func parseEpisode(stem: String, inSeasonFolder: Bool) -> EpisodeMatch? {
-        func make(_ m: Rx.Match, season: Int?, episode: Int?, rangeText: String?) -> EpisodeMatch? {
+        parseEpisode(stem: stem, rawStem: stem, dirs: [], inSeasonFolder: inSeasonFolder, hadLeadingGroup: false, dirSeason: nil)
+    }
+
+    static func parseEpisode(stem: String, rawStem: String, dirs: [String],
+                             inSeasonFolder: Bool, hadLeadingGroup: Bool, dirSeason: SeasonFolder?) -> EpisodeMatch? {
+        func make(_ m: Rx.Match, season: Int?, episode: Int?, rangeText: String?, airDate: String? = nil) -> EpisodeMatch? {
             guard let episode else { return nil }
             var end: Int?
             if let rangeText {
                 let numbers = P.digits.matches(in: rangeText).compactMap { $0.group(0).flatMap { Int($0) } }
                 if let last = numbers.last, last > episode, last - episode < 100 { end = last }
             }
-            return EpisodeMatch(season: season, episode: episode, episodeEnd: end,
+            return EpisodeMatch(season: season, episode: episode, episodeEnd: end, airDate: airDate,
                                 prefix: String(stem[..<m.range.lowerBound]),
                                 suffix: String(stem[m.range.upperBound...]))
         }
@@ -275,15 +307,123 @@ public enum FilenameParser {
             }
             return match
         }
-        guard inSeasonFolder else { return nil }
-        // Inside "Season 01": "02.mkv", "02 - Title.mkv", "[Group] Show - 02 [1080p].mkv"
-        if let m = P.leadingNumber.firstMatch(in: stem), let n = m.group(1).flatMap({ Int($0) }), !(1900...2100).contains(n) {
-            return make(m, season: nil, episode: n, rangeText: nil)
+        // Air-date naming: Show.2024-03-15.1080p.mkv, The.Daily.Show.2024.03.16.720p.mkv
+        if let m = P.airDate.firstMatch(in: stem),
+           let y = m.group(1).flatMap({ Int($0) }),
+           let mo = m.group(3).flatMap({ Int($0) }),
+           let d = m.group(4).flatMap({ Int($0) }),
+           isValidCalendarDate(year: y, month: mo, day: d) {
+            let withoutDate = stem.replacingCharacters(in: m.range, with: " ")
+            let hasOtherYear = P.bracketYear.firstMatch(in: withoutDate) != nil
+            let hasMovieAncestor = !inSeasonFolder
+                && dirs.contains(where: { P.movieRootFolders.contains($0.lowercased()) })
+                && !dirs.contains(where: { P.tvRootFolders.contains($0.lowercased()) })
+            let prefix = String(stem[..<m.range.lowerBound])
+            let hasPrefixTitle = !cleanTitle(prefix).title.isEmpty
+            let validParent = dirs.last.map {
+                let low = $0.lowercased()
+                return !P.movieRootFolders.contains(low) && !P.genericRootFolders.contains(low)
+            } ?? false
+            if !hasOtherYear && !hasMovieAncestor && (hasPrefixTitle || validParent) {
+                let iso = String(format: "%04d-%02d-%02d", y, mo, d)
+                return make(m, season: dirSeason?.season ?? y, episode: mo * 100 + d, rangeText: nil, airDate: iso)
+            }
         }
-        if let m = P.dashNumber.firstMatch(in: stem), let n = m.group(1).flatMap({ Int($0) }), !(1900...2100).contains(n) {
+        let hasResolutionTag = P.resolution.firstMatch(in: rawStem) != nil
+        let hasTVAncestor = dirs.contains(where: { P.tvRootFolders.contains($0.lowercased()) })
+        let hasMovieAncestor = !inSeasonFolder
+            && dirs.contains(where: { P.movieRootFolders.contains($0.lowercased()) })
+            && !hasTVAncestor
+        let hasSquareBracketTag = rawStem.contains("[") || rawStem.contains("【")
+        // Dash-separated episode number (inside or outside Season folders):
+        // "[SubsPlease] Sousou no Frieren - 28 (1080p) [ABCDEF12].mkv", "Show Name - 01.mkv", "Detective Conan - 1120.mkv"
+        for m in P.dashNumber.matches(in: stem) {
+            guard let rawDigits = m.group(1), let n = Int(rawDigits), !(1900...2099).contains(n) else { continue }
+            let prefix = String(stem[..<m.range.lowerBound])
+            if P.badNumberPrefix.contains(prefix.trimmed) { continue }
+            if !inSeasonFolder && cleanTitle(prefix).title.isEmpty { continue }
+            if P.resolutionNumbers.contains(n) && !(inSeasonFolder || hasResolutionTag) { continue }
+            if !inSeasonFolder && !hadLeadingGroup && rawDigits.count < 2 { continue }
+            return make(m, season: nil, episode: n, rangeText: m.group(2))
+        }
+        // Bracketed episode number: "[SubGroup][Show Name][01]", "[Sub] Show [12]"
+        for m in P.bracketEpisode.matches(in: stem) {
+            guard let rawDigits = m.group(1), let n = Int(rawDigits), !(1900...2099).contains(n) else { continue }
+            if P.resolutionNumbers.contains(n) && !(inSeasonFolder || hasResolutionTag) { continue }
+            let prefix = String(stem[..<m.range.lowerBound])
+            if !inSeasonFolder {
+                if cleanTitle(prefix).title.isEmpty {
+                    let validParent = dirs.last.map {
+                        let low = $0.lowercased()
+                        return !P.movieRootFolders.contains(low) && !P.genericRootFolders.contains(low)
+                    } ?? false
+                    guard hadLeadingGroup && P.bracketYear.firstMatch(in: stem) == nil && validParent else { continue }
+                }
+                if !hadLeadingGroup && rawDigits.count < 2 { continue }
+            }
+            return make(m, season: nil, episode: n, rangeText: m.group(2))
+        }
+        // Flat directory 3-4 digit absolute episode number: "One Piece 1085.mkv", "Naruto 220 [1080p].mkv"
+        for m in P.absoluteTrailingNumber.matches(in: stem) {
+            guard let rawDigits = m.group(1), let n = Int(rawDigits), n >= 100, !(1900...2099).contains(n) else { continue }
+            if P.resolutionNumbers.contains(n) && !inSeasonFolder { continue }
+            if hasMovieAncestor { continue }
+            let prefix = String(stem[..<m.range.lowerBound])
+            let suffix = String(stem[m.range.upperBound...])
+            let hasVersionSuffix = m.group(2) != nil
+            if P.badNumberPrefix.contains(prefix.trimmed) { continue }
+            let prefixTitle = cleanTitle(prefix).title
+            if prefixTitle.isEmpty { continue }
+            let suffixWithoutYear = P.bracketYear.replacing(in: suffix, with: " ")
+            if !cleanEpisodeTitle(suffixWithoutYear).isEmpty { continue }
+            let hasBracketYear = P.bracketYear.firstMatch(in: stem) != nil
+            let stemWithoutBracketYear = P.bracketYear.replacing(in: stem, with: " ")
+            let hasBareYear = P.yearToken.firstMatch(in: stemWithoutBracketYear) != nil
+            let strongEpisodeContext = inSeasonFolder || hasTVAncestor || hadLeadingGroup
+            if hasBareYear && !strongEpisodeContext { continue }
+            if hasBracketYear && !strongEpisodeContext {
+                guard n >= 1000 && (hasSquareBracketTag || hasVersionSuffix) else { continue }
+            }
+            if n < 1000 && !strongEpisodeContext && !hasSquareBracketTag && !hasVersionSuffix { continue }
+            if !strongEpisodeContext, let parent = dirs.last, P.bracketYear.firstMatch(in: parent) != nil {
+                let parentTitle = cleanTitle(stripTags(parent)).title
+                let stemTitle = cleanTitle(stem).title
+                if !parentTitle.isEmpty {
+                    let parentKey = TitleNormalizer.matchKey(title: parentTitle, year: nil)
+                    if parentKey == TitleNormalizer.matchKey(title: stemTitle, year: nil)
+                        || (n < 1000 && parentKey == TitleNormalizer.matchKey(title: prefixTitle, year: nil)) {
+                        continue
+                    }
+                }
+            }
+            return EpisodeMatch(season: nil, episode: n, episodeEnd: nil, airDate: nil, prefix: prefix, suffix: "")
+        }
+        let validTVShowParent = hasTVAncestor && !hasMovieAncestor && (dirs.last.map {
+            let low = $0.lowercased()
+            return !P.tvRootFolders.contains(low) && !P.movieRootFolders.contains(low) && !P.genericRootFolders.contains(low)
+        } ?? false)
+        guard inSeasonFolder || validTVShowParent else { return nil }
+        // Inside "Season 01" or "TV/Show Name/01.mkv": "02.mkv", "02 - Title.mkv", "1085.mkv"
+        if let m = P.leadingNumber.firstMatch(in: stem), let n = m.group(1).flatMap({ Int($0) }), !(1900...2099).contains(n) {
+            if !inSeasonFolder && P.resolutionNumbers.contains(n) { return nil }
+            if !inSeasonFolder, let parent = dirs.last {
+                let parentTitle = cleanTitle(stripTags(parent)).title
+                let stemTitle = cleanTitle(stem).title
+                if !parentTitle.isEmpty,
+                   TitleNormalizer.matchKey(title: parentTitle, year: nil) == TitleNormalizer.matchKey(title: stemTitle, year: nil) {
+                    return nil
+                }
+            }
             return make(m, season: nil, episode: n, rangeText: nil)
         }
         return nil
+    }
+
+    private static func isValidCalendarDate(year: Int, month: Int, day: Int) -> Bool {
+        guard (1...12).contains(month), day >= 1 else { return false }
+        let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        let daysInMonth = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+        return day <= daysInMonth
     }
 
     struct SeasonFolder {
@@ -313,10 +453,120 @@ public enum FilenameParser {
 
     /// Removes ID tags, Plex edition tags and leading release-group brackets.
     static func stripTags(_ s: String) -> String {
+        stripTagsWithInfo(s).text
+    }
+
+    static func stripTagsWithInfo(_ s: String) -> (text: String, hadLeadingGroup: Bool) {
         var out = P.idTags.replacing(in: s, with: " ")
         out = P.plexEditionTag.replacing(in: out, with: " ")
-        out = P.leadingGroup.replacing(in: out)
-        return out.collapsingWhitespace
+
+        // Strip inline/trailing pure metadata/tech/CRC32 brackets while preserving years and episode numbers.
+        let bracketMatches = P.anyBracketTag.matches(in: out)
+        for m in bracketMatches.reversed() {
+            guard let full = m.group(0), full.count >= 2 else { continue }
+            let inner = String(full.dropFirst().dropLast())
+            if isBracketMetadataTag(inner) {
+                out.replaceSubrange(m.range, with: " ")
+            }
+        }
+
+        var hadLeadingGroup = false
+        out = out.collapsingWhitespace
+
+        // Strip leading pure metadata brackets first (e.g. 【高清】, 【4月新番】, (BD)).
+        while let m = P.leadingAnyBracket.firstMatch(in: out), let full = m.group(0) {
+            let inner = String(full.trimmed.dropFirst().dropLast())
+            if isBracketMetadataTag(inner) {
+                let after = String(out[m.range.upperBound...]).collapsingWhitespace
+                if after.isEmpty { break }
+                out = after
+                hadLeadingGroup = true
+            } else {
+                break
+            }
+        }
+
+        // Strip leading release-group bracket [SubGroup] / 【字幕组】 when followed by actual content.
+        if let first = P.leadingSquareBracket.firstMatch(in: out) {
+            let rest = String(out[first.range.upperBound...]).collapsingWhitespace
+            if !rest.isEmpty,
+               !P.onlyBracketYear.contains(rest),
+               !P.onlyEpisodeBracket.contains(rest),
+               !P.startsWithEpisodeMarker.contains(rest) {
+                out = rest
+                hadLeadingGroup = true
+                while true {
+                    var joinedByConnector = false
+                    var candidate = out
+                    if let conn = P.leadingGroupConnector.firstMatch(in: out) {
+                        let afterConn = String(out[conn.range.upperBound...]).collapsingWhitespace
+                        if P.leadingSquareBracket.firstMatch(in: afterConn) != nil {
+                            joinedByConnector = true
+                            candidate = afterConn
+                        }
+                    }
+                    guard let next = P.leadingSquareBracket.firstMatch(in: candidate), let full = next.group(0) else {
+                        break
+                    }
+                    let inner = String(full.trimmed.dropFirst().dropLast()).trimmed
+                    let after = String(candidate[next.range.upperBound...]).collapsingWhitespace
+                    if isBracketMetadataTag(inner) {
+                        if after.isEmpty { break }
+                        out = after
+                        continue
+                    }
+                    let isPureEpisodeLike = P.pureEpisodeBracketInner.contains(inner)
+                    let isYearBracket = P.pureYearInner.contains(inner)
+                    if joinedByConnector {
+                        if !isPureEpisodeLike && !isYearBracket && !after.isEmpty
+                            && !P.onlyBracketYear.contains(after)
+                            && !P.onlyEpisodeBracket.contains(after)
+                            && !P.startsWithEpisodeMarker.contains(after) {
+                            out = after
+                            continue
+                        }
+                        break
+                    }
+                    let followedByBareText = !after.isEmpty
+                        && !after.hasPrefix("[") && !after.hasPrefix("【") && !after.hasPrefix("(")
+                        && !P.onlyBracketYear.contains(after)
+                        && !P.startsWithEpisodeMarker.contains(after)
+                    if !isPureEpisodeLike && !isYearBracket && followedByBareText {
+                        out = after
+                        continue
+                    }
+                    break
+                }
+            }
+        }
+        return (out.collapsingWhitespace, hadLeadingGroup)
+    }
+
+    private static func isBracketMetadataTag(_ content: String) -> Bool {
+        let trimmed = content.trimmed
+        if trimmed.isEmpty { return true }
+        if P.crc32Hex.contains(trimmed) && P.hasHexLetter.contains(trimmed) { return true }
+        if P.cjkAnimeTag.contains(trimmed) { return true }
+        if P.pureYearInner.contains(trimmed) || P.pureEpisodeBracketInner.contains(trimmed) { return false }
+        let tokens = trimmed.split(whereSeparator: { " _|/,+".contains($0) || $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else { return true }
+        return tokens.allSatisfy(isBracketJunkToken)
+    }
+
+    private static func isBracketJunkToken(_ token: String) -> Bool {
+        let t = token.trimmingCharacters(in: CharacterSet(charactersIn: "()[]{}-"))
+        if t.isEmpty { return false }
+        if Int(t) != nil { return false }
+        if isJunkToken(t) { return true }
+        if P.cjkAnimeTag.contains(t) { return true }
+        if P.extraBracketJunkWords.contains(t.lowercased()) { return true }
+        if t.contains(".") {
+            let parts = t.split(separator: ".").map(String.init)
+            if parts.count > 1, parts.allSatisfy({ isJunkToken($0) || P.extraBracketJunkWords.contains($0.lowercased()) }) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Turns "The.Matrix.1999.1080p.BluRay.x264-GRP" into ("The Matrix", 1999).
@@ -357,6 +607,10 @@ public enum FilenameParser {
 
     private static func finishTitle(_ s: String) -> String {
         var out = s.replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "[", with: " ")
+            .replacingOccurrences(of: "]", with: " ")
+            .replacingOccurrences(of: "【", with: " ")
+            .replacingOccurrences(of: "】", with: " ")
         if !out.contains(" ") || P.sceneDots.contains(out) { out = out.replacingOccurrences(of: ".", with: " ") }
         out = out.collapsingWhitespace
         // Drop junk tail ("Title 1080p") and dangling separators.
@@ -366,6 +620,22 @@ public enum FilenameParser {
         }
         out = out.trimmingCharacters(in: CharacterSet(charactersIn: " -–—_.,:;([{|~"))
         return out
+    }
+
+    static func cleanEpisodeTitle(_ raw: String) -> String {
+        var s = stripTags(raw)
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "[", with: " ")
+            .replacingOccurrences(of: "]", with: " ")
+            .replacingOccurrences(of: "【", with: " ")
+            .replacingOccurrences(of: "】", with: " ")
+        if !s.contains(" ") || P.sceneDots.contains(s) { s = s.replacingOccurrences(of: ".", with: " ") }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: " -–—_.,:;([{|~")).collapsingWhitespace
+        guard !s.isEmpty else { return "" }
+        let tokens = s.split(separator: " ").map(String.init)
+        let firstJunk = tokens.firstIndex(where: { isJunkToken($0) || P.extraBracketJunkWords.contains($0.lowercased()) }) ?? tokens.count
+        let kept = tokens[..<firstJunk].joined(separator: " ")
+        return kept.trimmingCharacters(in: CharacterSet(charactersIn: " -–—_.,:;([{|~")).collapsingWhitespace
     }
 
     static func isJunkToken(_ token: String) -> Bool {
@@ -444,11 +714,28 @@ private enum P {
     static let plexEditionTag = Rx(#"\{\s*edition\s*[-=]\s*[^}]*\}"#)
     static let plexEdition = Rx(#"\{\s*edition\s*[-=]\s*([^}]+?)\s*\}"#)
     static let leadingGroup = Rx(#"^\s*(?:\[[^\]]*\]|【[^】]*】)\s*"#)
+    static let leadingAnyBracket = Rx(#"^\s*(?:\[[^\]]*\]|【[^】]*】|\([^)]*\))\s*"#)
+    static let leadingSquareBracket = Rx(#"^\s*(?:\[[^\]]*\]|【[^】]*】)\s*"#)
+    static let leadingGroupConnector = Rx(#"^\s*[&+/×＆＋／,、]\s*"#)
+    static let anyBracketTag = Rx(#"(\[[^\]]*\]|【[^】]*】|\([^)]*\))"#)
+    static let onlyBracketYear = Rx(#"^\s*[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]\s*$"#)
+    static let onlyEpisodeBracket = Rx(#"^\s*[\[【]\s*\d{1,4}(?:v\d)?(?:[-~～]\d{1,4})?\s*[\]】]\s*$"#)
+    static let pureYearInner = Rx(#"^(?:19|20)\d{2}$"#)
+    static let pureEpisodeBracketInner = Rx(#"^\d{1,4}(?:v\d)?(?:[-~～]\d{1,4})?$"#)
+    static let startsWithEpisodeMarker = Rx(#"^\s*(?:[-–—~]|s\d{1,4}[ ._-]?e\d{1,4}|\d{1,2}x\d{2,3}|(?:episode|ep|e)[ ._-]?\d{1,4}(?![a-z0-9])|第\s*"# + cnNumber + #"\s*[集话話回期季]|\d{1,4}(?:v\d)?(?:[-~～]\d{1,4})?\s*$)"#)
+    static let crc32Hex = Rx(#"^[0-9a-f]{8}$"#)
+    static let hasHexLetter = Rx(#"[a-f]"#)
+    static let cjkAnimeTag = Rx(#"^(?:\d{1,2}月新番|\d{4}年\d{1,2}月(?:新番)?|新番|完结|连载|全\d+[集话話期]?|简日内嵌|繁日内嵌|简繁内嵌|简日双语|繁日双语|简日外挂|繁日外挂|简日|繁日|内嵌|内封|外挂|无修|无删减|字幕组|压制)$"#)
+    static let extraBracketJunkWords: Set<String> = [
+        "baha", "bilibili", "ani", "vcb-studio", "ma10p", "raw", "sc", "tc", "jp", "jpn",
+        "sub", "ova", "sp", "ass", "srt", "ssa", "mkv", "mp4", "v2", "v3", "end",
+    ]
     static let resolution = Rx(#"(?<![a-z0-9])(4320p|2160p|1440p|1080p|1080i|720p|576p|480p|4k|uhd|8k)(?![a-z0-9])"#)
     static let edition = Rx(#"(?<![a-z])(director'?s[ ._-]?cut|extended(?:[ ._-](?:edition|cut|version))?|theatrical(?:[ ._-](?:edition|cut|version))?|unrated|uncut|remastered|imax(?:[ ._-]edition)?|criterion(?:[ ._-]collection)?|final[ ._-]cut|special[ ._-]edition|ultimate[ ._-]edition|导演剪辑版|加长版)(?![a-z])"#)
     /// "Title (Year) - Label" (Plex / Jellyfin multi-version naming).
     static let versionSuffix = Rx(#"^(.*?(?:\(\s*\d{4}\s*\)|\[\s*\d{4}\s*\]))\s*-\s+(\S.*)$"#)
     static let bracketYear = Rx(#"[(\[]\s*((?:19|20)\d{2})\s*[)\]]"#)
+    static let yearToken = Rx(#"(?<![a-z0-9])((?:19|20)\d{2})(?![0-9])"#)
     static let dotNotBeforeSpace = Rx(#"\.(?! )"#)
     static let sceneDots = Rx(#"^[^ ]+\.[^ ]+"#)
     static let digits = Rx(#"\d+"#)
@@ -461,8 +748,17 @@ private enum P {
     static let cnEpisode = Rx(#"第\s*("# + cnNumber + #")\s*(?:[-~～至到]\s*("# + cnNumber + #")\s*)?[集话話回期]"#)
     static let epOnly = Rx(#"(?<![a-z0-9])(?:episode[ ._-]?|ep[ ._-]?|e)(\d{1,4})((?:[ ._]*-[ ._]*(?:ep|e)?\d{1,4}(?![0-9pi]))?)(?![0-9pi])"#)
     static let seasonOnly = Rx(#"(?<![a-z0-9])(?:s|season[ ._-]?)(\d{1,2})(?![0-9])"#)
-    static let leadingNumber = Rx(#"^\s*(\d{1,3})(?![0-9])(?:\s*[-._ ]|$)"#)
-    static let dashNumber = Rx(#"\s-\s(\d{1,3})(?:v\d)?(?=\s|$|\[|\()"#)
+    static let airDate = Rx(#"(?<![0-9])((?:19|20)\d{2})([-._])(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])(?![0-9])"#)
+    static let leadingNumber = Rx(#"^\s*(\d{1,4})(?:v\d)?(?![0-9])(?:\s*[-._ ]|$)"#)
+    static let dashNumber = Rx(#"\s-\s(\d{1,4})(?:v\d)?((?:[-~～]\d{1,4})?)(?=\s|$|\[|\()"#)
+    static let bracketEpisode = Rx(#"[\[【](\d{1,4})(?:v\d)?(?:[-~～](\d{1,4}))?[\]】]"#)
+    static let absoluteTrailingNumber = Rx(#"(?<![a-z0-9.#-])(\d{3,4})(v\d)?(?=$|\s|\[|\()"#)
+    static let badNumberPrefix = Rx(#"(?:^|[\s.])(?:h|x|part|pt|vol|volume|disc|disk|cd|book|chapter|no|track|apollo|area|route|room|floor|level|page|step)$"#)
+    static let resolutionNumbers: Set<Int> = [360, 480, 576, 720, 1080, 1440, 2160, 4320]
+    static let movieRootFolders: Set<String> = ["movies", "movie", "films", "film", "电影"]
+    static let tvRootFolders: Set<String> = ["tv", "shows", "tv shows", "series", "anime", "剧集", "电视剧", "综艺", "番剧", "动漫"]
+    static let genericRootFolders: Set<String> = ["downloads", "下载", "media", "video", "videos"]
+    static let discFolder = Rx(#"^(?:disc|disk|cd|bd|dvd)[ ._-]*(\d{1,2}|[ivx]+)$|^(?:第[一二三四五六七八九十\d]+[碟盘卷])$"#)
 
     // Season folders
     static let specialsFolder = Rx(#"^(?:specials?|special episodes|sp|特别篇|特別篇|番外)$"#)

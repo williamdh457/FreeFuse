@@ -10,9 +10,10 @@ let package = Package(
     targets: [
         // System libcurl (FTP/FTPS); ships with macOS, nothing downloaded.
         .systemLibrary(name: "CCurl", path: "Sources/CCurl"),
+        .systemLibrary(name: "CLibSSH2", pkgConfig: "libssh2", providers: [.brew(["libssh2"])]),
         .target(
             name: "MediaSources",
-            dependencies: ["CCurl"],
+            dependencies: ["CCurl", "CLibSSH2"],
             linkerSettings: [
                 .linkedFramework("NetFS"),
                 .linkedFramework("Security"),

@@ -3,6 +3,7 @@ import GRDB
 
 /// SQL behind `LibraryStore`. All functions run inside a read.
 enum Queries {
+    private static let profile = LibraryStore.activeProfileSQL
     static func availableMovie(_ scope: SourceScope = .all, requireOnline: Bool? = nil) -> String {
         """
         EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID
@@ -49,8 +50,8 @@ enum Queries {
         }
         switch filter.watched {
         case .all: break
-        case .watched: clauses.append("IFNULL((SELECT isWatched FROM playback_state WHERE movieID = m.id), 0) = 1")
-        case .unwatched: clauses.append("IFNULL((SELECT isWatched FROM playback_state WHERE movieID = m.id), 0) = 0")
+        case .watched: clauses.append("IFNULL((SELECT isWatched FROM playback_state WHERE profileID = \(profile) AND movieID = m.id), 0) = 1")
+        case .unwatched: clauses.append("IFNULL((SELECT isWatched FROM playback_state WHERE profileID = \(profile) AND movieID = m.id), 0) = 0")
         }
         let direction = ascending ? "ASC" : "DESC"
         let order = switch sort {
@@ -82,9 +83,9 @@ enum Queries {
             """)
         var techByID: [Int64: (Int, Int, Int, Bool)] = [:]
         for row in tech { techByID[row["id"]] = (row["versions"], row["res"], row["hdr"], row["online"] ?? true) }
-        let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE movieID IN (\(idList))")
+        let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE profileID = \(profile) AND movieID IN (\(idList))")
         let stateByID = Dictionary(states.map { ($0.movieID!, $0) }, uniquingKeysWith: { a, _ in a })
-        let favorites = Set(try Int64.fetchAll(db, sql: "SELECT movieID FROM favorite WHERE movieID IN (\(idList))"))
+        let favorites = Set(try Int64.fetchAll(db, sql: "SELECT movieID FROM favorite WHERE profileID = \(profile) AND movieID IN (\(idList))"))
         let hdrByRank: [HDRType] = [.sdr, .hlg, .hdr10, .hdr10Plus, .dolbyVision]
         return movies.map { movie in
             let id = movie.id ?? -1
@@ -108,13 +109,13 @@ enum Queries {
                 """, arguments: [id]),
             cast: people.filter { $0.role == .cast },
             crew: people.filter { $0.role != .cast },
-            playback: try PlaybackState.filter(Column("movieID") == id).fetchOne(db),
-            isFavorite: try Favorite.filter(Column("movieID") == id).fetchCount(db) > 0,
+            playback: try PlaybackState.filter(LibraryStore.activeProfileFilter).filter(Column("movieID") == id).fetchOne(db),
+            isFavorite: try Favorite.filter(LibraryStore.activeProfileFilter).filter(Column("movieID") == id).fetchCount(db) > 0,
             collections: try Collection.fetchAll(db, sql: """
                 SELECT c.* FROM collection c JOIN collection_item ci ON ci.collectionID = c.id
                 WHERE ci.movieID = ? ORDER BY c.name
                 """, arguments: [id]),
-            isWatchlisted: try WatchlistEntry.filter(Column("movieID") == id).fetchCount(db) > 0)
+            isWatchlisted: try WatchlistEntry.filter(LibraryStore.activeProfileFilter).filter(Column("movieID") == id).fetchCount(db) > 0)
     }
 
     static func credits(_ db: Database, column: String, id: Int64) throws -> [CastEntry] {
@@ -143,7 +144,7 @@ enum Queries {
         let fileByID = Dictionary(files.map { ($0.id!, $0) }, uniquingKeysWith: { a, _ in a })
         let sources = try Source.filter(keys: Set(files.map(\.sourceID))).fetchAll(db)
         let sourceByID = Dictionary(sources.map { ($0.id!, $0) }, uniquingKeysWith: { a, _ in a })
-        let lastFile = try Int64.fetchOne(db, sql: "SELECT mediaFileID FROM playback_state WHERE \(column) = ? AND mediaFileID IS NOT NULL", arguments: [item.id])
+        let lastFile = try Int64.fetchOne(db, sql: "SELECT mediaFileID FROM playback_state WHERE profileID = \(profile) AND \(column) = ? AND mediaFileID IS NOT NULL", arguments: [item.id])
         let serverKinds: Set<SourceKind> = [.jellyfin, .emby, .plex]
         return links.compactMap { link in
             fileByID[link.mediaFileID].map { file in
@@ -177,16 +178,16 @@ enum Queries {
         if unwatchedOnly {
             clauses.append("""
                 NOT EXISTS (SELECT 1 FROM episode e JOIN playback_state ps ON ps.episodeID = e.id
-                            WHERE e.seriesID = s.id AND (ps.isWatched = 1 OR ps.position > 0))
+                            WHERE ps.profileID = \(profile) AND e.seriesID = s.id AND (ps.isWatched = 1 OR ps.position > 0))
                 """)
         }
         var sql = """
             SELECT s.*,
               (SELECT COUNT(*) FROM episode e WHERE e.seriesID = s.id) AS ffEpisodeCount,
               (SELECT COUNT(*) FROM episode e JOIN playback_state ps ON ps.episodeID = e.id
-                WHERE e.seriesID = s.id AND ps.isWatched = 1) AS ffWatchedCount,
+                WHERE ps.profileID = \(profile) AND e.seriesID = s.id AND ps.isWatched = 1) AS ffWatchedCount,
               (SELECT MAX(e.addedAt) FROM episode e WHERE e.seriesID = s.id) AS ffLastAdded,
-              EXISTS (SELECT 1 FROM favorite WHERE seriesID = s.id) AS ffFavorite,
+              EXISTS (SELECT 1 FROM favorite WHERE profileID = \(profile) AND seriesID = s.id) AS ffFavorite,
               \(availableSeries(scope, requireOnline: false)) AS ffAvailable,
               \(availableSeries(scope, requireOnline: true)) AS ffOnline
             FROM series s
@@ -217,7 +218,7 @@ enum Queries {
                 """, arguments: [id]),
             cast: try credits(db, column: "seriesID", id: id).filter { $0.role == .cast },
             isFavorite: item.isFavorite,
-            isWatchlisted: try WatchlistEntry.filter(Column("seriesID") == id).fetchCount(db) > 0)
+            isWatchlisted: try WatchlistEntry.filter(LibraryStore.activeProfileFilter).filter(Column("seriesID") == id).fetchCount(db) > 0)
     }
 
     static func episodeDetail(_ db: Database, id: Int64) throws -> EpisodeDetail? {
@@ -226,8 +227,8 @@ enum Queries {
         var cast = try credits(db, column: "episodeID", id: id)
         if cast.isEmpty { cast = try credits(db, column: "seriesID", id: ep.seriesID).filter { $0.role == .cast } }
         return EpisodeDetail(item: item, series: series, cast: cast,
-                             isFavorite: try Favorite.filter(Column("episodeID") == id).fetchCount(db) > 0,
-                             isWatchlisted: try WatchlistEntry.filter(Column("episodeID") == id).fetchCount(db) > 0)
+                             isFavorite: try Favorite.filter(LibraryStore.activeProfileFilter).filter(Column("episodeID") == id).fetchCount(db) > 0,
+                             isWatchlisted: try WatchlistEntry.filter(LibraryStore.activeProfileFilter).filter(Column("episodeID") == id).fetchCount(db) > 0)
     }
 
     static func personDetail(_ db: Database, id: Int64) throws -> PersonDetail? {
@@ -245,7 +246,7 @@ enum Queries {
     }
 
     static func watchlist(_ db: Database, scope: SourceScope = .all) throws -> [LibraryItem] {
-        let rows = try WatchlistEntry.filter(Column("episodeID") == nil).order(Column("createdAt").desc).fetchAll(db)
+        let rows = try WatchlistEntry.filter(LibraryStore.activeProfileFilter).filter(Column("episodeID") == nil).order(Column("createdAt").desc).fetchAll(db)
         return try items(db, refs: rows.compactMap(\.item), scope: scope)
     }
 
@@ -254,7 +255,7 @@ enum Queries {
             SELECT se.*,
               (SELECT COUNT(*) FROM episode e WHERE e.seasonID = se.id) AS ffEpisodeCount,
               (SELECT COUNT(*) FROM episode e JOIN playback_state ps ON ps.episodeID = e.id
-                WHERE e.seasonID = se.id AND ps.isWatched = 1) AS ffWatchedCount
+                WHERE ps.profileID = \(profile) AND e.seasonID = se.id AND ps.isWatched = 1) AS ffWatchedCount
             FROM season se WHERE se.seriesID = ?
             ORDER BY CASE WHEN se.seasonNumber = 0 THEN 1 ELSE 0 END, se.seasonNumber
             """, arguments: [seriesID]).map { row in
@@ -272,7 +273,7 @@ enum Queries {
     static func decorate(_ episodes: [Episode], _ db: Database) throws -> [EpisodeListItem] {
         guard !episodes.isEmpty else { return [] }
         let idList = episodes.compactMap(\.id).map(String.init).joined(separator: ",")
-        let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE episodeID IN (\(idList))")
+        let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE profileID = \(profile) AND episodeID IN (\(idList))")
         let stateByID = Dictionary(states.map { ($0.episodeID!, $0) }, uniquingKeysWith: { a, _ in a })
         return try episodes.map { ep in
             EpisodeListItem(episode: ep, playback: stateByID[ep.id ?? -1], versions: try versions(db, of: .episode(ep.id ?? -1)))
@@ -282,12 +283,15 @@ enum Queries {
     // MARK: Continue watching
 
     static func continueWatching(_ db: Database, limit: Int, scope: SourceScope = .all) throws -> [ContinueWatchingItem] {
+        guard limit > 0 else { return [] }
         var items: [ContinueWatchingItem] = []
 
-        // In-progress movies and episodes (position > 0, not finished).
+        // In-progress movies and episodes (position > 0, not finished, not hidden).
+        // `scope.usable("f")` already filters offline rows when `scope.hideOffline` is true.
         let inProgress = try PlaybackState.fetchAll(db, sql: """
             SELECT ps.* FROM playback_state ps
-            WHERE ps.position > 0 AND ps.lastPlayedAt IS NOT NULL
+            WHERE ps.profileID = \(profile) AND ps.position > 0 AND ps.lastPlayedAt IS NOT NULL
+              AND ps.hiddenFromContinueWatching = 0
               AND (ps.duration IS NULL OR ps.position < ps.duration * 0.9)
               AND EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID
                           WHERE \(scope.usable("f")) AND (l.movieID = ps.movieID OR l.episodeID = ps.episodeID))
@@ -306,39 +310,57 @@ enum Queries {
             }
         }
 
-        // Up next: for each series whose most recently played episode is
-        // finished, the following available, unwatched episode.
-        let lastPlayed = try Row.fetchAll(db, sql: """
+        // Up next: for each series whose most recently played episode is finished,
+        // find the true next unwatched episode across all copies in scope (never skipping an offline
+        // episode to recommend a later one). The MAX(lastPlayedAt) subquery intentionally ignores
+        // `hiddenFromContinueWatching` and `isWatched` so hiding an item never falls back to an older
+        // episode; outer filtering excludes hidden/in-progress rows before capping at `limit`.
+        let lastPlayedSQL = """
             SELECT e.seriesID, e.seasonNumber, e.episodeNumber, ps.isWatched, ps.lastPlayedAt
             FROM playback_state ps JOIN episode e ON e.id = ps.episodeID
-            WHERE ps.lastPlayedAt IS NOT NULL
+            WHERE ps.profileID = \(profile) AND ps.lastPlayedAt IS NOT NULL
+              AND ps.hiddenFromContinueWatching = 0
+              AND ps.isWatched = 1
               AND ps.lastPlayedAt = (SELECT MAX(ps2.lastPlayedAt) FROM playback_state ps2
-                                     JOIN episode e2 ON e2.id = ps2.episodeID WHERE e2.seriesID = e.seriesID)
-            ORDER BY ps.lastPlayedAt DESC LIMIT ?
-            """, arguments: [limit])
+                                     JOIN episode e2 ON e2.id = ps2.episodeID WHERE ps2.profileID = ps.profileID AND e2.seriesID = e.seriesID)
+            ORDER BY ps.lastPlayedAt DESC, e.seasonNumber DESC, e.episodeNumber DESC
+            """
+        let lastPlayed = try Row.fetchAll(db, sql: lastPlayedSQL)
+        var seenSeries = seriesWithProgress
+        var upNextAdded = 0
         for row in lastPlayed {
             let seriesID: Int64 = row["seriesID"]
-            guard !seriesWithProgress.contains(seriesID), row["isWatched"] as Bool else { continue }
+            guard seenSeries.insert(seriesID).inserted, row["isWatched"] as Bool else { continue }
             let season: Int = row["seasonNumber"], number: Int = row["episodeNumber"]
             guard let next = try Episode.fetchOne(db, sql: """
                 SELECT e.* FROM episode e
                 WHERE e.seriesID = ? AND e.seasonNumber > 0
                   AND (e.seasonNumber > ? OR (e.seasonNumber = ? AND e.episodeNumber > ?))
-                  AND IFNULL((SELECT isWatched FROM playback_state WHERE episodeID = e.id), 0) = 0
+                  AND IFNULL((SELECT isWatched FROM playback_state WHERE profileID = \(profile) AND episodeID = e.id), 0) = 0
                   AND EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID
-                              WHERE l.episodeID = e.id AND \(scope.usable("f")))
+                              WHERE l.episodeID = e.id AND \(scope.usable("f", requireOnline: false)))
                 ORDER BY e.seasonNumber, e.episodeNumber LIMIT 1
                 """, arguments: [seriesID, season, season, number]),
+                let nextID = next.id,
                 let series = try Series.fetchOne(db, key: seriesID) else { continue }
-            let state = try PlaybackState.filter(Column("episodeID") == next.id).fetchOne(db)
+            let online = try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID WHERE l.episodeID = ? AND \(scope.usable("f", requireOnline: true)))", arguments: [nextID]) ?? true
+            if scope.hideOffline && !online { continue }
+            let state = try PlaybackState.filter(LibraryStore.activeProfileFilter).filter(Column("episodeID") == nextID).fetchOne(db)
             items.append(ContinueWatchingItem(content: .episode(next, series), playback: state, isUpNext: true,
-                                              sortDate: row["lastPlayedAt"] ?? .distantPast))
+                                              sortDate: row["lastPlayedAt"] ?? .distantPast, isOffline: !online))
+            upNextAdded += 1
+            if upNextAdded >= limit { break }
         }
-        var result = Array(items.sorted { $0.sortDate > $1.sortDate }.prefix(limit))
-        for i in result.indices {
-            let ref = result[i].ref, column = ref.movieID != nil ? "movieID" : "episodeID"
-            let online = try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID WHERE l.\(column) = ? AND \(scope.usable("f", requireOnline: true)))", arguments: [ref.id]) ?? true
-            result[i].isOffline = !online
+        var result: [ContinueWatchingItem] = []
+        for var item in items.sorted(by: { $0.sortDate > $1.sortDate }) {
+            if !item.isUpNext {
+                let ref = item.ref, column = ref.movieID != nil ? "movieID" : "episodeID"
+                let online = try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID WHERE l.\(column) = ? AND \(scope.usable("f", requireOnline: true)))", arguments: [ref.id]) ?? true
+                item.isOffline = !online
+                if scope.hideOffline && item.isOffline { continue }
+            }
+            result.append(item)
+            if result.count >= limit { break }
         }
         return result
     }
@@ -416,17 +438,75 @@ enum Queries {
     }
 
     static func favorites(_ db: Database, scope: SourceScope = .all) throws -> [LibraryItem] {
-        let favs = try Favorite.filter(Column("episodeID") == nil).order(Column("createdAt").desc).fetchAll(db)
+        let favs = try Favorite.filter(LibraryStore.activeProfileFilter).filter(Column("episodeID") == nil).order(Column("createdAt").desc).fetchAll(db)
         return try items(db, refs: favs.compactMap(\.item), scope: scope)
     }
 
-    static func collectionItems(_ db: Database, collectionID: Int64, scope: SourceScope = .all) throws -> [LibraryItem] {
+    static func collectionItems(_ db: Database, collectionID: Int64, sortOrder: CollectionSortOrder? = nil,
+                                ascending: Bool = true, scope: SourceScope = .all) throws -> [LibraryItem] {
+        let collection = try Collection.fetchOne(db, key: collectionID)
+        let effectiveOrder = sortOrder ?? collection?.effectiveSortOrder ?? .manual
         let rows = try CollectionItem.filter(Column("collectionID") == collectionID)
             .order(Column("position"), Column("id")).fetchAll(db)
-        return try items(db, refs: rows.compactMap(\.item), scope: scope)
+        let loaded = try items(db, refs: rows.compactMap(\.item), scope: scope)
+        switch effectiveOrder {
+        case .manual:
+            return ascending ? loaded : loaded.reversed()
+        case .releaseDate:
+            return loaded.sorted { lhs, rhs in
+                let lKey = releaseDateSortKey(for: lhs)
+                let rKey = releaseDateSortKey(for: rhs)
+                switch (lKey, rKey) {
+                case let (l?, r?):
+                    if l != r { return ascending ? (l < r) : (l > r) }
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                case (.none, .none):
+                    break
+                }
+                let cmp = sortTitle(for: lhs).localizedCaseInsensitiveCompare(sortTitle(for: rhs))
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.id < rhs.id
+            }
+        case .title:
+            return loaded.sorted { lhs, rhs in
+                let cmp = sortTitle(for: lhs).localizedCaseInsensitiveCompare(sortTitle(for: rhs))
+                if cmp != .orderedSame {
+                    return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                }
+                return lhs.id < rhs.id
+            }
+        }
+    }
+
+    private static func releaseDateSortKey(for item: LibraryItem) -> String? {
+        switch item {
+        case .movie(let m):
+            if let d = m.movie.releaseDate?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+                return d
+            }
+            if let y = m.movie.year { return String(format: "%04d-12-31", y) }
+            return nil
+        case .series(let s):
+            if let d = s.series.firstAirDate?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+                return d
+            }
+            if let y = s.series.year { return String(format: "%04d-12-31", y) }
+            return nil
+        }
+    }
+
+    private static func sortTitle(for item: LibraryItem) -> String {
+        switch item {
+        case .movie(let m): m.movie.sortTitle
+        case .series(let s): s.series.sortTitle
+        }
     }
 
     static func playlistEntries(_ db: Database, playlistID: Int64) throws -> [PlaylistEntry] {
+        guard try Playlist.filter(LibraryStore.activeProfileFilter).filter(key: playlistID).fetchCount(db) > 0 else { return [] }
         let items = try PlaylistItem.filter(Column("playlistID") == playlistID)
             .order(Column("position"), Column("id")).fetchAll(db)
         return try playlistEntries(db, items: items)
@@ -465,8 +545,8 @@ enum Queries {
         if !episodeIDs.isEmpty { stateClauses.append("episodeID IN (\(episodeIDList))") }
         var stateByRef: [MediaItemRef: PlaybackState] = [:]
         if !stateClauses.isEmpty {
-            let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE "
-                + stateClauses.joined(separator: " OR "))
+            let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE profileID = \(profile) AND "
+                + "(" + stateClauses.joined(separator: " OR ") + ")")
             for state in states {
                 if let movieID = state.movieID { stateByRef[.movie(movieID)] = state }
                 if let episodeID = state.episodeID { stateByRef[.episode(episodeID)] = state }
@@ -510,8 +590,8 @@ enum Queries {
         if !episodeIDs.isEmpty { favoriteClauses.append("episodeID IN (\(episodeIDList))") }
         var favoriteRefs = Set<MediaItemRef>()
         if !favoriteClauses.isEmpty {
-            let rows = try Favorite.fetchAll(db, sql: "SELECT * FROM favorite WHERE "
-                + favoriteClauses.joined(separator: " OR "))
+            let rows = try Favorite.fetchAll(db, sql: "SELECT * FROM favorite WHERE profileID = \(profile) AND "
+                + "(" + favoriteClauses.joined(separator: " OR ") + ")")
             favoriteRefs = Set(rows.compactMap(\.item))
         }
 
@@ -586,7 +666,7 @@ enum Queries {
 
     /// Index page: every playlist with counts, total duration and up to three artwork previews.
     static func playlistSummaries(_ db: Database) throws -> [PlaylistSummary] {
-        let playlists = try Playlist.order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll(db)
+        let playlists = try Playlist.filter(LibraryStore.activeProfileFilter).order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll(db)
         guard !playlists.isEmpty else { return [] }
         let items = try PlaylistItem.order(Column("playlistID"), Column("position"), Column("id")).fetchAll(db)
         var grouped: [Int64: [PlaylistItem]] = [:]
@@ -618,14 +698,91 @@ enum Queries {
         var hdrRank: Int
     }
 
+    private static func unidentifiedFilesWhereSQL(scope: SourceScope) -> String {
+        """
+        \(scope.usable("f"))
+        AND (
+            (l.movieID IS NOT NULL
+             AND (m.metadataSource IS NULL OR m.metadataSource = '' OR m.metadataSource = 'filename')
+             AND m.isLocked = 0 AND m.posterURL IS NULL AND m.overview IS NULL
+             AND NOT EXISTS (SELECT 1 FROM server_binding sb WHERE sb.movieID = m.id))
+            OR
+            (l.episodeID IS NOT NULL
+             AND (s.metadataSource IS NULL OR s.metadataSource = '' OR s.metadataSource = 'filename')
+             AND s.isLocked = 0 AND s.posterURL IS NULL AND s.overview IS NULL
+             AND NOT EXISTS (SELECT 1 FROM server_binding sb WHERE sb.seriesID = s.id))
+            OR
+            (l.id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM extra x WHERE x.mediaFileID = f.id)
+             AND NOT EXISTS (SELECT 1 FROM server_binding sb WHERE sb.mediaFileID = f.id))
+        )
+        """
+    }
+
+    static func unidentifiedFiles(_ db: Database, scope: SourceScope = .all) throws -> [UnidentifiedFileItem] {
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT f.*,
+                   src.name AS ffSourceName, src.kind AS ffSourceKind, src.isOnline AS ffSourceOnline,
+                   l.movieID AS ffMovieID, m.title AS ffMovieTitle,
+                   e.id AS ffEpisodeID, e.seriesID AS ffSeriesID, s.title AS ffSeriesTitle,
+                   e.seasonNumber AS ffSeasonNumber, e.episodeNumber AS ffEpisodeNumber
+            FROM media_file f
+            JOIN source src ON src.id = f.sourceID
+            LEFT JOIN file_link l ON l.mediaFileID = f.id
+            LEFT JOIN movie m ON m.id = l.movieID
+            LEFT JOIN episode e ON e.id = l.episodeID
+            LEFT JOIN series s ON s.id = e.seriesID
+            WHERE \(unidentifiedFilesWhereSQL(scope: scope))
+            ORDER BY src.name, f.path, l.isPrimary DESC, e.seasonNumber ASC, e.episodeNumber ASC, l.id ASC
+            """)
+        var seen = Set<Int64>()
+        var out: [UnidentifiedFileItem] = []
+        for row in rows {
+            let file = try MediaFile(row: row)
+            guard let fid = file.id, seen.insert(fid).inserted else { continue }
+            let sourceName: String = row["ffSourceName"] ?? ""
+            let sourceKind = (row["ffSourceKind"] as String?).flatMap(SourceKind.init(rawValue:)) ?? .other
+            let isOnline: Bool = row["ffSourceOnline"] ?? true
+            let movieID: Int64? = row["ffMovieID"]
+            let episodeID: Int64? = row["ffEpisodeID"]
+            let seriesID: Int64? = row["ffSeriesID"]
+            let targetRef: MediaItemRef? = movieID.map(MediaItemRef.movie) ?? seriesID.map(MediaItemRef.series)
+            let itemRef: MediaItemRef? = movieID.map(MediaItemRef.movie) ?? episodeID.map(MediaItemRef.episode)
+            let linkedTitle: String? = (row["ffMovieTitle"] as String?) ?? (row["ffSeriesTitle"] as String?)
+            out.append(UnidentifiedFileItem(
+                file: file,
+                sourceName: sourceName,
+                sourceKind: sourceKind,
+                isOffline: !isOnline,
+                targetRef: targetRef,
+                itemRef: itemRef,
+                linkedTitle: linkedTitle,
+                seasonNumber: row["ffSeasonNumber"],
+                episodeNumber: row["ffEpisodeNumber"]
+            ))
+        }
+        return out
+    }
+
     static func counts(_ db: Database) throws -> LibraryCounts {
-        LibraryCounts(
+        let unidentified = try Int.fetchOne(db, sql: """
+            SELECT COUNT(DISTINCT f.id)
+            FROM media_file f
+            JOIN source src ON src.id = f.sourceID
+            LEFT JOIN file_link l ON l.mediaFileID = f.id
+            LEFT JOIN movie m ON m.id = l.movieID
+            LEFT JOIN episode e ON e.id = l.episodeID
+            LEFT JOIN series s ON s.id = e.seriesID
+            WHERE \(unidentifiedFilesWhereSQL(scope: .all))
+            """) ?? 0
+        return LibraryCounts(
             movies: try Movie.fetchCount(db),
             series: try Series.fetchCount(db),
             episodes: try Episode.fetchCount(db),
             extras: try Extra.fetchCount(db),
             files: try MediaFile.fetchCount(db),
-            missingFiles: try MediaFile.filter(Column("isMissing") == true).fetchCount(db))
+            missingFiles: try MediaFile.filter(Column("isMissing") == true).fetchCount(db),
+            unidentifiedFiles: unidentified)
     }
 }
 

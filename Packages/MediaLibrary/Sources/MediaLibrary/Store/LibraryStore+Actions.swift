@@ -8,20 +8,20 @@ extension LibraryStore {
     // MARK: Watched state
 
     /// Marks a movie, an episode, or every episode of a series.
-    public func setWatched(_ item: MediaItemRef, watched: Bool) async throws {
+    public func setWatched(_ item: MediaItemRef, watched: Bool, profileID: Int64? = nil) async throws {
         try await database.writer.write { db in
             for target in try Self.playableTargets(of: item, db: db) {
-                try Self.setWatched(target, watched: watched, db: db)
+                try Self.setWatched(target, watched: watched, db: db, profileID: profileID)
             }
         }
     }
 
     /// Marks every episode of a season.
-    public func setSeasonWatched(seriesID: Int64, season: Int, watched: Bool) async throws {
+    public func setSeasonWatched(seriesID: Int64, season: Int, watched: Bool, profileID: Int64? = nil) async throws {
         try await database.writer.write { db in
             let ids = try Int64.fetchAll(db, sql: "SELECT id FROM episode WHERE seriesID = ? AND seasonNumber = ?",
                                          arguments: [seriesID, season])
-            for id in ids { try Self.setWatched(.episode(id), watched: watched, db: db) }
+            for id in ids { try Self.setWatched(.episode(id), watched: watched, db: db, profileID: profileID) }
         }
     }
 
@@ -30,16 +30,39 @@ extension LibraryStore {
     /// the position so it leaves "Continue Watching".
     @discardableResult
     public func updatePlaybackProgress(_ item: MediaItemRef, position: Double, duration: Double?,
-                                       mediaFileID: Int64? = nil, at date: Date = Date()) async throws -> PlaybackState {
+                                       mediaFileID: Int64? = nil, at date: Date = Date(),
+                                       profileID: Int64? = nil) async throws -> PlaybackState {
+        try await updatePlaybackProgressWithCompletion(
+            item,
+            position: position,
+            duration: duration,
+            mediaFileID: mediaFileID,
+            at: date,
+            profileID: profileID
+        ).state
+    }
+
+    /// Records playback progress and reports whether *this* playback update reached `watchedThreshold`.
+    /// Re-playing an already-watched item without reaching `watchedThreshold` returns `reachedThreshold == false`.
+    public func updatePlaybackProgressWithCompletion(
+        _ item: MediaItemRef,
+        position: Double,
+        duration: Double?,
+        mediaFileID: Int64? = nil,
+        at date: Date = Date(),
+        profileID: Int64? = nil
+    ) async throws -> (state: PlaybackState, reachedThreshold: Bool) {
         try await database.writer.write { db in
             guard item.movieID != nil || item.episodeID != nil else { throw MetadataError.itemNotFound }
-            var state = try Self.playbackState(for: item, db: db)
+            var state = try Self.playbackState(for: item, db: db, profileID: profileID)
             let duration = duration.flatMap { $0 > 0 ? $0 : nil } ?? state.duration
             state.duration = duration
             state.mediaFileID = mediaFileID ?? state.mediaFileID
             state.lastPlayedAt = date
             state.updatedAt = date
-            if let duration, position >= duration * Self.watchedThreshold {
+            state.hiddenFromContinueWatching = false
+            let reached = duration.map { position >= $0 * Self.watchedThreshold } ?? false
+            if reached {
                 if !state.isWatched || state.position > 0 { state.playCount += 1 }
                 state.isWatched = true
                 state.position = 0
@@ -47,15 +70,17 @@ extension LibraryStore {
                 state.position = max(0, position)
             }
             try state.save(db)
-            return try Self.playbackState(for: item, db: db)
+            let updated = try Self.playbackState(for: item, db: db, profileID: profileID)
+            return (updated, reached)
         }
     }
 
-    public func playbackState(for item: MediaItemRef) async throws -> PlaybackState? {
+    public func playbackState(for item: MediaItemRef, profileID: Int64? = nil) async throws -> PlaybackState? {
         try await database.reader.read { db in
-            switch item {
-            case .movie(let id): try PlaybackState.filter(Column("movieID") == id).fetchOne(db)
-            case .episode(let id): try PlaybackState.filter(Column("episodeID") == id).fetchOne(db)
+            let owner = try profileID ?? Self.activeProfileID(db)
+            return switch item {
+            case .movie(let id): try PlaybackState.filter(Column("profileID") == owner && Column("movieID") == id).fetchOne(db)
+            case .episode(let id): try PlaybackState.filter(Column("profileID") == owner && Column("episodeID") == id).fetchOne(db)
             case .series: nil
             }
         }
@@ -69,16 +94,18 @@ extension LibraryStore {
         }
     }
 
-    static func playbackState(for item: MediaItemRef, db: Database) throws -> PlaybackState {
+    static func playbackState(for item: MediaItemRef, db: Database, profileID: Int64? = nil) throws -> PlaybackState {
+        let owner = try profileID ?? activeProfileID(db)
+        let scoped = PlaybackState.filter(Column("profileID") == owner)
         if let movieID = item.movieID {
-            return try PlaybackState.filter(Column("movieID") == movieID).fetchOne(db) ?? PlaybackState(movieID: movieID)
+            return try scoped.filter(Column("movieID") == movieID).fetchOne(db) ?? PlaybackState(profileID: owner, movieID: movieID)
         }
-        let episodeID = item.episodeID!
-        return try PlaybackState.filter(Column("episodeID") == episodeID).fetchOne(db) ?? PlaybackState(episodeID: episodeID)
+        guard let episodeID = item.episodeID else { throw MetadataError.itemNotFound }
+        return try scoped.filter(Column("episodeID") == episodeID).fetchOne(db) ?? PlaybackState(profileID: owner, episodeID: episodeID)
     }
 
-    static func setWatched(_ item: MediaItemRef, watched: Bool, db: Database) throws {
-        var state = try playbackState(for: item, db: db)
+    static func setWatched(_ item: MediaItemRef, watched: Bool, db: Database, profileID: Int64?) throws {
+        var state = try playbackState(for: item, db: db, profileID: profileID)
         let now = Date()
         if watched && !state.isWatched {
             state.playCount += 1
@@ -86,18 +113,63 @@ extension LibraryStore {
         }
         state.isWatched = watched
         state.position = 0
+        state.hiddenFromContinueWatching = false
         state.updatedAt = now
         try state.save(db)
     }
 
+    /// Hides or restores an item from the "Continue Watching" row without erasing watched/resume state.
+    public func hideFromContinueWatching(_ item: MediaItemRef, hidden: Bool = true, profileID: Int64? = nil) async throws {
+        try await database.writer.write { db in
+            let owner = try profileID ?? Self.activeProfileID(db)
+            let now = Date()
+            switch item {
+            case .movie(let id):
+                if var state = try PlaybackState.filter(Column("profileID") == owner).filter(Column("movieID") == id).fetchOne(db) {
+                    state.hiddenFromContinueWatching = hidden
+                    state.updatedAt = now
+                    try state.update(db)
+                }
+            case .episode(let id):
+                let existing = try PlaybackState.filter(Column("profileID") == owner).filter(Column("episodeID") == id).fetchOne(db)
+                let isInProgress = existing.map { state in
+                    state.position > 0 && state.lastPlayedAt != nil
+                        && (state.duration == nil || state.position < state.duration! * Self.watchedThreshold)
+                } ?? false
+                if isInProgress, var state = existing {
+                    state.hiddenFromContinueWatching = hidden
+                    state.updatedAt = now
+                    try state.update(db)
+                } else if let ep = try Episode.fetchOne(db, key: id) {
+                    try db.execute(sql: """
+                        UPDATE playback_state
+                        SET hiddenFromContinueWatching = ?, updatedAt = ?
+                        WHERE profileID = ? AND episodeID IN (SELECT id FROM episode WHERE seriesID = ?)
+                        """, arguments: [hidden, now, owner, ep.seriesID])
+                }
+            case .series(let id):
+                try db.execute(sql: """
+                    UPDATE playback_state
+                    SET hiddenFromContinueWatching = ?, updatedAt = ?
+                    WHERE profileID = ? AND episodeID IN (SELECT id FROM episode WHERE seriesID = ?)
+                    """, arguments: [hidden, now, owner, id])
+            }
+        }
+    }
+
+    public func removeFromContinueWatching(_ item: MediaItemRef, profileID: Int64? = nil) async throws {
+        try await hideFromContinueWatching(item, hidden: true, profileID: profileID)
+    }
+
     // MARK: Favorites
 
-    public func setFavorite(_ item: MediaItemRef, _ isFavorite: Bool) async throws {
+    public func setFavorite(_ item: MediaItemRef, _ isFavorite: Bool, profileID: Int64? = nil) async throws {
         try await database.writer.write { db in
+            let owner = try profileID ?? Self.activeProfileID(db)
             let column = Self.column(for: item)
-            let existing = try Favorite.filter(Column(column) == item.id).fetchOne(db)
+            let existing = try Favorite.filter(Column("profileID") == owner).filter(Column(column) == item.id).fetchOne(db)
             if isFavorite, existing == nil {
-                try Favorite(movieID: item.movieID, seriesID: item.seriesID, episodeID: item.episodeID).insert(db)
+                try Favorite(profileID: owner, movieID: item.movieID, seriesID: item.seriesID, episodeID: item.episodeID).insert(db)
             } else if !isFavorite, let existing {
                 _ = try existing.delete(db)
             }
@@ -106,35 +178,40 @@ extension LibraryStore {
 
     public func isFavorite(_ item: MediaItemRef) async throws -> Bool {
         try await database.reader.read { db in
-            try Favorite.filter(Column(Self.column(for: item)) == item.id).fetchCount(db) > 0
+            try Favorite.filter(Self.activeProfileFilter).filter(Column(Self.column(for: item)) == item.id).fetchCount(db) > 0
         }
     }
 
     // MARK: Personal rating
 
     /// Sets (0–10, clamped) or clears (nil) the personal rating. Clearing keeps a tombstone row for sync.
-    public func setUserRating(_ item: MediaItemRef, _ value: Double?) async throws {
+    public func setUserRating(_ item: MediaItemRef, _ value: Double?, profileID: Int64? = nil) async throws {
         try await database.writer.write { db in
+            let owner = try profileID ?? Self.activeProfileID(db)
             let v = value.map { min(10, max(0, ($0 * 2).rounded() / 2)) }
-            if var existing = try UserRating.filter(Column(Self.column(for: item)) == item.id).fetchOne(db) {
+            if var existing = try UserRating.filter(Column("profileID") == owner && Column(Self.column(for: item)) == item.id).fetchOne(db) {
                 existing.value = v; existing.updatedAt = Date(); try existing.update(db)
             } else if v != nil {
-                try UserRating(movieID: item.movieID, seriesID: item.seriesID, episodeID: item.episodeID, value: v).insert(db)
+                try UserRating(profileID: owner, movieID: item.movieID, seriesID: item.seriesID, episodeID: item.episodeID, value: v).insert(db)
             }
         }
     }
 
-    public func userRating(_ item: MediaItemRef) async throws -> Double? {
-        try await database.reader.read { try UserRating.filter(Column(Self.column(for: item)) == item.id).fetchOne($0)?.value }
+    public func userRating(_ item: MediaItemRef, profileID: Int64? = nil) async throws -> Double? {
+        try await database.reader.read { db in
+            let owner = try profileID ?? Self.activeProfileID(db)
+            return try UserRating.filter(Column("profileID") == owner && Column(Self.column(for: item)) == item.id).fetchOne(db)?.value
+        }
     }
 
     // MARK: Watchlist (Infuse bookmark button)
 
-    public func setWatchlisted(_ item: MediaItemRef, _ on: Bool) async throws {
+    public func setWatchlisted(_ item: MediaItemRef, _ on: Bool, profileID: Int64? = nil) async throws {
         try await database.writer.write { db in
-            let existing = try WatchlistEntry.filter(Column(Self.column(for: item)) == item.id).fetchOne(db)
+            let owner = try profileID ?? Self.activeProfileID(db)
+            let existing = try WatchlistEntry.filter(Column("profileID") == owner).filter(Column(Self.column(for: item)) == item.id).fetchOne(db)
             if on, existing == nil {
-                try WatchlistEntry(movieID: item.movieID, seriesID: item.seriesID, episodeID: item.episodeID).insert(db)
+                try WatchlistEntry(profileID: owner, movieID: item.movieID, seriesID: item.seriesID, episodeID: item.episodeID).insert(db)
             } else if !on, let existing {
                 _ = try existing.delete(db)
             }
@@ -143,7 +220,7 @@ extension LibraryStore {
 
     /// Every watchlisted movie / series / episode (for "添加到…" menus' check marks).
     public func watchlistRefs() async throws -> Set<MediaItemRef> {
-        try await database.reader.read { db in Set(try WatchlistEntry.fetchAll(db).compactMap(\.item)) }
+        try await database.reader.read { db in Set(try WatchlistEntry.filter(Self.activeProfileFilter).fetchAll(db).compactMap(\.item)) }
     }
 
     /// Members of every collection, keyed by collection id (for "添加到合集" check marks).
@@ -264,11 +341,238 @@ extension LibraryStore {
         }
     }
 
+    public func setCollectionSortOrder(id: Int64, sortOrder: CollectionSortOrder) async throws {
+        try await database.writer.write { db in
+            guard var c = try Collection.fetchOne(db, key: id) else { throw MetadataError.itemNotFound }
+            c.sortOrder = sortOrder.rawValue
+            c.updatedAt = Date()
+            try c.update(db)
+        }
+    }
+
+    public func moveCollectionItem(collectionID: Int64, from: Int, to: Int) async throws {
+        try await database.writer.write { db in
+            try Self.requireEditable(db, collectionID: collectionID)
+            var items = try CollectionItem.filter(Column("collectionID") == collectionID)
+                .order(Column("position"), Column("id")).fetchAll(db)
+            guard items.indices.contains(from) else { return }
+            let moved = items.remove(at: from)
+            items.insert(moved, at: min(max(to, 0), items.count))
+            for (index, var item) in items.enumerated() where item.position != index {
+                item.position = index
+                try item.update(db)
+            }
+            if var c = try Collection.fetchOne(db, key: collectionID) {
+                c.sortOrder = CollectionSortOrder.manual.rawValue
+                c.updatedAt = Date()
+                try c.update(db)
+            }
+        }
+    }
+
+    public func reorderCollectionItems(collectionID: Int64, orderedRefs: [MediaItemRef]) async throws {
+        try await database.writer.write { db in
+            try Self.requireEditable(db, collectionID: collectionID)
+            let allItems = try CollectionItem.filter(Column("collectionID") == collectionID)
+                .order(Column("position"), Column("id")).fetchAll(db)
+            var byRef: [MediaItemRef: CollectionItem] = [:]
+            for item in allItems {
+                if let ref = item.item { byRef[ref] = item }
+            }
+            var reordered: [CollectionItem] = []
+            var placedIDs = Set<Int64>()
+            for ref in orderedRefs {
+                if let item = byRef[ref], let id = item.id, placedIDs.insert(id).inserted {
+                    reordered.append(item)
+                }
+            }
+            for item in allItems {
+                if let id = item.id, !placedIDs.contains(id) {
+                    reordered.append(item)
+                }
+            }
+            for (index, var item) in reordered.enumerated() where item.position != index {
+                item.position = index
+                try item.update(db)
+            }
+            if var c = try Collection.fetchOne(db, key: collectionID) {
+                c.sortOrder = CollectionSortOrder.manual.rawValue
+                c.updatedAt = Date()
+                try c.update(db)
+            }
+        }
+    }
+
+    // MARK: Unidentified files / manual link & reclassify
+
+    @discardableResult
+    public func ensureLink(forFileID fileID: Int64, as kind: MetadataKind = .movie) async throws -> MediaItemRef {
+        try await database.writer.write { db in
+            guard var file = try MediaFile.fetchOne(db, key: fileID) else { throw MetadataError.itemNotFound }
+            if let existing = try FileLink.filter(Column("mediaFileID") == fileID).fetchOne(db) {
+                if let movieID = existing.movieID { return .movie(movieID) }
+                if let episodeID = existing.episodeID, let ep = try Episode.fetchOne(db, key: episodeID) {
+                    return .series(ep.seriesID)
+                }
+            }
+            _ = try Extra.filter(Column("mediaFileID") == fileID).deleteAll(db)
+            var parsed = FilenameParser.parse(path: file.path)
+            if parsed.title.isEmpty {
+                let stem = (file.fileName as NSString).deletingPathExtension
+                parsed.title = stem.isEmpty ? file.fileName : stem
+            }
+            switch kind {
+            case .movie:
+                parsed.kind = .movie
+                parsed.season = nil
+                parsed.episode = nil
+                parsed.episodeEnd = nil
+            case .series:
+                parsed.kind = .episode
+                parsed.season = parsed.season ?? 1
+                parsed.episode = parsed.episode ?? 1
+            }
+            file.kind = parsed.kind
+            file.updatedAt = Date()
+            try file.update(db)
+            let result = try LibraryLinker.link(file: file, parsed: parsed, in: db)
+            for id in result.movieIDs { try SearchIndex.update(movieID: id, in: db) }
+            for id in result.seriesIDs { try SearchIndex.update(seriesID: id, in: db) }
+            if let movieID = result.movieIDs.first { return .movie(movieID) }
+            if let seriesID = result.seriesIDs.first { return .series(seriesID) }
+            throw MetadataError.itemNotFound
+        }
+    }
+
+    @discardableResult
+    public func reclassify(_ item: MediaItemRef, to kind: MetadataKind) async throws -> MediaItemRef {
+        try await database.writer.write { db in
+            switch (item, kind) {
+            case (.movie, .movie), (.series, .series):
+                return item
+            case (.episode(let episodeID), .series):
+                guard let ep = try Episode.fetchOne(db, key: episodeID) else { throw MetadataError.itemNotFound }
+                return .series(ep.seriesID)
+            case (.movie(let movieID), .series):
+                guard let movie = try Movie.fetchOne(db, key: movieID) else { throw MetadataError.itemNotFound }
+                let links = try FileLink.filter(Column("movieID") == movieID).order(Column("id")).fetchAll(db)
+                let files = try links.compactMap { link -> (FileLink, MediaFile)? in
+                    guard let f = try MediaFile.fetchOne(db, key: link.mediaFileID) else { return nil }
+                    return (link, f)
+                }
+                guard !files.isEmpty else { throw MetadataError.itemNotFound }
+                let series = try LibraryLinker.findOrCreateSeries(
+                    title: movie.title, year: movie.year, tmdbID: nil, imdbID: nil, in: db)
+                guard let seriesID = series.id else { throw MetadataError.itemNotFound }
+                _ = try FileLink.filter(Column("movieID") == movieID).deleteAll(db)
+                var nextAutoEp = (try Int.fetchOne(db, sql: "SELECT IFNULL(MAX(episodeNumber), 0) FROM episode WHERE seriesID = ? AND seasonNumber = 1",
+                                                   arguments: [seriesID]) ?? 0) + 1
+                for (link, var file) in files {
+                    let parsed = FilenameParser.parse(path: file.path)
+                    let seasonNum = parsed.kind == .episode ? (parsed.season ?? 1) : 1
+                    let epNumbers: [Int]
+                    if parsed.kind == .episode, !parsed.episodes.isEmpty {
+                        epNumbers = parsed.episodes
+                    } else {
+                        epNumbers = [nextAutoEp]
+                        nextAutoEp += 1
+                    }
+                    let season = try LibraryLinker.findOrCreateSeason(seriesID: seriesID, number: seasonNum, in: db)
+                    for num in epNumbers {
+                        let ep = try LibraryLinker.findOrCreateEpisode(
+                            seriesID: seriesID, season: season, number: num,
+                            title: epNumbers.count == 1 ? parsed.episodeTitle : nil,
+                            airDate: epNumbers.count == 1 ? parsed.airDate : nil,
+                            in: db)
+                        let hasPrimary = try FileLink.filter(Column("episodeID") == ep.id!).fetchCount(db) > 0
+                        try FileLink(mediaFileID: file.id!, episodeID: ep.id!,
+                                     versionLabel: link.versionLabel ?? file.derivedVersionLabel,
+                                     isPrimary: !hasPrimary).insert(db, onConflict: .ignore)
+                    }
+                    file.kind = .episode
+                    file.updatedAt = Date()
+                    try file.update(db)
+                }
+                try db.execute(sql: "UPDATE extra SET movieID = NULL, seriesID = ? WHERE movieID = ?", arguments: [seriesID, movieID])
+                try db.execute(sql: "UPDATE OR IGNORE favorite SET movieID = NULL, seriesID = ? WHERE movieID = ?", arguments: [seriesID, movieID])
+                try db.execute(sql: "DELETE FROM favorite WHERE movieID = ?", arguments: [movieID])
+                try db.execute(sql: "UPDATE OR IGNORE watchlist SET movieID = NULL, seriesID = ? WHERE movieID = ?", arguments: [seriesID, movieID])
+                try db.execute(sql: "DELETE FROM watchlist WHERE movieID = ?", arguments: [movieID])
+                try db.execute(sql: "UPDATE OR IGNORE user_rating SET movieID = NULL, seriesID = ? WHERE movieID = ?", arguments: [seriesID, movieID])
+                try db.execute(sql: "DELETE FROM user_rating WHERE movieID = ?", arguments: [movieID])
+                try db.execute(sql: """
+                    DELETE FROM collection_item
+                    WHERE movieID = ?
+                      AND collectionID IN (SELECT collectionID FROM collection_item WHERE seriesID = ?)
+                    """, arguments: [movieID, seriesID])
+                try db.execute(sql: "UPDATE collection_item SET movieID = NULL, seriesID = ? WHERE movieID = ?", arguments: [seriesID, movieID])
+                try db.execute(sql: "DELETE FROM search_index WHERE kind = 'movie' AND itemID = ?", arguments: [movieID])
+                _ = try Movie.deleteOne(db, key: movieID)
+                try SearchIndex.update(seriesID: seriesID, in: db)
+                return .series(seriesID)
+
+            case (.series(let id), .movie), (.episode(let id), .movie):
+                let seriesID: Int64
+                if case .episode(let epID) = item {
+                    guard let ep = try Episode.fetchOne(db, key: epID) else { throw MetadataError.itemNotFound }
+                    seriesID = ep.seriesID
+                } else {
+                    seriesID = id
+                }
+                guard let series = try Series.fetchOne(db, key: seriesID) else { throw MetadataError.itemNotFound }
+                let episodes = try Episode.filter(Column("seriesID") == seriesID)
+                    .order(Column("seasonNumber"), Column("episodeNumber")).fetchAll(db)
+                let epIDs = episodes.compactMap(\.id)
+                var files: [(FileLink, MediaFile)] = []
+                if !epIDs.isEmpty {
+                    let links = try FileLink.filter(epIDs.contains(Column("episodeID"))).order(Column("id")).fetchAll(db)
+                    var seenFileIDs = Set<Int64>()
+                    for link in links where seenFileIDs.insert(link.mediaFileID).inserted {
+                        if let f = try MediaFile.fetchOne(db, key: link.mediaFileID) {
+                            files.append((link, f))
+                        }
+                    }
+                    _ = try FileLink.filter(epIDs.contains(Column("episodeID"))).deleteAll(db)
+                }
+                guard !files.isEmpty else { throw MetadataError.itemNotFound }
+                let movie = try LibraryLinker.findOrCreateMovie(
+                    ParsedMedia(kind: .movie, title: series.title, year: series.year), in: db)
+                guard let movieID = movie.id else { throw MetadataError.itemNotFound }
+                for (link, var file) in files {
+                    let hasPrimary = try FileLink.filter(Column("movieID") == movieID).fetchCount(db) > 0
+                    try FileLink(mediaFileID: file.id!, movieID: movieID,
+                                 versionLabel: link.versionLabel ?? file.derivedVersionLabel,
+                                 isPrimary: !hasPrimary).insert(db, onConflict: .ignore)
+                    file.kind = .movie
+                    file.updatedAt = Date()
+                    try file.update(db)
+                }
+                try db.execute(sql: "UPDATE extra SET seriesID = NULL, movieID = ? WHERE seriesID = ?", arguments: [movieID, seriesID])
+                try db.execute(sql: "UPDATE OR IGNORE favorite SET seriesID = NULL, movieID = ? WHERE seriesID = ?", arguments: [movieID, seriesID])
+                try db.execute(sql: "DELETE FROM favorite WHERE seriesID = ?", arguments: [seriesID])
+                try db.execute(sql: "UPDATE OR IGNORE watchlist SET seriesID = NULL, movieID = ? WHERE seriesID = ?", arguments: [movieID, seriesID])
+                try db.execute(sql: "DELETE FROM watchlist WHERE seriesID = ?", arguments: [seriesID])
+                try db.execute(sql: "UPDATE OR IGNORE user_rating SET seriesID = NULL, movieID = ? WHERE seriesID = ?", arguments: [movieID, seriesID])
+                try db.execute(sql: "DELETE FROM user_rating WHERE seriesID = ?", arguments: [seriesID])
+                try db.execute(sql: """
+                    DELETE FROM collection_item
+                    WHERE seriesID = ?
+                      AND collectionID IN (SELECT collectionID FROM collection_item WHERE movieID = ?)
+                    """, arguments: [seriesID, movieID])
+                try db.execute(sql: "UPDATE collection_item SET seriesID = NULL, movieID = ? WHERE seriesID = ?", arguments: [movieID, seriesID])
+                try db.execute(sql: "DELETE FROM search_index WHERE kind = 'series' AND itemID = ?", arguments: [seriesID])
+                _ = try Series.deleteOne(db, key: seriesID)
+                try SearchIndex.update(movieID: movieID, in: db)
+                return .movie(movieID)
+            }
+        }
+    }
+
     // MARK: Playlists
 
     @discardableResult
     public func createPlaylist(name: String) async throws -> Playlist {
-        try await database.writer.write { db in try Playlist(name: name).insertAndFetch(db) }
+        try await database.writer.write { db in try Playlist(profileID: Self.activeProfileID(db), name: name).insertAndFetch(db) }
     }
 
     public func renamePlaylist(id: Int64, name: String) async throws {

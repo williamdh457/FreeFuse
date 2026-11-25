@@ -54,7 +54,8 @@ public final class LocalSource: MediaSource {
             let v = try? u.resourceValues(forKeys: Set(keys))
             let name = u.lastPathComponent
             if (name.hasPrefix(".") && ![".ignore", ".nomedia", ".plexignore"].contains(name)) || name.hasPrefix("@eaDir") || name == "#recycle" { return nil }
-            let isDir = (v?.isDirectory ?? false) && !(v?.isPackage ?? false)
+            let isDiscDir = (v?.isDirectory ?? false) && ["BDMV", "VIDEO_TS"].contains(name.uppercased())
+            let isDir = (v?.isDirectory ?? false) && (!(v?.isPackage ?? false) || isDiscDir)
             return SourceEntry(name: name, isDirectory: isDir, size: isDir ? nil : v?.fileSize.map(Int64.init),
                                modified: v?.contentModificationDate, path: SourcePath.join(dir, name))
         }
@@ -70,6 +71,11 @@ public final class LocalSource: MediaSource {
             var u = root
             for c in SourcePath.components(s.path) { u.appendPathComponent(c) }
             return u
+        }
+        if entry.fileExtension == "strm" || url.pathExtension.lowercased() == "strm" {
+            let target = try STRMParser.parse(fileURL: url)
+            return PlayableItem(url: target.url, headers: target.headers, externalSubtitles: subs,
+                                title: entry.name, allowsCrossOriginRedirects: true)
         }
         return PlayableItem(url: url, externalSubtitles: subs, title: entry.name)
     }

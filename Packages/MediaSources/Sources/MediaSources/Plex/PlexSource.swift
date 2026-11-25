@@ -106,7 +106,9 @@ public struct PlexAccount: Sendable {
 }
 
 /// A Plex Media Server, browsed in Direct Mode and streamed straight from the Part file.
-public actor PlexSource: ServerLibrary {
+public actor PlexSource: ServerLibrary, InvalidatableHTTPSource {
+    nonisolated func invalidateHTTPConnections() { http.retire() }
+    nonisolated func ensureActiveHTTPConnection() throws { try http.checkActive() }
     public nonisolated let id: UUID
     public nonisolated let kind: SourceKind = .plex
     public nonisolated let displayName: String
@@ -115,18 +117,21 @@ public actor PlexSource: ServerLibrary {
     public nonisolated let client: PlexClientInfo
     public private(set) var token: String?
     private let keychain: KeychainStore?
+    public nonisolated let proxyRoute: SourceProxyRoute?
     private let http: HTTPClient
     private var negotiatedSessions: Set<String> = []
     private var stoppedSessions: Set<String> = []
 
     public init(id: UUID = UUID(), displayName: String? = nil, serverURL: URL, token: String? = nil,
-                keychain: KeychainStore? = nil, client: PlexClientInfo? = nil, session: URLSession? = nil) {
+                keychain: KeychainStore? = nil, client: PlexClientInfo? = nil, session: URLSession? = nil,
+                proxyRoute: SourceProxyRoute? = nil) {
         self.id = id
         self.displayName = displayName ?? serverURL.host() ?? "Plex"
         self.serverURL = serverURL
         self.keychain = keychain
         self.client = client ?? PlexClientInfo(clientIdentifier: id.uuidString)
-        self.http = HTTPClient(session: session)
+        self.proxyRoute = proxyRoute
+        self.http = HTTPClient(session: proxyRoute.map { URLSession(configuration: $0.sessionConfiguration()) } ?? session)
         self.token = token ?? (try? keychain?.string(.plexToken, for: id))
     }
 
@@ -219,13 +224,17 @@ public actor PlexSource: ServerLibrary {
         var full = item
         if full.versions.isEmpty || full.versions.allSatisfy({ $0.partKey == nil }) { full = try await self.item(id: item.id) }
         guard let v = version ?? full.versions.first, let key = v.partKey,
-              let url = PlexMapper.url(serverURL, key, token: token) else {
+              let location = PlexMapper.url(serverURL, key, token: token) else {
             throw MediaSourceError.notFound("no playable part for \(item.id)")
         }
+        let url = try ServerStreamURL.resolve(location.absoluteString, base: serverURL, allowCrossOrigin: true)
         let subs = v.subtitleStreams.filter(\.isExternal).compactMap(\.url)
-        return PlayableItem(url: url, headers: client.headers(token: token).filter { $0.key != "Accept" },
+        let sameOrigin = ServerStreamURL.sameOrigin(url, serverURL)
+        let headers = client.headers(token: sameOrigin ? token : nil).filter { $0.key != "Accept" }
+        return PlayableItem(url: url, headers: headers,
                             externalSubtitles: subs, title: full.title, itemID: item.id, mediaSourceID: v.id,
-                            resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil)
+                            resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil,
+                            allowsCrossOriginRedirects: proxyRoute != nil, proxyRoute: proxyRoute)
     }
 
     public func negotiatePlayback(for item: ServerItem, version: ServerMediaVersion?,
@@ -313,7 +322,7 @@ public actor PlexSource: ServerLibrary {
         let streams = list(part["Stream"])
         let method: ServerPlayMethod = decision == "transcode" || streams.contains(where: { ($0["decision"] as? String) == "transcode" }) ? .transcode : .directStream
         let playable = PlayableItem(url: url, headers: headers, title: full.title, itemID: item.id, mediaSourceID: selected.id,
-            resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil)
+            resumePosition: full.playbackPosition > 0 ? full.playbackPosition : nil, proxyRoute: proxyRoute)
         return ServerPlaybackSession(sourceID: id, playable: playable, playSessionID: sessionID, playMethod: method,
             requestedStartTime: options.startTime, streamKind: .hls)
     }
@@ -454,5 +463,15 @@ extension PlexSource {
                                                  "rating": value.map { String(format: "%g", min(10, max(0, $0))) } ?? "-1"])
         req.httpMethod = "PUT"
         _ = try await http.send(req)
+    }
+}
+
+extension PlexSource {
+    public func fetchBIFIndex(partID: String) async throws -> PlexBIFIndex {
+        guard !partID.isEmpty, partID.utf8.count <= 32, partID.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw MediaSourceError.invalidConfiguration("Invalid Plex part ID")
+        }
+        let request = try request("/library/parts/\(partID)/indexes/sd", query: [:])
+        return try await PlexBIFIndex(data: http.boundedData(request, byteLimit: 48 << 20))
     }
 }

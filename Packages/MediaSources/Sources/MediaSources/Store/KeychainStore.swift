@@ -9,6 +9,8 @@ public struct KeychainStore: Sendable {
     public enum Key: String, Sendable, CaseIterable {
         /// Login password (SMB, WebDAV, Jellyfin/Emby).
         case password
+        /// Password for an explicitly configured application-level proxy.
+        case proxyPassword
         /// Server session token (+ user id) as JSON, see `ServerSession`.
         case session
         /// Plex account / server token.
@@ -19,6 +21,14 @@ public struct KeychainStore: Sendable {
         case cloudCredential
         /// Monotonic configuration revision for a source, preventing stale clients from overwriting sessions.
         case configRevision
+        /// Authorization-bearing URLSession resume state for one download.
+        case downloadResume
+        /// Original source and item so an expiring URL or reader can be rebuilt.
+        case downloadOrigin
+        /// HMAC key protecting persisted historical download root directories (`roots.json`).
+        case downloadRoots
+        /// User-supplied playback webhook URL, which can contain a secret path or query.
+        case webhookEndpoint
     }
 
     public struct ServerSession: Codable, Sendable, Equatable {

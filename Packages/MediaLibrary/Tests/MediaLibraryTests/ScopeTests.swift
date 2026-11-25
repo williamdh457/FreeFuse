@@ -90,4 +90,50 @@ struct ScopeTests {
         #expect(hits.count == 1)
         #expect(hits.first?.movie.matchKey.hasPrefix("server:") == true)
     }
+
+    @Test func upNextNeverSkipsOfflineEpisodeAcrossSources() async throws {
+        let db = try LibraryDatabase.inMemory()
+        let store = LibraryStore(database: db)
+        let ids = try await db.writer.write { db -> (Int64, Int64, Int64, Int64, Int64) in
+            let srcA = try Source(name: "Emby", kind: .emby, rootPath: "freefuse-source://emby/tv", isOnline: false).insertAndFetch(db)
+            let srcB = try Source(name: "NAS", kind: .smb, rootPath: "smb://nas/tv", isOnline: true).insertAndFetch(db)
+            let series = try Series(title: "Test Show", sortTitle: "test show", matchKey: "test:show").insertAndFetch(db)
+            let season = try Season(seriesID: series.id!, seasonNumber: 1).insertAndFetch(db)
+            let e1 = try Episode(seriesID: series.id!, seasonID: season.id!, seasonNumber: 1, episodeNumber: 1, title: "Ep 1").insertAndFetch(db)
+            let e2 = try Episode(seriesID: series.id!, seasonID: season.id!, seasonNumber: 1, episodeNumber: 2, title: "Ep 2").insertAndFetch(db)
+            let e3 = try Episode(seriesID: series.id!, seasonID: season.id!, seasonNumber: 1, episodeNumber: 3, title: "Ep 3").insertAndFetch(db)
+            // Source A (offline) has E1, E2, E3. Source B (online) has E1 and E3 only (missing E2).
+            for (ep, idx) in [(e1, 1), (e2, 2), (e3, 3)] {
+                let fa = try MediaFile(sourceID: srcA.id!, path: "a/\(idx).mkv", url: "freefuse://emby/a/\(idx)", fileName: "\(idx).mkv", size: 100, modifiedAt: Date()).insertAndFetch(db)
+                try FileLink(mediaFileID: fa.id!, episodeID: ep.id!).insert(db)
+            }
+            for (ep, idx) in [(e1, 1), (e3, 3)] {
+                let fb = try MediaFile(sourceID: srcB.id!, path: "b/\(idx).mkv", url: "file:///nas/b/\(idx).mkv", fileName: "\(idx).mkv", size: 100, modifiedAt: Date()).insertAndFetch(db)
+                try FileLink(mediaFileID: fb.id!, episodeID: ep.id!).insert(db)
+            }
+            return (srcA.id!, srcB.id!, e1.id!, e2.id!, e3.id!)
+        }
+        try await store.updatePlaybackProgress(.episode(ids.2), position: 1190, duration: 1200, at: Date())
+
+        // With hideOffline = true (Home), E2 is offline: must NOT skip E2 and recommend E3.
+        let hidden = try await store.continueWatching(scope: SourceScope(hideOffline: true))
+        #expect(hidden.isEmpty)
+        #expect(try await store.continueWatching(limit: 0, scope: SourceScope(hideOffline: true)).isEmpty)
+
+        // With hideOffline = false, E2 is returned and marked offline.
+        let shown = try await store.continueWatching(scope: SourceScope(hideOffline: false))
+        #expect(shown.count == 1)
+        #expect(shown.first?.ref == .episode(ids.3))
+        #expect(shown.first?.isOffline == true)
+
+        // Once Source B also has E2 (overlapping online copy), E2 appears online even with hideOffline = true.
+        try await db.writer.write { db in
+            let fb2 = try MediaFile(sourceID: ids.1, path: "b/2.mkv", url: "file:///nas/b/2.mkv", fileName: "2.mkv", size: 100, modifiedAt: Date()).insertAndFetch(db)
+            try FileLink(mediaFileID: fb2.id!, episodeID: ids.3).insert(db)
+        }
+        let overlapped = try await store.continueWatching(scope: SourceScope(hideOffline: true))
+        #expect(overlapped.count == 1)
+        #expect(overlapped.first?.ref == .episode(ids.3))
+        #expect(overlapped.first?.isOffline == false)
+    }
 }

@@ -186,7 +186,334 @@ struct FilenameParserTests {
 
     @Test func videoExtensions() {
         #expect(FilenameParser.isVideoFile("a.MKV"))
+        #expect(FilenameParser.isVideoFile("Movie (2024).strm"))
+        #expect(FilenameParser.isVideoFile("Episode.01.STRM"))
         #expect(!FilenameParser.isVideoFile("a.srt"))
         #expect(!FilenameParser.isVideoFile("movie.nfo"))
+    }
+
+    @Test func strmPathsParseLikeNormalMedia() {
+        let m = FilenameParser.parse(path: "Movies/Inception (2010).strm")
+        #expect(m.kind == .movie)
+        #expect(m.title == "Inception")
+        #expect(m.year == 2010)
+
+        let e = FilenameParser.parse(path: "Shows/Frieren/Frieren - 07.strm")
+        #expect(e.kind == .episode)
+        #expect(e.title == "Frieren")
+        #expect(e.season == 1)
+        #expect(e.episode == 7)
+    }
+
+    @Test func animeMultiBracketsAndFlatEpisodes() {
+        let p1 = FilenameParser.parse(path: "[SubGroup][Show Name][01][1080P][HEVC].mkv")
+        #expect(p1.kind == .episode)
+        #expect(p1.title == "Show Name")
+        #expect(p1.season == 1)
+        #expect(p1.episode == 1)
+        #expect(p1.episodeTitle == nil)
+
+        let p2 = FilenameParser.parse(path: "[SubsPlease] Sousou no Frieren - 28 (1080p) [ABCDEF12].mkv")
+        #expect(p2.kind == .episode)
+        #expect(p2.title == "Sousou no Frieren")
+        #expect(p2.season == 1)
+        #expect(p2.episode == 28)
+        #expect(p2.resolution == "1080p")
+        #expect(p2.episodeTitle == nil)
+
+        let p3 = FilenameParser.parse(path: "【幻樱字幕组】【4月新番】作品名 [01][1080P][简日内嵌].mp4")
+        #expect(p3.kind == .episode)
+        #expect(p3.title == "作品名")
+        #expect(p3.season == 1)
+        #expect(p3.episode == 1)
+        #expect(p3.episodeTitle == nil)
+
+        let p4 = FilenameParser.parse(path: "[SubGroup][4月新番][Show Name][01][1080p].mkv")
+        #expect(p4.kind == .episode)
+        #expect(p4.title == "Show Name")
+        #expect(p4.episode == 1)
+
+        let p5 = FilenameParser.parse(path: "[SubGroup][UnknownTag] 作品名 [01].mkv")
+        #expect(p5.kind == .episode)
+        #expect(p5.title == "作品名")
+        #expect(p5.episode == 1)
+
+        let p6 = FilenameParser.parse(path: "[Show Name] [01] [1080p].mkv")
+        #expect(p6.kind == .episode)
+        #expect(p6.title == "Show Name")
+        #expect(p6.episode == 1)
+
+        let frierenExisting = FilenameParser.parse(path: "Anime/Frieren/Season 1/[SubsPlease] Frieren - 07 [1080p].mkv")
+        #expect(frierenExisting.episode == 7)
+        #expect(frierenExisting.episodeTitle == nil)
+
+        let flatDash = FilenameParser.parse(path: "Show Name - 01.mkv")
+        #expect(flatDash.kind == .episode)
+        #expect(flatDash.title == "Show Name")
+        #expect(flatDash.season == 1)
+        #expect(flatDash.episode == 1)
+
+        let flatBracket = FilenameParser.parse(path: "[Sub] Show [12].mkv")
+        #expect(flatBracket.kind == .episode)
+        #expect(flatBracket.title == "Show")
+        #expect(flatBracket.episode == 12)
+
+        let flatEP = FilenameParser.parse(path: "Show EP05.mkv")
+        #expect(flatEP.kind == .episode)
+        #expect(flatEP.title == "Show")
+        #expect(flatEP.episode == 5)
+
+        let bracketedShowDash = FilenameParser.parse(path: "[SubGroup] [Show Name] - 01 [1080p].mkv")
+        #expect(bracketedShowDash.kind == .episode)
+        #expect(bracketedShowDash.title == "Show Name")
+        #expect(bracketedShowDash.season == 1)
+        #expect(bracketedShowDash.episode == 1)
+
+        let tripleBracketDash = FilenameParser.parse(path: "【幻樱字幕组】【4月新番】【作品名】 - 01 [1080p].mkv")
+        #expect(tripleBracketDash.kind == .episode)
+        #expect(tripleBracketDash.title == "作品名")
+        #expect(tripleBracketDash.season == 1)
+        #expect(tripleBracketDash.episode == 1)
+
+        let compactBracketDash = FilenameParser.parse(path: "[SubGroup][Show Name] - 01 [1080p].mkv")
+        #expect(compactBracketDash.kind == .episode)
+        #expect(compactBracketDash.title == "Show Name")
+        #expect(compactBracketDash.season == 1)
+        #expect(compactBracketDash.episode == 1)
+
+        let bracketSxxExx = FilenameParser.parse(path: "[SubGroup][Show Name] S01E01.mkv")
+        #expect(bracketSxxExx.kind == .episode)
+        #expect(bracketSxxExx.title == "Show Name")
+        #expect(bracketSxxExx.season == 1)
+        #expect(bracketSxxExx.episode == 1)
+
+        let jointCn = FilenameParser.parse(path: "【喵萌奶茶屋】&【LoliHouse】间谍过家家 - 25 [1080p].mkv")
+        #expect(jointCn.kind == .episode)
+        #expect(jointCn.title == "间谍过家家")
+        #expect(jointCn.season == 1)
+        #expect(jointCn.episode == 25)
+
+        let jointEn = FilenameParser.parse(path: "【DMG】&【SumiSora】Show Name - 01 [1080p].mkv")
+        #expect(jointEn.kind == .episode)
+        #expect(jointEn.title == "Show Name")
+        #expect(jointEn.season == 1)
+        #expect(jointEn.episode == 1)
+
+        let jointPlus = FilenameParser.parse(path: "【组A】+【组B】作品名 - 02 [1080p].mkv")
+        #expect(jointPlus.kind == .episode)
+        #expect(jointPlus.title == "作品名")
+        #expect(jointPlus.season == 1)
+        #expect(jointPlus.episode == 2)
+
+        let tvTwoLevel = FilenameParser.parse(path: "TV/Show Name/01.mkv")
+        #expect(tvTwoLevel.kind == .episode)
+        #expect(tvTwoLevel.title == "Show Name")
+        #expect(tvTwoLevel.season == 1)
+        #expect(tvTwoLevel.episode == 1)
+
+        let animeTwoLevel = FilenameParser.parse(path: "Anime/Show Name/02 - Episode Title.mkv")
+        #expect(animeTwoLevel.kind == .episode)
+        #expect(animeTwoLevel.title == "Show Name")
+        #expect(animeTwoLevel.season == 1)
+        #expect(animeTwoLevel.episode == 2)
+        #expect(animeTwoLevel.episodeTitle == "Episode Title")
+    }
+
+    @Test func animeAbsoluteEpisodeNumbers() {
+        let op1 = FilenameParser.parse(path: "One Piece 1085.mkv")
+        #expect(op1.kind == .episode)
+        #expect(op1.title == "One Piece")
+        #expect(op1.season == 1)
+        #expect(op1.episode == 1085)
+
+        let op2 = FilenameParser.parse(path: "[SubsPlease] One Piece - 1085 (1080p).mkv")
+        #expect(op2.kind == .episode)
+        #expect(op2.title == "One Piece")
+        #expect(op2.episode == 1085)
+
+        let op3 = FilenameParser.parse(path: "[SubsPlease] One Piece - 1080 (1080p).mkv")
+        #expect(op3.kind == .episode)
+        #expect(op3.title == "One Piece")
+        #expect(op3.episode == 1080)
+
+        let conan = FilenameParser.parse(path: "Detective Conan - 1120.mkv")
+        #expect(conan.kind == .episode)
+        #expect(conan.title == "Detective Conan")
+        #expect(conan.episode == 1120)
+
+        let opWithParentYear = FilenameParser.parse(path: "One Piece (1999)/One Piece 1085.mkv")
+        #expect(opWithParentYear.kind == .episode)
+        #expect(opWithParentYear.title == "One Piece")
+        #expect(opWithParentYear.year == 1999)
+        #expect(opWithParentYear.episode == 1085)
+
+        let naruto = FilenameParser.parse(path: "Naruto 220 [1080p].mkv")
+        #expect(naruto.kind == .episode)
+        #expect(naruto.title == "Naruto")
+        #expect(naruto.episode == 220)
+
+        let seasonAbs = FilenameParser.parse(path: "One Piece/Season 1/1085.mkv")
+        #expect(seasonAbs.kind == .episode)
+        #expect(seasonAbs.title == "One Piece")
+        #expect(seasonAbs.season == 1)
+        #expect(seasonAbs.episode == 1085)
+
+        let opWithYearAndTech = FilenameParser.parse(path: "One Piece 1085 (2023) [1080p].mkv")
+        #expect(opWithYearAndTech.kind == .episode)
+        #expect(opWithYearAndTech.title == "One Piece")
+        #expect(opWithYearAndTech.season == 1)
+        #expect(opWithYearAndTech.episode == 1085)
+        #expect(opWithYearAndTech.episodeTitle == nil)
+
+        let opGroupYear = FilenameParser.parse(path: "[SubGroup] One Piece 1085 (2023).mkv")
+        #expect(opGroupYear.kind == .episode)
+        #expect(opGroupYear.title == "One Piece")
+        #expect(opGroupYear.season == 1)
+        #expect(opGroupYear.episode == 1085)
+
+        let opAnimeDirYear = FilenameParser.parse(path: "Anime/One Piece 1085 (2023).mkv")
+        #expect(opAnimeDirYear.kind == .episode)
+        #expect(opAnimeDirYear.title == "One Piece")
+        #expect(opAnimeDirYear.season == 1)
+        #expect(opAnimeDirYear.episode == 1085)
+    }
+
+    @Test func animeFalsePositiveGuards() {
+        let br = FilenameParser.parse(path: "Blade Runner 2049 (2017).mkv")
+        #expect(br.kind == .movie)
+        #expect(br.title == "Blade Runner 2049")
+        #expect(br.year == 2017)
+
+        let dune = FilenameParser.parse(path: "Dune Part 2 (2024).mkv")
+        #expect(dune.kind == .movie)
+        #expect(dune.title == "Dune Part 2")
+        #expect(dune.year == 2024)
+
+        let f451 = FilenameParser.parse(path: "Movies/Fahrenheit 451 (2018)/Fahrenheit 451.mkv")
+        #expect(f451.kind == .movie)
+        #expect(f451.title == "Fahrenheit 451")
+        #expect(f451.year == 2018)
+
+        let m300 = FilenameParser.parse(path: "[300] (2006).mkv")
+        #expect(m300.kind == .movie)
+        #expect(m300.title == "300")
+        #expect(m300.year == 2006)
+
+        let bracketMovie = FilenameParser.parse(path: "[Movie Name][2024].mkv")
+        #expect(bracketMovie.kind == .movie)
+        #expect(bracketMovie.title == "Movie Name")
+        #expect(bracketMovie.year == 2024)
+
+        #expect(FilenameParser.parse(path: "Movies/Movie [1080].mkv").kind == .movie)
+        #expect(FilenameParser.parse(path: "Movies/Movie - 2.mkv").kind == .movie)
+
+        let codec51 = FilenameParser.parse(path: "Movies/Some.Film.2024.1080p.x264.5.1.mkv")
+        #expect(codec51.kind == .movie)
+        #expect(codec51.title == "Some Film")
+        #expect(codec51.year == 2024)
+
+        let pelham = FilenameParser.parse(path: "The Taking of Pelham 123 (2009).mkv")
+        #expect(pelham.kind == .movie)
+        #expect(pelham.title == "The Taking of Pelham 123")
+        #expect(pelham.year == 2009)
+
+        let pelhamTech = FilenameParser.parse(path: "The Taking of Pelham 123 (2009) [1080p].mkv")
+        #expect(pelhamTech.kind == .movie)
+        #expect(pelhamTech.title == "The Taking of Pelham 123")
+        #expect(pelhamTech.year == 2009)
+
+        let thx = FilenameParser.parse(path: "THX 1138.1971.mkv")
+        #expect(thx.kind == .movie)
+        #expect(thx.title == "THX 1138")
+        #expect(thx.year == 1971)
+
+        let thxParen = FilenameParser.parse(path: "THX 1138 (1971).mkv")
+        #expect(thxParen.kind == .movie)
+        #expect(thxParen.title == "THX 1138")
+        #expect(thxParen.year == 1971)
+
+        let movie200 = FilenameParser.parse(path: "Movies/Title (1999)/Title 200.mkv")
+        #expect(movie200.kind == .movie)
+        #expect(movie200.title == "Title 200")
+        #expect(movie200.year == nil)
+
+        let flat200WithYearFolder = FilenameParser.parse(path: "Title (1999)/Title 200.mkv")
+        #expect(flat200WithYearFolder.kind == .movie)
+        #expect(flat200WithYearFolder.title == "Title 200")
+        #expect(flat200WithYearFolder.year == nil)
+
+        let matched200WithYearFolder = FilenameParser.parse(path: "Movies/Title 200 (1999)/Title 200.mkv")
+        #expect(matched200WithYearFolder.kind == .movie)
+        #expect(matched200WithYearFolder.title == "Title 200")
+        #expect(matched200WithYearFolder.year == 1999)
+
+        let moviesF451 = FilenameParser.parse(path: "Movies/Fahrenheit 451.mkv")
+        #expect(moviesF451.kind == .movie)
+        #expect(moviesF451.title == "Fahrenheit 451")
+
+        let flatF451 = FilenameParser.parse(path: "Fahrenheit 451.mkv")
+        #expect(flatF451.kind == .movie)
+        #expect(flatF451.title == "Fahrenheit 451")
+
+        let f451Year = FilenameParser.parse(path: "Fahrenheit 451 (2018).mkv")
+        #expect(f451Year.kind == .movie)
+        #expect(f451Year.title == "Fahrenheit 451")
+        #expect(f451Year.year == 2018)
+
+        let mob100 = FilenameParser.parse(path: "Mob Psycho 100.mkv")
+        #expect(mob100.kind == .movie)
+        #expect(mob100.title == "Mob Psycho 100")
+
+        let movies300 = FilenameParser.parse(path: "Movies/300 (2006)/300.mkv")
+        #expect(movies300.kind == .movie)
+        #expect(movies300.title == "300")
+        #expect(movies300.year == 2006)
+
+        let tvMovies300 = FilenameParser.parse(path: "TV/Movies/300.mkv")
+        #expect(tvMovies300.kind == .movie)
+        #expect(tvMovies300.title == "300")
+    }
+
+    @Test func airDateEpisodesAndGuards() {
+        let p1 = FilenameParser.parse(path: "Show.2024-03-15.1080p.mkv")
+        #expect(p1.kind == .episode)
+        #expect(p1.title == "Show")
+        #expect(p1.season == 2024)
+        #expect(p1.episode == 315)
+        #expect(p1.airDate == "2024-03-15")
+
+        let p2 = FilenameParser.parse(path: "The.Daily.Show.2024.03.16.720p.mkv")
+        #expect(p2.kind == .episode)
+        #expect(p2.title == "The Daily Show")
+        #expect(p2.season == 2024)
+        #expect(p2.episode == 316)
+        #expect(p2.airDate == "2024-03-16")
+
+        let movieWithDate = FilenameParser.parse(path: "Title (1999) 2024-03-15.mkv")
+        #expect(movieWithDate.kind == .movie)
+        #expect(movieWithDate.title == "Title")
+        #expect(movieWithDate.year == 1999)
+        #expect(movieWithDate.airDate == nil)
+
+        let movieFolderDate = FilenameParser.parse(path: "Movies/Film.2024-03-15.1080p.mkv")
+        #expect(movieFolderDate.kind == .movie)
+    }
+
+    @Test func discFolderPaths() {
+        let bdmv = FilenameParser.parse(path: "Movies/Avatar (2009)/BDMV")
+        #expect(bdmv.kind == .movie)
+        #expect(bdmv.title == "Avatar")
+        #expect(bdmv.year == 2009)
+
+        let dvd = FilenameParser.parse(path: "Movies/The.Matrix.1999/VIDEO_TS")
+        #expect(dvd.kind == .movie)
+        #expect(dvd.title == "The Matrix")
+        #expect(dvd.year == 1999)
+
+        let multiDisc = FilenameParser.parse(path: "Movies/Avatar (2009)/Disc 1/BDMV")
+        #expect(multiDisc.kind == .movie)
+        #expect(multiDisc.title == "Avatar")
+        #expect(multiDisc.year == 2009)
+        #expect(multiDisc.versionLabel == "Disc 1")
     }
 }

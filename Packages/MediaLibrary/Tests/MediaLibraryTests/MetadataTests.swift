@@ -269,8 +269,8 @@ struct SpyProvider: MetadataProvider {
 @Suite("MetadataPipeline")
 struct PipelineTests {
     @Test func standardOrder() {
-        #expect(MetadataPipeline.standard().providers.map(\.id) == ["nfo", "tvmaze", "filename"])
-        #expect(MetadataPipeline.standard(tmdb: .apiKey("k")).providers.map(\.id) == ["nfo", "tmdb", "tvmaze", "filename"])
+        #expect(MetadataPipeline.standard().providers.map(\.id) == ["nfo", "bangumi", "tvmaze", "filename"])
+        #expect(MetadataPipeline.standard(tmdb: .apiKey("k")).providers.map(\.id) == ["nfo", "tmdb", "bangumi", "tvmaze", "filename"])
         #expect(MetadataPipeline.offline.providers.map(\.id) == ["nfo", "filename"])
     }
 
@@ -462,6 +462,99 @@ struct MetadataManagerTests {
         #expect(detail.genres.count == 2)
         #expect(detail.seasons.first?.season.posterURL != nil)
     }
+
+    @Test func automaticCollectionSortsChronologicallyRegardlessOfScanOrder() async throws {
+        let db = try LibraryDatabase.inMemory()
+        let collectionInfo = CollectionInfo(tmdbID: 9999, name: "Trilogy")
+        let p2 = StubMovieProvider(id: "stub", moviesByTitle: [
+            "Part Three": MovieMetadata(title: "Part Three", year: 2021, releaseDate: "2021-12-22", tmdbID: 303, collection: collectionInfo, sources: ["tmdb"]),
+            "Part Two": MovieMetadata(title: "Part Two", year: 2003, releaseDate: "2003-05-15", tmdbID: 302, collection: collectionInfo, sources: ["tmdb"]),
+            "Part One": MovieMetadata(title: "Part One", year: 1999, releaseDate: "1999-03-31", tmdbID: 301, collection: collectionInfo, sources: ["tmdb"]),
+        ])
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Part Three (2021).mkv")
+        try tmp.file("Part Two (2003).mkv")
+        try tmp.file("Part One (1999).mkv")
+
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [p2, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        _ = try await scanner.scanAndWait(sourceID: source.id!)
+
+        let store = LibraryStore(database: db)
+        let movies = try await store.movies()
+        let m3 = try #require(movies.first { $0.movie.title == "Part Three" })
+        let m2 = try #require(movies.first { $0.movie.title == "Part Two" })
+        let m1 = try #require(movies.first { $0.movie.title == "Part One" })
+        // Refresh in reverse chronological order.
+        try await manager.refreshMovie(id: m3.id)
+        try await manager.refreshMovie(id: m2.id)
+        try await manager.refreshMovie(id: m1.id)
+
+        let collections = try await store.collections()
+        let col = try #require(collections.first)
+        #expect(col.effectiveSortOrder == .releaseDate)
+        let items = try await store.collectionItems(collectionID: col.id!)
+        #expect(items.map(\.title) == ["Part One", "Part Two", "Part Three"])
+        let positions = try await db.reader.read { db in
+            try CollectionItem.filter(Column("collectionID") == col.id!).order(Column("position")).fetchAll(db).map(\.movieID)
+        }
+        #expect(positions == [m1.id, m2.id, m3.id])
+    }
+
+    @Test func foldedDiscDirectoryLoadsMovieNamedNFOAndArtwork() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("MovieA (2021)/BDMV/index.bdmv")
+        try tmp.file("MovieA (2021)/MovieA (2021).nfo", contents: """
+            <movie><title>电影甲</title><year>2021</year><plot>蓝光目录同名NFO</plot></movie>
+            """)
+        try tmp.file("MovieA (2021)/MovieA (2021)-poster.jpg")
+
+        try tmp.file("Avatar (2009)/Disc 1/BDMV/index.bdmv")
+        try tmp.file("Avatar (2009)/Disc 2/BDMV/index.bdmv")
+        try tmp.file("Avatar (2009)/Avatar (2009).nfo", contents: """
+            <movie><title>阿凡达</title><year>2009</year><plot>多碟外层目录NFO</plot></movie>
+            """)
+        try tmp.file("Avatar (2009)/poster.jpg")
+
+        try tmp.file("MovieB (2022)/VIDEO_TS/VTS_01_1.VOB", contents: "vob1")
+        try tmp.file("MovieB (2022)/MovieB (2022).nfo", contents: """
+            <movie><title>电影乙</title><year>2022</year><plot>DVD目录同名NFO</plot></movie>
+            """)
+
+        let db = try LibraryDatabase.inMemory()
+        let manager = MetadataManager(database: db, pipeline: .offline)
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), metadata: manager)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        _ = try await scanner.scanAndWait(sourceID: source.id!)
+
+        let store = LibraryStore(database: db)
+        let movies = try await store.movies(sort: .title)
+        #expect(movies.count == 3)
+
+        let movieA = try #require(movies.first { $0.movie.title == "电影甲" })
+        #expect(movieA.movie.overview == "蓝光目录同名NFO")
+        #expect(movieA.movie.metadataSource == "nfo")
+        #expect(movieA.movie.posterURL?.hasSuffix("MovieA%20(2021)-poster.jpg") == true)
+
+        let avatar = try #require(movies.first { $0.movie.title == "阿凡达" })
+        #expect(avatar.movie.overview == "多碟外层目录NFO")
+        #expect(avatar.movie.metadataSource == "nfo")
+        #expect(avatar.movie.posterURL?.hasSuffix("poster.jpg") == true)
+
+        let movieB = try #require(movies.first { $0.movie.title == "电影乙" })
+        #expect(movieB.movie.overview == "DVD目录同名NFO")
+        #expect(movieB.movie.metadataSource == "nfo")
+    }
+}
+
+private struct StubMovieProvider: MetadataProvider {
+    let id: String
+    let moviesByTitle: [String: MovieMetadata]
+    func movieMetadata(for query: MetadataQuery) async throws -> MovieMetadata? { moviesByTitle[query.title] }
+    func seriesMetadata(for query: MetadataQuery) async throws -> SeriesMetadata? { nil }
 }
 
 extension LibraryStore {

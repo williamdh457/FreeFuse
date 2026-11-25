@@ -57,19 +57,27 @@ public actor LibraryScanner {
     public let prober: any MediaProber
     public let metadata: MetadataManager?
     public let probeConcurrency: Int
+    public let diskProfileDetector: DiskProfileDetector
     /// 每次启动一个 probe 任务前的等待（默认 0 = 不等待）。用来错开磁盘读取与网络探测的峰值。
     public var probeSpacing: Duration = .milliseconds(0)
+    /// 外接/机械盘护盘：默认跳过扫盘阶段的打开探测，并在按需探测时强制单并发 + 80ms 间隔 + IO 限速。
+    public var respectsDiskProtection: Bool = true
+    public var preCacheDetailsForProtectedDisks: Bool = false
 
     /// 设置探测间隔（跨 actor 调用入口；Backend 在本地来源上设 15 毫秒）。
     public func setProbeSpacing(_ spacing: Duration) { probeSpacing = spacing }
+    public func setRespectsDiskProtection(_ enabled: Bool) { respectsDiskProtection = enabled }
+    public func setPreCacheDetailsForProtectedDisks(_ enabled: Bool) { preCacheDetailsForProtectedDisks = enabled }
     private var scanning: Set<Int64> = []
 
     public init(database: LibraryDatabase, prober: any MediaProber = FFProbeMediaProber(),
-                metadata: MetadataManager? = nil, probeConcurrency: Int = 4) {
+                metadata: MetadataManager? = nil, probeConcurrency: Int = 4,
+                diskProfileDetector: DiskProfileDetector = .shared) {
         self.database = database
         self.prober = prober
         self.metadata = metadata
         self.probeConcurrency = max(1, probeConcurrency)
+        self.diskProfileDetector = diskProfileDetector
     }
 
     // MARK: Sources
@@ -122,14 +130,22 @@ public actor LibraryScanner {
         }
         guard source.kind == .local || access != nil else { throw ScanError.unsupportedSource(source.kind) }
         emit(.enumerating, 0, 0, nil)
+        let isDiskProtected: Bool
+        let skipProbeForDiskProtection: Bool
         let inventory: ScanInventory
-        if let access { inventory = try await access.inventory() }
-        else {
+        if let access {
+            isDiskProtected = access.isDiskProtected
+            skipProbeForDiskProtection = false
+            inventory = try await access.inventory()
+        } else {
             let root = URL(fileURLWithPath: source.rootPath)
             var directory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: root.path, isDirectory: &directory), directory.boolValue else {
                 throw ScanError.rootNotReachable(root.path)
             }
+            let profile = diskProfileDetector.detect(url: root)
+            isDiskProtected = respectsDiskProtection && profile.isProtectedByDefault
+            skipProbeForDiskProtection = isDiskProtected && !preCacheDetailsForProtectedDisks
             let enumeration = Task.detached(priority: .utility) { try Self.enumerateInventory(root: root) }
             inventory = try await withTaskCancellationHandler { try await enumeration.value } onCancel: { enumeration.cancel() }
         }
@@ -147,7 +163,12 @@ public actor LibraryScanner {
         var restoredIDs: [Int64] = []
         for file in found {
             if let old = existingByPath[file.relativePath] {
-                if old.size == file.size, abs(old.modifiedAt.timeIntervalSince(file.modifiedAt)) < 1, (old.probedAt != nil || (old.probeState == "deferred" && access?.preCacheDetails == false)) {
+                let isStrm = file.url.pathExtension.lowercased() == "strm"
+                let isDiscDeferred = old.container == "bdmv" || old.container == "video_ts"
+                let deferredAccepted = old.probeState == "deferred"
+                    && (access?.preCacheDetails == false || skipProbeForDiskProtection || isStrm || isDiscDeferred)
+                if old.size == file.size, abs(old.modifiedAt.timeIntervalSince(file.modifiedAt)) < 1,
+                   (old.probedAt != nil || deferredAccepted) {
                     if old.isMissing, let id = old.id { restoredIDs.append(id) } else { summary.unchanged += 1 }
                 } else {
                     toProbe.append(file)
@@ -160,7 +181,7 @@ public actor LibraryScanner {
         let missingIDs = existing.filter { !$0.isMissing && !foundPaths.contains($0.path) && inventory.confirmsAbsence(of: $0.path) }.compactMap(\.id)
 
         // 2. Probe new / changed files.
-        let probes = try await probeAll(toProbe, access: access, emit: emit)
+        let probes = try await probeAll(toProbe, access: access, isDiskProtected: isDiskProtected, skipProbeForDiskProtection: skipProbeForDiskProtection, emit: emit)
         try Task.checkCancellation()
 
         // 3. Write files and links.
@@ -210,7 +231,31 @@ public actor LibraryScanner {
                   AND NOT EXISTS (SELECT 1 FROM extra x WHERE x.mediaFileID = f.id)
                 ORDER BY f.path
                 """, arguments: [sourceID])
-            let parsed = unlinked.map { ($0, FilenameParser.parse(path: $0.path)) }
+            let parsed = unlinked.map { file -> (MediaFile, ParsedMedia) in
+                var p = FilenameParser.parse(path: file.path)
+                if p.title.isEmpty, let url = file.fileURL, url.isFileURL {
+                    let nameUpper = url.lastPathComponent.uppercased()
+                    if nameUpper == "BDMV" || nameUpper == "VIDEO_TS" {
+                        var parentDir = url.deletingLastPathComponent()
+                        if FilenameParser.isDiscNumberFolder(parentDir.lastPathComponent) {
+                            if p.versionLabel == nil { p.versionLabel = parentDir.lastPathComponent }
+                            parentDir = parentDir.deletingLastPathComponent()
+                        }
+                        let folderParsed = FilenameParser.cleanTitle(FilenameParser.stripTags(parentDir.lastPathComponent))
+                        if !folderParsed.title.isEmpty, !FilenameParser.isGenericName(folderParsed.title) {
+                            p.title = folderParsed.title
+                            p.year = p.year ?? folderParsed.year
+                        } else {
+                            let sourceParsed = FilenameParser.cleanTitle(FilenameParser.stripTags(source.name))
+                            if !sourceParsed.title.isEmpty, !FilenameParser.isGenericName(sourceParsed.title) {
+                                p.title = sourceParsed.title
+                                p.year = p.year ?? sourceParsed.year
+                            }
+                        }
+                    }
+                }
+                return (file, p)
+            }
             var movieIDs = Set<Int64>(), seriesIDs = Set<Int64>()
             let moviesBefore = Set(try Int64.fetchAll(db, sql: "SELECT id FROM movie"))
             let seriesBefore = Set(try Int64.fetchAll(db, sql: "SELECT id FROM series"))
@@ -279,12 +324,17 @@ public actor LibraryScanner {
     }
 
     private func probeAll(_ files: [FoundFile], access: (any LibraryScanAccess)?,
+                          isDiskProtected: Bool, skipProbeForDiskProtection: Bool,
                           emit: @escaping @Sendable (ScanProgress.Phase, Int, Int, String?) -> Void) async throws
         -> [String: ProbeOutcome] {
         guard !files.isEmpty else { return [:] }
+        if skipProbeForDiskProtection {
+            emit(.probing, files.count, files.count, nil)
+            return Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, ProbeOutcome(result: ProbeResult(), error: nil)) })
+        }
         let prober = prober
-        let limit = probeConcurrency
-        let spacing = probeSpacing
+        let limit = isDiskProtected ? 1 : probeConcurrency
+        let spacing = isDiskProtected ? max(probeSpacing, .milliseconds(80)) : probeSpacing
         emit(.probing, 0, files.count, nil)
         return try await withThrowingTaskGroup(of: (String, ProbeOutcome).self) { group in
             var results: [String: ProbeOutcome] = [:]
@@ -295,7 +345,16 @@ public actor LibraryScanner {
                     // 错开启动：间隔为 0 时直接开始；等待发生在任务内部，不会拖住已有结果的收集。
                     if spacing > .zero { try? await Task.sleep(for: spacing) }
                     do {
-                        return (file.relativePath, ProbeOutcome(result: try await (access.map { access in { try await access.probe(file) } } ?? { try await prober.probe(url: file.url) })()))
+                        if access == nil && file.url.pathExtension.lowercased() == "strm" {
+                            return (file.relativePath, ProbeOutcome(result: ProbeResult(), error: nil))
+                        }
+                        if let access {
+                            return (file.relativePath, ProbeOutcome(result: try await access.probe(file), error: nil))
+                        }
+                        if isDiskProtected, let ff = prober as? FFProbeMediaProber {
+                            return (file.relativePath, ProbeOutcome(result: try await ff.probe(url: file.url, options: .diskProtected), error: nil))
+                        }
+                        return (file.relativePath, ProbeOutcome(result: try await prober.probe(url: file.url), error: nil))
                     } catch {
                         return (file.relativePath, ProbeOutcome(result: nil, error: String(describing: error)))
                     }
@@ -321,10 +380,76 @@ public actor LibraryScanner {
     static let skippedFolders: Set<String> = ["@eadir", "#recycle", "$recycle.bin", "lost+found", ".trash",
                                               "#snapshot", ".appledouble", "system volume information"]
 
+    private static let dvdTitleVOBPattern = try! NSRegularExpression(
+        pattern: "^VTS_([0-9]{2})_([1-9][0-9]*)\\.VOB$", options: .caseInsensitive)
+
+    /// Mirrors `DiscDetector.detect` in FuseCore: requires `index.bdmv` so unplayable partial BDMV folders are not collapsed.
+    static func isBDMVDirectory(_ dir: URL) -> Bool {
+        guard dir.lastPathComponent.uppercased() == "BDMV" else { return false }
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return false
+        }
+        return children.contains { child in
+            guard child.lastPathComponent.caseInsensitiveCompare("index.bdmv") == .orderedSame else { return false }
+            let vals = try? child.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+            return vals?.isRegularFile == true || vals?.isDirectory == false
+        }
+    }
+
+    /// Mirrors `DiscDetector.detect` in FuseCore: requires at least one contiguous non-empty `VTS_xx_1..N.VOB` title set.
+    static func isVideoTSDirectory(_ dir: URL) -> Bool {
+        guard dir.lastPathComponent.uppercased() == "VIDEO_TS" else { return false }
+        let fm = FileManager.default
+        guard let children = try? fm.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles]) else {
+            return false
+        }
+        var sets: [String: Set<Int>] = [:]
+        for child in children {
+            let name = child.lastPathComponent
+            let range = NSRange(name.startIndex..., in: name)
+            guard let match = dvdTitleVOBPattern.firstMatch(in: name, range: range),
+                  let setRange = Range(match.range(at: 1), in: name),
+                  let partRange = Range(match.range(at: 2), in: name),
+                  let part = Int(name[partRange]),
+                  let vals = try? child.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true,
+                  (vals.fileSize ?? 0) > 0 else { continue }
+            sets[String(name[setRange]), default: []].insert(part)
+        }
+        return sets.values.contains { parts in
+            let sorted = parts.sorted()
+            return !sorted.isEmpty && sorted.enumerated().allSatisfy { $0.element == $0.offset + 1 }
+        }
+    }
+
+    static func discDirectoryStats(_ dir: URL) -> (size: Int64, modifiedAt: Date) {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        var totalSize: Int64 = 0
+        var latest = (try? dir.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(timeIntervalSince1970: 0)
+        if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) {
+            for case let fileURL as URL in enumerator {
+                guard let vals = try? fileURL.resourceValues(forKeys: Set(keys)), vals.isRegularFile == true else { continue }
+                totalSize += Int64(vals.fileSize ?? 0)
+                if let m = vals.contentModificationDate, m > latest { latest = m }
+            }
+        }
+        return (totalSize, latest)
+    }
+
     /// Recursively lists video files under `root`.
     static func enumerate(root: URL) throws -> [FoundFile] { try enumerateInventory(root: root).files }
 
     static func enumerateInventory(root: URL) throws -> ScanInventory {
+        if isBDMVDirectory(root) || isVideoTSDirectory(root) {
+            let stats = discDirectoryStats(root)
+            return ScanInventory(files: [FoundFile(relativePath: "", url: root.standardizedFileURL,
+                                                   size: stats.size, modifiedAt: stats.modifiedAt)],
+                                 unavailable: [])
+        }
         let fm = FileManager.default
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         var results: [FoundFile] = []
@@ -350,6 +475,15 @@ public actor LibraryScanner {
                 let values = try? child.resourceValues(forKeys: Set(keys))
                 if values?.isDirectory == true {
                     if skippedFolders.contains(child.lastPathComponent.lowercased()) { continue }
+                    if isBDMVDirectory(child) || isVideoTSDirectory(child) {
+                        let stats = discDirectoryStats(child)
+                        let fullPath = child.standardizedFileURL.resolvingSymlinksInPath().path
+                        var relative = fullPath.hasPrefix(rootPath) ? String(fullPath.dropFirst(rootPath.count)) : child.lastPathComponent
+                        while relative.hasPrefix("/") { relative.removeFirst() }
+                        results.append(FoundFile(relativePath: relative, url: child.standardizedFileURL,
+                                                 size: stats.size, modifiedAt: stats.modifiedAt))
+                        continue
+                    }
                     try visit(child)
                 } else if values?.isRegularFile == true, FilenameParser.isVideoFile(child.lastPathComponent) {
                     let stem = child.deletingPathExtension().lastPathComponent.lowercased()

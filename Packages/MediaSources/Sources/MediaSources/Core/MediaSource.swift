@@ -2,12 +2,19 @@ import Foundation
 
 /// The protocol family a source speaks.
 public enum SourceKind: String, Codable, Sendable, CaseIterable {
-    case local, smb, webdav, jellyfin, emby, plex, ftp, upnp, nfs, cloud, fnos, zspace
+    case local, smb, webdav, jellyfin, emby, plex, ftp, sftp, alist, upnp, nfs, cloud, fnos, zspace
 
     /// Media servers (Direct Mode capable) as opposed to plain file shares.
     public var isMediaServer: Bool {
         switch self {
         case .jellyfin, .emby, .plex, .fnos, .zspace: true
+        default: false
+        }
+    }
+
+    public var supportsExplicitHTTPProxy: Bool {
+        switch self {
+        case .webdav, .alist, .jellyfin, .emby, .plex, .fnos, .zspace: true
         default: false
         }
     }
@@ -74,11 +81,14 @@ public struct PlayableItem: Sendable, Hashable {
     public var linkRefresher: LinkRefresher?
     /// Cloud CDNs redirect to other hosts; credentials headers are dropped on such redirects.
     public var allowsCrossOriginRedirects = false
+    /// Explicit per-source proxy policy for HTTP playback and related assets.
+    public var proxyRoute: SourceProxyRoute?
 
     public init(url: URL, headers: [String: String] = [:], externalSubtitles: [URL] = [],
                 authentication: PlaybackAuthentication? = nil, title: String? = nil,
                 itemID: String? = nil, mediaSourceID: String? = nil, resumePosition: Double? = nil,
-                reader: ReaderProvider? = nil, linkRefresher: LinkRefresher? = nil) {
+                reader: ReaderProvider? = nil, linkRefresher: LinkRefresher? = nil,
+                allowsCrossOriginRedirects: Bool = false, proxyRoute: SourceProxyRoute? = nil) {
         self.reader = reader
         self.linkRefresher = linkRefresher
         self.url = url
@@ -89,15 +99,25 @@ public struct PlayableItem: Sendable, Hashable {
         self.itemID = itemID
         self.mediaSourceID = mediaSourceID
         self.resumePosition = resumePosition
+        self.allowsCrossOriginRedirects = allowsCrossOriginRedirects
+        self.proxyRoute = proxyRoute
     }
 }
 
 /// Blocking random-access reader (mirrors FuseCore's `ByteSource`; MediaSources does not depend on FuseCore).
 public protocol RandomAccessReader: AnyObject, Sendable {
     var size: Int64? { get }
+    var modifiedAt: Date? { get }
     /// Up to `count` bytes at `offset`; empty at end of stream. May block; never call on the main thread.
     func read(at offset: Int64, count: Int) throws -> Data
     func cancel()
+    /// Re-verifies remote file identity/size/mtime before committing an offline copy.
+    func reverify(expectedSize: Int64?, expectedModified: Date?) throws
+}
+
+public extension RandomAccessReader {
+    var modifiedAt: Date? { nil }
+    func reverify(expectedSize: Int64?, expectedModified: Date?) throws {}
 }
 
 /// Creates a fresh reader per open (player, prober and sidecar reads each get their own).
@@ -179,7 +199,7 @@ public enum MediaSourceError: Error, Sendable, Equatable, LocalizedError {
 public enum MediaFileTypes {
     public static let video: Set<String> = [
         "mkv", "mp4", "m4v", "mov", "avi", "wmv", "ts", "m2ts", "mts", "webm", "flv",
-        "mpg", "mpeg", "vob", "iso", "rmvb", "3gp", "ogv", "divx",
+        "mpg", "mpeg", "vob", "iso", "rmvb", "3gp", "ogv", "divx", "strm",
     ]
     public static let subtitle: Set<String> = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi"]
     public static let audio: Set<String> = ["mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "alac", "ape", "dts", "ac3"]

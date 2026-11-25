@@ -113,6 +113,12 @@ public final class LibraryStore: Sendable {
         try await read { try Queries.movieDetail($0, id: id) }
     }
 
+    public func movieID(tmdbID: Int) async throws -> Int64? {
+        try await read { db in
+            try Movie.filter(Column("tmdbID") == tmdbID).order(Column("id")).fetchOne(db)?.id
+        }
+    }
+
     // MARK: Series
 
     public func observeAllSeries() -> LibraryObservation<[SeriesListItem]> {
@@ -127,6 +133,12 @@ public final class LibraryStore: Sendable {
     }
     public func seriesDetail(id: Int64) async throws -> SeriesDetail? {
         try await read { try Queries.seriesDetail($0, id: id) }
+    }
+
+    public func seriesID(tmdbID: Int) async throws -> Int64? {
+        try await read { db in
+            try Series.filter(Column("tmdbID") == tmdbID).order(Column("id")).fetchOne(db)?.id
+        }
     }
 
     public func observeSeasons(seriesID: Int64) -> LibraryObservation<[SeasonListItem]> {
@@ -204,18 +216,26 @@ public final class LibraryStore: Sendable {
         try await read { try Collection.order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll($0) }
     }
 
-    public func observeCollectionItems(collectionID: Int64) -> LibraryObservation<[LibraryItem]> {
-        observe { try Queries.collectionItems($0, collectionID: collectionID) }
+    public func collection(id: Int64) async throws -> Collection? {
+        try await read { try Collection.fetchOne($0, key: id) }
     }
-    public func collectionItems(collectionID: Int64, scope: SourceScope = .all) async throws -> [LibraryItem] {
-        try await read { try Queries.collectionItems($0, collectionID: collectionID, scope: scope) }
+    public func isServerManagedCollection(id: Int64) async throws -> Bool {
+        try await read {
+            try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM server_group WHERE collectionID = ?", arguments: [id]) ?? 0 > 0
+        }
+    }
+    public func observeCollectionItems(collectionID: Int64, sortOrder: CollectionSortOrder? = nil, ascending: Bool = true) -> LibraryObservation<[LibraryItem]> {
+        observe { try Queries.collectionItems($0, collectionID: collectionID, sortOrder: sortOrder, ascending: ascending) }
+    }
+    public func collectionItems(collectionID: Int64, sortOrder: CollectionSortOrder? = nil, ascending: Bool = true, scope: SourceScope = .all) async throws -> [LibraryItem] {
+        try await read { try Queries.collectionItems($0, collectionID: collectionID, sortOrder: sortOrder, ascending: ascending, scope: scope) }
     }
 
     public func observePlaylists() -> LibraryObservation<[Playlist]> {
-        observe { try Playlist.order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll($0) }
+        observe { try Playlist.filter(Self.activeProfileFilter).order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll($0) }
     }
     public func playlists() async throws -> [Playlist] {
-        try await read { try Playlist.order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll($0) }
+        try await read { try Playlist.filter(Self.activeProfileFilter).order(Column("name").collating(.localizedCaseInsensitiveCompare)).fetchAll($0) }
     }
 
     /// Playlists plus entry counts, in-progress counts, total duration and artwork previews.
@@ -235,6 +255,13 @@ public final class LibraryStore: Sendable {
     }
     public func observeCounts() -> LibraryObservation<LibraryCounts> {
         observe { try Queries.counts($0) }
+    }
+
+    public func unidentifiedFiles(scope: SourceScope = .all) async throws -> [UnidentifiedFileItem] {
+        try await read { try Queries.unidentifiedFiles($0, scope: scope) }
+    }
+    public func observeUnidentifiedFiles(scope: SourceScope = .all) -> LibraryObservation<[UnidentifiedFileItem]> {
+        observe { try Queries.unidentifiedFiles($0, scope: scope) }
     }
 
     public func sources() async throws -> [Source] {
