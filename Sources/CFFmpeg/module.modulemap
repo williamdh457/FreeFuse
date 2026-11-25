@@ -7,5 +7,6 @@ module CFFmpeg [system] {
     link "swresample"
     link "swscale"
     link "bluray"
+    link "udfread"
     export *
 }

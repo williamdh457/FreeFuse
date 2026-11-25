@@ -133,12 +133,18 @@ final class NativeVTDecoder {
     private let startTime: Double
     private let frameDuration: Double
     private let reorderDepth: Int
+    private let maxInFlight: Int
+    private let streamInterlaced: Bool
+    private let streamFieldOrder: VideoFieldOrder
+    private let streamStereo3D: Stereo3DMode
+    private let streamStereo3DPacking: Stereo3DPacking
     private var configuration: Data
     private var lengthSize = 4
     private var sourceAnnexB = false
     private var parameterSets: [Int: Data] = [:]
     private let condition = NSCondition()
-    private var pending: [UUID: Double] = [:]
+    private var pending: [UInt64: Double] = [:]
+    private var nextSubmissionID: UInt64 = 0
     private var ready: [(gen: Int, frame: VideoFrame)] = []
     private var failure: Error?
     private var generation = 0
@@ -153,6 +159,17 @@ final class NativeVTDecoder {
         let stream = demuxer.stream(streamIndex).pointee
         let par = stream.codecpar.pointee
         codec = par.codec_id; width = par.width; height = par.height
+        switch par.field_order {
+        case AV_FIELD_TT, AV_FIELD_TB:
+            streamInterlaced = true
+            streamFieldOrder = .topFirst
+        case AV_FIELD_BB, AV_FIELD_BT:
+            streamInterlaced = true
+            streamFieldOrder = .bottomFirst
+        default:
+            streamInterlaced = false
+            streamFieldOrder = .progressive
+        }
         var resolvedColor = demuxer.info.streams[streamIndex].color
         if resolvedColor.matrix == .unknown { resolvedColor.matrix = par.height > 576 ? .bt709 : .bt601 }
         if resolvedColor.primaries == .unknown { resolvedColor.primaries = resolvedColor.matrix == .bt2020nc ? .bt2020 : (par.height > 576 ? .bt709 : .bt601) }
@@ -163,10 +180,13 @@ final class NativeVTDecoder {
         color = resolvedColor
         aspect = demuxer.info.streams[streamIndex].sampleAspect
         rotation = demuxer.info.streams[streamIndex].clockwiseRotation
+        streamStereo3D = demuxer.info.streams[streamIndex].stereo3D
+        streamStereo3DPacking = demuxer.info.streams[streamIndex].stereo3DPacking
         timeBase = stream.time_base
         startTime = demuxer.ctx!.pointee.start_time == AV_NOPTS ? 0 : Double(demuxer.ctx!.pointee.start_time) / Double(AV_TIME_BASE)
         frameDuration = 1 / max(1, demuxer.info.streams[streamIndex].frameRate)
         reorderDepth = min(16, max(2, Int(par.video_delay)))
+        maxInFlight = max(12, reorderDepth + 6)
         configuration = par.extradata.map { Data(bytes: $0, count: Int(par.extradata_size)) } ?? Data()
         sourceAnnexB = configuration.first != 1
         if codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC { parameterSets = try VideoBitstream.parameterSets(configuration, hevc: codec == AV_CODEC_ID_HEVC) }
@@ -196,10 +216,21 @@ final class NativeVTDecoder {
     }
 
     private func invalidateBaseSession() {
-        condition.lock(); generation += 1; condition.unlock()
-        if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
+        condition.lock()
+        generation += 1
+        let oldSession = session
         session = nil
-        condition.lock(); pending.removeAll(); ready.removeAll(); condition.broadcast(); condition.unlock()
+        condition.broadcast()
+        condition.unlock()
+        if let oldSession {
+            VTDecompressionSessionWaitForAsynchronousFrames(oldSession)
+            VTDecompressionSessionInvalidate(oldSession)
+        }
+        condition.lock()
+        pending.removeAll()
+        ready.removeAll()
+        condition.broadcast()
+        condition.unlock()
     }
 
     func invalidate() {
@@ -222,11 +253,18 @@ final class NativeVTDecoder {
             let next = Data(bytes: extra, count: extraSize)
             if next != configuration { invalidate(); staticHDR.reset(); configuration = next; sourceAnnexB = next.first != 1; try create() }
         }
-        guard let session else { throw FFError(code: -1, context: "VT session closed") }
-        condition.lock(); let full = pending.count >= 8; condition.unlock()
-        if full { VTDecompressionSessionWaitForAsynchronousFrames(session) }
-        condition.lock(); let error = failure; condition.unlock()
+        guard self.session != nil else { throw FFError(code: -1, context: "VT session closed") }
+        condition.lock()
+        let entryGeneration = generation
+        while pending.count >= maxInFlight && generation == entryGeneration && failure == nil && self.session != nil {
+            condition.wait(until: Date().addingTimeInterval(0.02))
+        }
+        let error = failure
+        let stale = (generation != entryGeneration || self.session == nil)
+        condition.unlock()
         if let error { throw error }
+        if stale { return [] }
+        guard self.session != nil else { throw FFError(code: -1, context: "VT session closed") }
         let p = packet.ptr.pointee
         guard let raw = p.data, p.size > 0 else { return [] }
         let pts = (seconds(p.pts != AV_NOPTS ? p.pts : p.dts, timeBase) ?? 0) - startTime
@@ -235,10 +273,15 @@ final class NativeVTDecoder {
         var preceding: [VideoFrame] = []
         var hdr: HDR10PlusMetadata?
         var dovi: DoviRenderMetadata?
+        var captionSize = 0
+        let sideData = av_packet_get_side_data(packet.ptr, AV_PKT_DATA_A53_CC, &captionSize)
+        var captions: Data?
+        if let sideData, (3...192).contains(captionSize) { captions = Data(bytes: sideData, count: captionSize) }
         var frameColor = color
         if codec == AV_CODEC_ID_HEVC || codec == AV_CODEC_ID_H264 {
             let units = try VideoBitstream.nalUnits(data, lengthSize: lengthSize, annexB: sourceAnnexB)
             let hevc = codec == AV_CODEC_ID_HEVC
+            if captions == nil { captions = CaptionUserData.triplets(in: units, hevc: hevc) }
             frameColor = staticHDR.color(for: units, hevc: hevc, base: color)
             let setTypes = hevc ? [32, 33, 34] : [7, 8]
             var changed = false
@@ -297,9 +340,14 @@ final class NativeVTDecoder {
         result = CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
             sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
         guard result == noErr, let sample else { throw FFError(code: result, context: "VT compressed sample") }
-        condition.lock(); let submissionGeneration = generation; condition.unlock()
-        let id = UUID(); let capturedDovi = dovi; let capturedHDR = hdr; let capturedColor = frameColor
-        condition.lock(); pending[id] = pts; condition.unlock()
+        condition.lock()
+        let submissionGeneration = generation
+        nextSubmissionID &+= 1
+        let id = nextSubmissionID
+        pending[id] = pts
+        condition.unlock()
+        let capturedDovi = dovi; let capturedHDR = hdr; let capturedColor = frameColor
+        let capturedCaptions = captions
         result = VTDecompressionSessionDecodeFrame(self.session!, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { [weak self] status, _, image, timestamp, _ in
             guard let self else { return }
             self.condition.lock(); defer { self.condition.broadcast(); self.condition.unlock() }
@@ -308,13 +356,35 @@ final class NativeVTDecoder {
             if status == kVTVideoDecoderReferenceMissingErr { return }
             if status != noErr { self.failure = FFError(code: status, context: "native VT decode"); return }
             if let image {
+                var frameInterlaced = self.streamInterlaced
+                var frameFieldOrder = self.streamFieldOrder
+                if let fc = CVBufferCopyAttachment(image, kCVImageBufferFieldCountKey, nil) as? NSNumber {
+                    if fc.intValue == 2 {
+                        frameInterlaced = true
+                        if let fd = CVBufferCopyAttachment(image, kCVImageBufferFieldDetailKey, nil) as? String {
+                            if fd == (kCVImageBufferFieldDetailTemporalBottomFirst as String)
+                                || fd == (kCVImageBufferFieldDetailSpatialFirstLineLate as String) {
+                                frameFieldOrder = .bottomFirst
+                            } else {
+                                frameFieldOrder = .topFirst
+                            }
+                        } else if frameFieldOrder == .progressive {
+                            frameFieldOrder = .topFirst
+                        }
+                    } else if fc.intValue == 1 && !self.streamInterlaced {
+                        frameInterlaced = false
+                        frameFieldOrder = .progressive
+                    }
+                }
                 let frame = VideoFrame(pixelBuffer: image, pts: timestamp.isValid ? timestamp.seconds : pts,
-                    duration: duration, serial: serial, color: capturedColor, aspect: self.aspect, rotation: self.rotation, dovi: capturedDovi, hdr: capturedHDR)
+                    duration: duration, serial: serial, color: capturedColor, aspect: self.aspect, rotation: self.rotation,
+                    dovi: capturedDovi, hdr: capturedHDR, isInterlaced: frameInterlaced, fieldOrder: frameFieldOrder,
+                    captionTriplets: capturedCaptions, stereo3D: self.streamStereo3D, stereo3DPacking: self.streamStereo3DPacking)
                 self.ready.append((gen: submissionGeneration, frame: frame))
             }
         }
         if result != noErr {
-            condition.lock(); pending[id] = nil; condition.unlock()
+            condition.lock(); pending[id] = nil; condition.broadcast(); condition.unlock()
             if result != kVTVideoDecoderReferenceMissingErr { throw FFError(code: result, context: "VT submit") }
         }
         return preceding + takeReady(drain: false)
@@ -345,7 +415,9 @@ final class NativeVTDecoder {
                let pb = popped.pixelBuffer {
                 return VideoFrame(pixelBuffer: pb, pts: popped.pts, duration: popped.duration, serial: popped.serial,
                                   color: popped.color, aspect: popped.sampleAspect, rotation: popped.rotation,
-                                  dovi: popped.nativeDovi, hdr: popped.hdr10Plus, elPixelBuffer: el)
+                                  dovi: popped.nativeDovi, hdr: popped.hdr10Plus, elPixelBuffer: el,
+                                  isInterlaced: popped.isInterlaced, fieldOrder: popped.fieldOrder,
+                                  captionTriplets: popped.captionTriplets, stereo3D: popped.stereo3D, stereo3DPacking: popped.stereo3DPacking)
             }
             return popped
         }

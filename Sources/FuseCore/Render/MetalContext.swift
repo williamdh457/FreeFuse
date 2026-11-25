@@ -10,6 +10,8 @@ public final class MetalContext: @unchecked Sendable {
     let postLibrary: MTLLibrary?
     private var pipelines: [String: MTLRenderPipelineState] = [:]
     private let lock = NSLock()
+    private var prewarmStarted = false
+    private let prewarmGroup = DispatchGroup()
 
     init() throws {
         guard let dev = MTLCreateSystemDefaultDevice() else { throw NSError(domain: "FuseCore", code: 1, userInfo: [NSLocalizedDescriptionKey: "No Metal device"]) }
@@ -35,22 +37,57 @@ public final class MetalContext: @unchecked Sendable {
 
     /// Compiles the common pipeline variants in the background so the first frame doesn't stall vsync.
     public func prewarm() {
-        DispatchQueue.global(qos: .utility).async { [self] in
-            for fmt in [MTLPixelFormat.bgra8Unorm, .rgba16Float, .bgra8Unorm_srgb] {
-                for planar in [false, true] {
-                    let modes: [Int32]
-                    switch fmt {
-                    case .bgra8Unorm: modes = [0]
-                    case .rgba16Float: modes = [1, 2, 3, 4]
-                    default: modes = [1, 2, 4]
+        lock.lock()
+        let shouldStart = !prewarmStarted
+        if shouldStart {
+            prewarmStarted = true
+            prewarmGroup.enter()
+        }
+        lock.unlock()
+        guard shouldStart else { return }
+
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            defer { self.prewarmGroup.leave() }
+            self.performPrewarm()
+        }
+    }
+
+    internal func prewarmSync() {
+        prewarm()
+        prewarmGroup.wait()
+    }
+
+    private func performPrewarm() {
+        let allTonemaps = ToneMapping.allCases.map(\.rawValue)
+        // High-frequency HDR/DV & SDR paths first so initial frames hit cache immediately.
+        let priorityFormats: [MTLPixelFormat] = [.rgba16Float, .bgra8Unorm, .bgra8Unorm_srgb]
+        for fmt in priorityFormats {
+            for planar in [false, true] {
+                switch fmt {
+                case .bgra8Unorm:
+                    _ = try? videoPipeline(.init(planar: planar, mode: 0, tonemap: ToneMapping.bt2390.rawValue, ambient: false, format: fmt))
+                case .rgba16Float:
+                    for mode: Int32 in [4, 1, 2, 3] {
+                        for tm in allTonemaps {
+                            _ = try? videoPipeline(.init(planar: planar, mode: mode, tonemap: tm, ambient: false, format: fmt))
+                        }
                     }
-                    for mode in modes {
-                        _ = try? videoPipeline(.init(planar: planar, mode: mode, tonemap: ToneMapping.bt2390.rawValue, ambient: false, format: fmt))
+                default:
+                    for mode: Int32 in [1, 2, 4] {
+                        for tm in allTonemaps {
+                            _ = try? videoPipeline(.init(planar: planar, mode: mode, tonemap: tm, ambient: false, format: fmt))
+                        }
                     }
                 }
-                _ = try? overlayPipeline(format: fmt)
-                _ = try? overlayPipeline(format: fmt, vertex: "subVertex", fragment: "subAlphaFragment")
-                _ = try? overlayPipeline(format: fmt, vertex: "subVertex", fragment: "subRGBAFragment")
+            }
+            _ = try? overlayPipeline(format: fmt)
+            _ = try? overlayPipeline(format: fmt, vertex: "subVertex", fragment: "subAlphaFragment")
+            _ = try? overlayPipeline(format: fmt, vertex: "subVertex", fragment: "subRGBAFragment")
+        }
+        let postFragments = ["denoiseFragment", "debandFragment", "anime4kFastFragment", "anime4kRefineFragment", "casFragment", "postBlitFragment"]
+        for fmt in priorityFormats {
+            for fragment in postFragments {
+                _ = try? postPipeline(fragment: fragment, format: fmt)
             }
         }
     }
@@ -61,8 +98,10 @@ public final class MetalContext: @unchecked Sendable {
 
     func videoPipeline(_ k: VideoKey) throws -> MTLRenderPipelineState {
         let key = "v\(k.planar)\(k.mode)\(k.tonemap)\(k.ambient)\(k.format.rawValue)"
-        lock.lock(); defer { lock.unlock() }
-        if let p = pipelines[key] { return p }
+        lock.lock()
+        if let p = pipelines[key] { lock.unlock(); return p }
+        lock.unlock()
+
         let fc = MTLFunctionConstantValues()
         var planar = k.planar, mode = k.mode, tm = k.tonemap, amb = k.ambient
         fc.setConstantValue(&planar, type: .bool, index: 0)
@@ -74,14 +113,20 @@ public final class MetalContext: @unchecked Sendable {
         d.fragmentFunction = try library.makeFunction(name: "videoFragment", constantValues: fc)
         d.colorAttachments[0].pixelFormat = k.format
         let p = try device.makeRenderPipelineState(descriptor: d)
+
+        lock.lock()
+        if let existing = pipelines[key] { lock.unlock(); return existing }
         pipelines[key] = p
+        lock.unlock()
         return p
     }
 
     func overlayPipeline(format: MTLPixelFormat, vertex: String = "quadVertex", fragment: String = "overlayFragment") throws -> MTLRenderPipelineState {
         let key = "o\(format.rawValue)\(vertex)\(fragment)"
-        lock.lock(); defer { lock.unlock() }
-        if let p = pipelines[key] { return p }
+        lock.lock()
+        if let p = pipelines[key] { lock.unlock(); return p }
+        lock.unlock()
+
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = library.makeFunction(name: vertex)
         d.fragmentFunction = library.makeFunction(name: fragment)
@@ -91,7 +136,11 @@ public final class MetalContext: @unchecked Sendable {
         a.sourceRGBBlendFactor = .one; a.destinationRGBBlendFactor = .oneMinusSourceAlpha
         a.sourceAlphaBlendFactor = .one; a.destinationAlphaBlendFactor = .oneMinusSourceAlpha
         let p = try device.makeRenderPipelineState(descriptor: d)
+
+        lock.lock()
+        if let existing = pipelines[key] { lock.unlock(); return existing }
         pipelines[key] = p
+        lock.unlock()
         return p
     }
 
@@ -115,8 +164,10 @@ public final class MetalContext: @unchecked Sendable {
         }
 
         let key = "post_\(format.rawValue)_\(fragment)"
-        lock.lock(); defer { lock.unlock() }
-        if let p = pipelines[key] { return p }
+        lock.lock()
+        if let p = pipelines[key] { lock.unlock(); return p }
+        lock.unlock()
+
         guard let fragFn = builtInLib.makeFunction(name: fragment) else {
             throw NSError(domain: "FuseCore", code: 6, userInfo: [NSLocalizedDescriptionKey: "Post fragment '\(fragment)' missing"])
         }
@@ -125,7 +176,11 @@ public final class MetalContext: @unchecked Sendable {
         d.fragmentFunction = fragFn
         d.colorAttachments[0].pixelFormat = format
         let p = try device.makeRenderPipelineState(descriptor: d)
+
+        lock.lock()
+        if let existing = pipelines[key] { lock.unlock(); return existing }
         pipelines[key] = p
+        lock.unlock()
         return p
     }
 }

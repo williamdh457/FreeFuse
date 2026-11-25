@@ -5,17 +5,40 @@ import Foundation
 import Metal
 import simd
 
-public enum ToneMapping: Int32, Sendable, CaseIterable { case clip = 0, bt2390 = 1, hable = 2, reinhard = 3 }
+public enum ToneMapping: Int32, Sendable, CaseIterable {
+    case clip = 0, bt2390 = 1, hable = 2, reinhard = 3, spline = 4
+}
+
+/// Physical color gamut capability of the target display surface.
+public enum DisplayGamut: String, Sendable, Equatable, Codable {
+    case srgb, p3, bt2020
+
+    public var colorPrimaries: ColorPrimaries {
+        switch self {
+        case .srgb: return .bt709
+        case .p3: return .p3
+        case .bt2020: return .bt2020
+        }
+    }
+}
 
 /// What the presentation surface can do.
-public struct DisplayCapabilities: Sendable {
+public struct DisplayCapabilities: Sendable, Equatable {
     /// Current EDR headroom (1.0 = SDR only).
     public var headroom: Double = 1
     /// Whether the display/surface can use EDR, independent of its momentary headroom.
     public var edrAllowed: Bool
-    public init(headroom: Double = 1, edrAllowed: Bool? = nil) {
+    /// Target display color gamut (sRGB / Display P3 / BT.2020).
+    public var gamut: DisplayGamut
+    /// Non-zero when macOS Reference Mode is active (e.g. 10.0 for 1000-nit XDR Reference Mode at 100-nit SDR white).
+    public var referenceHeadroom: Double = 0
+
+    public init(headroom: Double = 1, edrAllowed: Bool? = nil, gamut: DisplayGamut? = nil, referenceHeadroom: Double = 0) {
         self.headroom = headroom.isFinite ? max(1, headroom) : 1
-        self.edrAllowed = edrAllowed ?? (self.headroom > 1.01)
+        let edr = edrAllowed ?? (self.headroom > 1.01)
+        self.edrAllowed = edr
+        self.gamut = gamut ?? (edr ? .p3 : .srgb)
+        self.referenceHeadroom = (referenceHeadroom.isFinite && referenceHeadroom > 0) ? referenceHeadroom : 0
     }
 }
 
@@ -28,6 +51,22 @@ public struct OutputConfig: Equatable, Sendable {
         a.pixelFormat == b.pixelFormat && a.wantsEDR == b.wantsEDR && a.colorSpaceName == b.colorSpaceName
     }
     public var colorSpace: CGColorSpace { CGColorSpace(name: colorSpaceName as CFString)! }
+
+    /// Canonical output primaries matching `colorSpaceName`.
+    public var primaries: ColorPrimaries {
+        if colorSpaceName == (CGColorSpace.extendedLinearITUR_2020 as String)
+            || colorSpaceName == (CGColorSpace.itur_2020_sRGBGamma as String)
+            || colorSpaceName == (CGColorSpace.itur_2020 as String)
+            || colorSpaceName == (CGColorSpace.extendedITUR_2020 as String) {
+            return .bt2020
+        }
+        if colorSpaceName == (CGColorSpace.extendedLinearDisplayP3 as String)
+            || colorSpaceName == (CGColorSpace.displayP3 as String)
+            || colorSpaceName == (CGColorSpace.extendedDisplayP3 as String) {
+            return .p3
+        }
+        return .bt709
+    }
 }
 
 public enum VideoScaling: String, Sendable, Codable { case linear, lanczos }
@@ -52,20 +91,62 @@ public struct VideoEqualizer: Equatable, Sendable, Codable {
     }
 }
 
+public struct VideoCropInsets: Equatable, Sendable, Codable {
+    public var top: Double
+    public var bottom: Double
+    public var left: Double
+    public var right: Double
+
+    public static let zero = VideoCropInsets()
+
+    public init(top: Double = 0, bottom: Double = 0, left: Double = 0, right: Double = 0) {
+        self.top = top
+        self.bottom = bottom
+        self.left = left
+        self.right = right
+    }
+
+    public var normalized: VideoCropInsets {
+        func clamp(_ v: Double) -> Double { v.isFinite ? min(0.9, max(0, v)) : 0 }
+        var t = clamp(top), b = clamp(bottom), l = clamp(left), r = clamp(right)
+        if l + r > 0.9 {
+            let scale = 0.9 / (l + r)
+            l *= scale; r *= scale
+        }
+        if t + b > 0.9 {
+            let scale = 0.9 / (t + b)
+            t *= scale; b *= scale
+        }
+        return VideoCropInsets(top: t, bottom: b, left: l, right: r)
+    }
+
+    public var isZero: Bool {
+        let n = normalized
+        return n.top < 1e-4 && n.bottom < 1e-4 && n.left < 1e-4 && n.right < 1e-4
+    }
+}
+
 public struct RenderSettings: Sendable {
     public var toneMapping: ToneMapping = .bt2390
     public var sdrWhiteNits: Double = 203
+    /// Automatically align SDR reference white to 100 nits when macOS Reference Mode is active (`referenceHeadroom > 1.01`).
+    public var autoReferenceWhite = true
     public var hdrEnabled = true
     public var hlgPeakNits: Double = 1000
     /// Apply Dolby Vision RPU reshaping (P5 needs it to look right; P8 falls back to its HDR10 base layer when off).
     public var scaling: VideoScaling = .linear
     public var dynamicPeakDetection = false
+    /// Zero-mean TPDF dithering when quantizing >8-bit or processed video to 8-bit targets.
+    public var dithering = true
     public var dolbyVisionEnabled = true
     public var dolbyVisionFEL = true
     public var dolbyVisionTrims = true
     public var userRotation: Int = 0
     public var flipHorizontal = false
     public var flipVertical = false
+    public var cropInsets: VideoCropInsets = .zero
+    public var panOffset: CGPoint = .zero
+    public var stereo3DMode: Stereo3DMode = .automatic
     public var equalizer = VideoEqualizer()
     public init() {}
 
@@ -79,6 +160,13 @@ public struct RenderSettings: Sendable {
 
     public var requiresMetalComposition: Bool {
         normalizedUserRotation != 0 || flipHorizontal || flipVertical || !equalizer.isIdentity
+            || toneMapping == .spline || dynamicPeakDetection
+            || !cropInsets.isZero || abs(panOffset.x) > 1e-4 || abs(panOffset.y) > 1e-4
+            || (stereo3DMode != .off && stereo3DMode != .automatic)
+    }
+
+    public func requiresMetalComposition(streamStereo3D: Stereo3DMode) -> Bool {
+        requiresMetalComposition || (stereo3DMode == .automatic && streamStereo3D != .off)
     }
 
     /// Whether Dolby Vision playback requires the Metal renderer (for Profile 7 FEL reconstruction
@@ -94,6 +182,14 @@ public struct RenderSettings: Sendable {
     public var usesDolbyVisionMetalFeatures: Bool {
         dolbyVisionEnabled && (dolbyVisionFEL || dolbyVisionTrims)
     }
+
+    /// Effective SDR reference white in nits for the current display (100 nits in Apple XDR Reference Mode, otherwise `sdrWhiteNits`).
+    public func effectiveSDRWhiteNits(for display: DisplayCapabilities) -> Double {
+        if autoReferenceWhite && display.referenceHeadroom > 1.01 {
+            return 100.0
+        }
+        return sdrWhiteNits.isFinite && sdrWhiteNits > 10 ? sdrWhiteNits : 203.0
+    }
 }
 
 /// Converts decoded frames to RGB on the GPU: zero-copy VideoToolbox buffers or uploaded software planes.
@@ -106,6 +202,7 @@ public final class VideoRenderer: @unchecked Sendable {
     private var swIndex = 0
     private var swsCtx: UnsafeMutablePointer<SwsContext>?
     private var swsFrame: Frame?
+    private var swsDstFormat: AVPixelFormat = AV_PIX_FMT_NONE
     public var settings = RenderSettings()
     /// True only when the most recently encoded call actually completed EL decode, texture upload, and valid NLQ composition.
     public private(set) var lastEncodeFELApplied: Bool = false
@@ -120,24 +217,41 @@ public final class VideoRenderer: @unchecked Sendable {
     /// Decide the output surface for this frame on this display.
     public func outputConfig(for color: ColorInfo, display: DisplayCapabilities, forceSDR: Bool = false) -> OutputConfig {
         if color.isHDR && (forceSDR || !settings.hdrEnabled) {
-            // tone-mapped SDR into an sRGB-encoding target (PiP / thumbnails)
+            // tone-mapped SDR into an sRGB-encoding target (PiP / thumbnails / forced SDR)
             return OutputConfig(pixelFormat: .bgra8Unorm_srgb, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
         }
         if color.isHDR && settings.hdrEnabled {
             // Current headroom can drop to 1 during the EDR ramp or at high brightness.
             // Keep a capable layer opted in; only the tone-mapping ceiling follows current headroom.
+            // Target primaries adapt to the physical screen gamut (sRGB / Display P3 / BT.2020)
+            // so even SDR wide-gamut displays (e.g. MacBook Air / P3 monitors) retain full P3 color volume.
             let edr = display.edrAllowed
-            // EDR: map into Display P3 (what XDR/EDR panels show); SDR panels: tone + gamut map into BT.709.
+            let csName: CFString
+            switch display.gamut {
+            case .bt2020: csName = CGColorSpace.extendedLinearITUR_2020
+            case .p3: csName = CGColorSpace.extendedLinearDisplayP3
+            case .srgb: csName = CGColorSpace.extendedLinearSRGB
+            }
             return OutputConfig(pixelFormat: .rgba16Float,
-                                colorSpaceName: (edr ? CGColorSpace.extendedLinearDisplayP3 : CGColorSpace.extendedLinearSRGB) as String,
+                                colorSpaceName: csName as String,
                                 wantsEDR: edr)
         }
-        // SDR passthrough: the shader emits the source's gamma-encoded R'G'B' unchanged. Tag the layer with the
-        // source primaries but the sRGB transfer, so ColorSync shows the signal as-is on a ~2.2 display (the Infuse /
-        // IINA / mpv convention). The ITU-R 709/2020 tags make ColorSync decode with ~2.4 (BT.1886) and re-encode for
-        // the display, which measured 117 -> 109 mid-grey and 16 -> 4 shadows: the "FreeFuse looks darker" bug.
-        let cs = (color.primaries == .bt2020 ? CGColorSpace.itur_2020_sRGBGamma : CGColorSpace.sRGB) as String
-        return OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: cs, wantsEDR: false)
+        // SDR passthrough/gamut-managed output: tag with sRGB-like ~2.2 transfer (Infuse / IINA / mpv convention)
+        // matching source primaries where ColorSync has an exact tag (sRGB, Display P3, BT.2020 sRGB-gamma).
+        // Explicit DCI-P3 converts to Display P3 on wide-gamut displays (or sRGB on sRGB displays);
+        // explicit BT.601 NTSC/PAL converts to sRGB in shader.
+        let csName: CFString
+        switch color.primaries {
+        case .bt2020:
+            csName = CGColorSpace.itur_2020_sRGBGamma
+        case .p3:
+            csName = CGColorSpace.displayP3
+        case .dciP3:
+            csName = (display.gamut == .srgb) ? CGColorSpace.sRGB : CGColorSpace.displayP3
+        default:
+            csName = CGColorSpace.sRGB
+        }
+        return OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: csName as String, wantsEDR: false)
     }
 
     static let zeroDovi = Data(count: 3520)   // sizeof(DoviParams) in video.metal
@@ -148,7 +262,10 @@ public final class VideoRenderer: @unchecked Sendable {
         var flipH: Int32 = 0
         var flipV: Int32 = 0
         var pad2: Int32 = 0
+        var sourceUV = SIMD4<Float>(0, 0, 1, 1)
     }
+
+    var sourceCrop = AutoCropDetector.fullFrame
 
     struct Uniforms {
         var yuv: simd_float4x4
@@ -160,6 +277,9 @@ public final class VideoRenderer: @unchecked Sendable {
         var hdrAnchors: (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) = (.zero, .zero, .zero, .zero)
         var eq0: SIMD4<Float> = SIMD4(0, 1, 1, 1)
         var eq1: SIMD4<Float> = SIMD4(1, 0, 0, 0)
+        var chroma: SIMD4<Float> = SIMD4(0, 0, 1, 1)
+        var srcLuma: SIMD4<Float> = SIMD4(0.212639, 0.715169, 0.072192, 0)
+        var outLuma: SIMD4<Float> = SIMD4(0.212639, 0.715169, 0.072192, 0)
     }
 
     struct DoviHDR10ExtUniforms {
@@ -189,10 +309,128 @@ public final class VideoRenderer: @unchecked Sendable {
         ((frame.rotation + settings.normalizedUserRotation) % 360 + 360) % 360
     }
 
+    public func resolvedStereo3DMode(for frame: VideoFrame) -> Stereo3DMode {
+        switch settings.stereo3DMode {
+        case .automatic: return frame.stereo3D
+        case .off, .sideBySideLeft, .sideBySideRight, .topBottomTop, .topBottomBottom: return settings.stereo3DMode
+        }
+    }
+
+    func resolvedSourceUV(for frame: VideoFrame) -> CGRect {
+        let eyeUV: CGRect
+        switch resolvedStereo3DMode(for: frame) {
+        case .sideBySideLeft:
+            eyeUV = CGRect(x: 0, y: 0, width: 0.5, height: 1)
+        case .sideBySideRight:
+            eyeUV = CGRect(x: 0.5, y: 0, width: 0.5, height: 1)
+        case .topBottomTop:
+            eyeUV = CGRect(x: 0, y: 0, width: 1, height: 0.5)
+        case .topBottomBottom:
+            eyeUV = CGRect(x: 0, y: 0.5, width: 1, height: 0.5)
+        case .automatic, .off:
+            eyeUV = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        // Apply per-eye auto-crop (normalized in active eye space) before manual crop insets.
+        let uv = CGRect(
+            x: eyeUV.minX + sourceCrop.minX * eyeUV.width,
+            y: eyeUV.minY + sourceCrop.minY * eyeUV.height,
+            width: sourceCrop.width * eyeUV.width,
+            height: sourceCrop.height * eyeUV.height
+        )
+        let crop = settings.cropInsets.normalized
+        let x = uv.minX + crop.left * uv.width
+        let y = uv.minY + crop.top * uv.height
+        let w = uv.width * max(0.05, 1.0 - crop.left - crop.right)
+        let h = uv.height * max(0.05, 1.0 - crop.top - crop.bottom)
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
     public func effectiveDisplaySize(for frame: VideoFrame) -> CGSize {
-        let base = frame.displaySize
-        let userRot = settings.normalizedUserRotation
-        return (userRot == 90 || userRot == 270) ? CGSize(width: base.height, height: base.width) : base
+        var coded = frame.unrotatedDisplaySize
+        let stereo = resolvedStereo3DMode(for: frame)
+        let sar = frame.sampleAspect.isFinite && frame.sampleAspect > 0 ? frame.sampleAspect : 1.0
+        let rawAspect = coded.width / max(1, coded.height)
+        switch stereo {
+        case .sideBySideLeft, .sideBySideRight:
+            let shouldHalve: Bool
+            switch frame.stereo3DPacking {
+            case .full: shouldHalve = true
+            case .half: shouldHalve = sar >= 1.8
+            case .automatic: shouldHalve = sar >= 1.8 || rawAspect >= 2.65
+            }
+            if shouldHalve { coded.width *= 0.5 }
+        case .topBottomTop, .topBottomBottom:
+            let shouldHalve: Bool
+            switch frame.stereo3DPacking {
+            case .full: shouldHalve = true
+            case .half: shouldHalve = sar <= 0.6
+            case .automatic: shouldHalve = sar <= 0.6 || rawAspect <= 1.25
+            }
+            if shouldHalve { coded.height *= 0.5 }
+        case .automatic, .off:
+            break
+        }
+        let crop = settings.cropInsets.normalized
+        let fracX = sourceCrop.width * max(0.05, 1.0 - crop.left - crop.right)
+        let fracY = sourceCrop.height * max(0.05, 1.0 - crop.top - crop.bottom)
+        let croppedCoded = CGSize(width: coded.width * fracX, height: coded.height * fracY)
+        let rotated = effectiveRotation(for: frame) == 90 || effectiveRotation(for: frame) == 270
+        return rotated ? CGSize(width: croppedCoded.height, height: croppedCoded.width) : croppedCoded
+    }
+
+    /// Computes exact normalized UV transform `(offset.x, offset.y, scale.x, scale.y)` for `AVChromaLocation`
+    /// chroma siting given luma and chroma plane dimensions (exact for both even and odd dimensions).
+    static func chromaUVTransform(location: ChromaLocation, matrix: ColorMatrix, fullRange: Bool,
+                                  lumaWidth: Int, lumaHeight: Int, chromaWidth: Int, chromaHeight: Int) -> SIMD4<Float> {
+        guard matrix != .rgb, lumaWidth > 0, lumaHeight > 0, chromaWidth > 0, chromaHeight > 0 else {
+            return SIMD4(0, 0, 1, 1)
+        }
+        let subX = chromaWidth < lumaWidth
+        let subY = chromaHeight < lumaHeight
+        guard subX || subY else { return SIMD4(0, 0, 1, 1) }
+        let effective: ChromaLocation
+        if location != .unspecified {
+            effective = location
+        } else if fullRange && matrix == .bt601 {
+            // MJPEG / JPEG convention is center-sited.
+            effective = .center
+        } else {
+            // MPEG-2 / H.264 / HEVC / libplacebo default for subsampled YCbCr is left-sited.
+            effective = .left
+        }
+        // Integer subsampling factors (2 for 4:2:0 / 4:2:2, 4 for 4:1:1).
+        let factorX = subX ? max(2, (lumaWidth + chromaWidth - 1) / chromaWidth) : 1
+        let factorY = subY ? max(2, (lumaHeight + chromaHeight - 1) / chromaHeight) : 1
+        let sx: Float = subX ? Float(lumaWidth) / Float(factorX * chromaWidth) : 1.0
+        let sy: Float = subY ? Float(lumaHeight) / Float(factorY * chromaHeight) : 1.0
+        // Position of chroma sample j relative to luma sample indices: j = (i - phase) / factor.
+        // Texel center u = (i + 0.5) / W -> u_c = (j + 0.5) / C = u * (W / (factor*C)) + (0.5 - (0.5 + phase) / factor) / C.
+        var phaseX: Float = 0.5 * Float(factorX - 1) // center-sited default
+        var phaseY: Float = 0.5 * Float(factorY - 1)
+        switch effective {
+        case .left:
+            phaseX = 0.0
+        case .topleft:
+            phaseX = 0.0; phaseY = 0.0
+        case .top:
+            phaseY = 0.0
+        case .bottomleft:
+            phaseX = 0.0; phaseY = Float(factorY - 1)
+        case .bottom:
+            phaseY = Float(factorY - 1)
+        case .center, .unspecified:
+            break
+        }
+        let ox: Float = subX ? (0.5 - (0.5 + phaseX) / Float(factorX)) / Float(chromaWidth) : 0.0
+        let oy: Float = subY ? (0.5 - (0.5 + phaseY) / Float(factorY)) / Float(chromaHeight) : 0.0
+        return SIMD4(ox, oy, sx, sy)
+    }
+
+    static func chromaUVOffset(location: ChromaLocation, matrix: ColorMatrix, fullRange: Bool,
+                               lumaWidth: Int, lumaHeight: Int, chromaWidth: Int, chromaHeight: Int) -> SIMD2<Float> {
+        let xf = chromaUVTransform(location: location, matrix: matrix, fullRange: fullRange,
+                                   lumaWidth: lumaWidth, lumaHeight: lumaHeight, chromaWidth: chromaWidth, chromaHeight: chromaHeight)
+        return SIMD2(xf.x, xf.y)
     }
 
     /// Encodes the frame into `pass` (already begun) covering `rect` (NDC x0,y0,x1,y1).
@@ -207,9 +445,15 @@ public final class VideoRenderer: @unchecked Sendable {
     public func encodeStatus(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
                              display: DisplayCapabilities, rect: SIMD4<Float>) throws -> (keep: [Any], didEncode: Bool) {
         lastEncodeFELApplied = false
-        guard let (textures, baseKeep, bitDepth, msbAligned, planar) = makeTextures(frame) else { return ([], false) }
-        var keep = baseKeep
+        guard let upload = makeTextures(frame) else { return ([], false) }
+        let textures = upload.tex
+        var keep = upload.keep
+        let bitDepth = upload.bits
+        let msbAligned = upload.msb
+        let planar = upload.planar
         let c = frame.color
+        let effectiveMatrix = upload.matrixOverride ?? c.matrix
+        let effectiveFullRange = upload.fullRangeOverride ?? c.fullRange
         let isHDR = c.isHDR && settings.hdrEnabled
         let mode: Int32
         // P5 has no conventional HDR10 base: its IPT reshaping remains mandatory even for SDR output.
@@ -224,35 +468,75 @@ public final class VideoRenderer: @unchecked Sendable {
         else if c.transfer == .pq || (c.dolbyVision != nil && c.transfer != .hlg) { mode = 1 }
         else if c.transfer == .hlg { mode = 2 }
         else { mode = 3 }
-        let sdrWhite = settings.sdrWhiteNits
+        let sdrWhite = settings.effectiveSDRWhiteNits(for: display)
         var srcPeak: Double = c.transfer == .hlg ? settings.hlgPeakNits : 1000
         if let m = c.mastering, m.maxLuminance > 0 { srcPeak = m.maxLuminance }
         if let cl = c.contentLight, cl.maxCLL > 100 { srcPeak = min(srcPeak, cl.maxCLL) }
-        if settings.dynamicPeakDetection, let peak = peakDetector.measure(frame) { srcPeak = peak }
+        var sceneAvgPQ: Float = 0
+        if settings.dynamicPeakDetection, let measurement = peakDetector.measure(frame, hlgPeakNits: settings.hlgPeakNits) {
+            srcPeak = measurement.peakNits
+            sceneAvgPQ = Float(measurement.avgPQ)
+        }
         if let d = frame.dynamicPeak, d > 100 {
             if frame.hdr10Plus == nil || frame.hdr10Plus?.hasGlobalCurve == true {
                 srcPeak = d
             }
         }
         // Source black is passed as 0 (no BT.2390 black-point mapping): the display black level is unknown (dstMin = 0),
-        // and mapping mastering-min (or the 0.005-nit default) to 0 crushed shadows (0.25 -> 0.19 nit) only when tone
-        // mapping was active, so the same shadows changed with the EDR headroom (≈14% at 1 nit between headroom 4 and 8).
+        // avoiding headroom-dependent shadow crushing.
         let srcMin: Double = 0
         if let (mx, _) = doviPeak, mx > 100 { srcPeak = mx }
-        let dstPeak = target.wantsEDR ? max(sdrWhite, sdrWhite * display.headroom) : sdrWhite
-        let outPrimaries: ColorPrimaries = target.pixelFormat == .bgra8Unorm ? c.primaries : (target.wantsEDR ? .p3 : .bt709)
-        let texScale: Double = bitDepth > 8 ? (msbAligned ? 65535.0 / Double(((1 << bitDepth) - 1) << (16 - bitDepth)) : 65535.0 / Double((1 << bitDepth) - 1)) : 1
+        if let doviMeta, doviMeta.l1AvgNits > 0, sceneAvgPQ <= 0 {
+            sceneAvgPQ = Float(ColorMath.pqOETF(doviMeta.l1AvgNits))
+        }
+        // In Apple Reference Mode (`referenceHeadroom > 1.01`), cap effective peak headroom at `referenceHeadroom`
+        // so content stays inside the calibrated un-tonemapped luminance range.
+        let effectiveHeadroom = (settings.autoReferenceWhite && display.referenceHeadroom > 1.01)
+            ? min(display.headroom, display.referenceHeadroom)
+            : display.headroom
+        let dstPeak = target.wantsEDR ? max(sdrWhite, sdrWhite * effectiveHeadroom) : sdrWhite
+        let srcPrimaries: ColorPrimaries = c.primaries == .unknown ? .bt709 : c.primaries
+        let outPrimaries: ColorPrimaries = target.primaries
+        let sdrNeedsGamutConvert: Bool = mode == 0 && c.primariesExplicit && (srcPrimaries == .bt601 || srcPrimaries == .bt601PAL || srcPrimaries == .dciP3) && srcPrimaries != outPrimaries
+        let srcTransferCode: Float
+        switch c.transfer {
+        case .linear: srcTransferCode = 1
+        case .smpte428: srcTransferCode = 2
+        default: srcTransferCode = 0
+        }
+        let texScale: Double = bitDepth > 8 ? (upload.isFloat ? 1.0 : (msbAligned ? 65535.0 / Double(((1 << bitDepth) - 1) << (16 - bitDepth)) : 65535.0 / Double((1 << bitDepth) - 1))) : 1
         let eq = settings.equalizer
         let eqActive: Float = eq.isIdentity ? 0 : 1
         let hueRad = eq.hue * Float.pi / 180.0
+        let chromaXform = Self.chromaUVTransform(
+            location: c.chromaLocation,
+            matrix: effectiveMatrix,
+            fullRange: effectiveFullRange,
+            lumaWidth: textures[0].width,
+            lumaHeight: textures[0].height,
+            chromaWidth: textures[min(1, textures.count - 1)].width,
+            chromaHeight: textures[min(1, textures.count - 1)].height
+        )
+        let srcLuma = ColorMath.rgbLuminanceCoeffs(srcPrimaries)
+        let outLuma = ColorMath.rgbLuminanceCoeffs(outPrimaries)
+        let decodeFlags: Float = Float((effectiveMatrix == .bt2020c ? 1 : 0) | (srcPrimaries == .bt2020 ? 2 : 0))
+        // Enable zero-mean TPDF dithering when writing >8-bit or color/tone-mapped content into an 8-bit surface;
+        // keep 8-bit SDR passthrough bit-exact.
+        let is8BitTarget = target.pixelFormat == .bgra8Unorm || target.pixelFormat == .bgra8Unorm_srgb
+        let shouldDither = settings.dithering && is8BitTarget && (bitDepth > 8 || mode != 0 || sdrNeedsGamutConvert || srcTransferCode != 0 || !eq.isIdentity)
+        let ditherScale: Float = shouldDither ? (1.0 / 255.0) : 0.0
+        let hdr10pTargetDisplayNits = Float((frame.hdr10Plus != nil && doviBytes == nil) ? (frame.hdr10Plus?.targetedDisplayMaxNits ?? 0) : 0)
         var u = Uniforms(
-            yuv: ColorMath.yuvToRGB(matrix: c.matrix, fullRange: c.fullRange, bitDepth: bitDepth),
-            gamut: ColorMath.float4x4(ColorMath.gamut(from: c.primaries == .unknown ? .bt709 : c.primaries, to: outPrimaries)),
+            yuv: ColorMath.yuvToRGB(matrix: effectiveMatrix, fullRange: effectiveFullRange, bitDepth: upload.isFloat ? 8 : bitDepth),
+            gamut: ColorMath.float4x4(ColorMath.gamut(from: srcPrimaries, to: outPrimaries)),
             p0: SIMD4(Float(texScale), Float(srcPeak), Float(srcMin), Float(dstPeak)),
             p1: SIMD4(0, Float(sdrWhite), Float(settings.hlgPeakNits), Float(sdrWhite)),
-            p2: SIMD4(0, settings.scaling == .lanczos ? 1 : 0, 0, 0),
+            p2: SIMD4(ditherScale, settings.scaling == .lanczos ? 1 : 0, sceneAvgPQ, hdr10pTargetDisplayNits),
             eq0: SIMD4(min(0.5, max(-0.5, eq.brightness)), min(1.5, max(0.5, eq.contrast)), min(2.0, max(0.0, eq.saturation)), min(2.0, max(0.5, eq.gamma))),
-            eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, 0))
+            eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, sdrNeedsGamutConvert ? 1 : 0),
+            chroma: chromaXform,
+            srcLuma: SIMD4(srcLuma.x, srcLuma.y, srcLuma.z, decodeFlags),
+            outLuma: SIMD4(outLuma.x, outLuma.y, outLuma.z, srcTransferCode))
         var ext = DoviHDR10ExtUniforms()
         if let hdr = frame.hdr10Plus, doviBytes == nil {
             func packAnchors(_ list: [Double]) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
@@ -309,9 +593,9 @@ public final class VideoRenderer: @unchecked Sendable {
            (nlq.linearDeadzoneSlope.x > 0 || nlq.linearDeadzoneSlope.y > 0 || nlq.linearDeadzoneSlope.z > 0 ||
             nlq.linearDeadzoneThreshold.x > 0 || nlq.linearDeadzoneThreshold.y > 0 || nlq.linearDeadzoneThreshold.z > 0),
            let elPB = frame.elPixelBuffer,
-           let (elTex, elKeep, elBits, elMsb, _) = hwTextures(elPB), elTex.count >= 2 {
-            let elScale: Float = elBits > 8
-                ? Float(elMsb ? 65535.0 / Double(((1 << elBits) - 1) << (16 - elBits)) : 65535.0 / Double((1 << elBits) - 1))
+           let elUpload = hwTextures(elPB), elUpload.tex.count >= 2 {
+            let elScale: Float = elUpload.bits > 8
+                ? Float(elUpload.msb ? 65535.0 / Double(((1 << elUpload.bits) - 1) << (16 - elUpload.bits)) : 65535.0 / Double((1 << elUpload.bits) - 1))
                 : 1.0
             let elMax = Float((1 << max(8, nlq.elBitDepth)) - 1)
             ext.elParams = SIMD4(1.0, elScale, elMax, 0)
@@ -319,14 +603,15 @@ public final class VideoRenderer: @unchecked Sendable {
             ext.nlqVdrInMax = SIMD4(nlq.vdrInMax, 0)
             ext.nlqDzSlope = SIMD4(nlq.linearDeadzoneSlope, 0)
             ext.nlqDzThresh = SIMD4(nlq.linearDeadzoneThreshold, 0)
-            elTextures = [elTex[0], elTex[1]]
-            keep.append(contentsOf: elKeep)
+            elTextures = [elUpload.tex[0], elUpload.tex[1]]
+            keep.append(contentsOf: elUpload.keep)
             felApplied = true
         }
         if reconstructDovi, doviBytes != nil, settings.dolbyVisionTrims,
            let doviMeta, !doviMeta.trims.isEmpty,
            let trim = DoviTrimPass.interpolated(from: doviMeta.trims, targetPeakNits: dstPeak,
-                                                targetPrimaries: outPrimaries, targetMinNits: 0),
+                                                targetPrimaries: outPrimaries, targetMinNits: 0,
+                                                sourcePeakNits: doviMeta.sourceMaxNits),
            !trim.isNeutral {
             ext.trim0 = SIMD4(1.0, trim.slope, trim.offset, trim.power)
             ext.trim1 = SIMD4(trim.chromaWeight, trim.saturationGain, trim.msWeight, trim.midContrast)
@@ -337,7 +622,9 @@ public final class VideoRenderer: @unchecked Sendable {
         }
         let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
         enc.setRenderPipelineState(pipe)
-        var vp = VideoVertexParams(rect: rect, rotation: Int32(effectiveRotation(for: frame)), flipH: settings.flipHorizontal ? 1 : 0, flipV: settings.flipVertical ? 1 : 0)
+        let uv = resolvedSourceUV(for: frame)
+        var vp = VideoVertexParams(rect: rect, rotation: Int32(effectiveRotation(for: frame)), flipH: settings.flipHorizontal ? 1 : 0, flipV: settings.flipVertical ? 1 : 0,
+                                   sourceUV: SIMD4(Float(uv.minX), Float(uv.minY), Float(uv.width), Float(uv.height)))
         enc.setVertexBytes(&vp, length: MemoryLayout<VideoVertexParams>.stride, index: 0)
         for (i, t) in textures.enumerated() { enc.setFragmentTexture(t, index: i) }
         enc.setFragmentTexture(elTextures[0], index: 3)
@@ -356,12 +643,23 @@ public final class VideoRenderer: @unchecked Sendable {
 
     // MARK: textures
 
-    private func makeTextures(_ f: VideoFrame) -> (tex: [MTLTexture], keep: [Any], bits: Int, msb: Bool, planar: Bool)? {
+    private struct TextureUpload {
+        var tex: [MTLTexture]
+        var keep: [Any]
+        var bits: Int
+        var msb: Bool
+        var planar: Bool
+        var isFloat: Bool = false
+        var matrixOverride: ColorMatrix? = nil
+        var fullRangeOverride: Bool? = nil
+    }
+
+    private func makeTextures(_ f: VideoFrame) -> TextureUpload? {
         if let pb = f.pixelBuffer { return hwTextures(pb) }
         return swTextures(f)
     }
 
-    private func hwTextures(_ pb: CVPixelBuffer) -> ([MTLTexture], [Any], Int, Bool, Bool)? {
+    private func hwTextures(_ pb: CVPixelBuffer) -> TextureUpload? {
         guard let cache = textureCache else { return nil }
         let fmt = CVPixelBufferGetPixelFormatType(pb)
         let tenBit: Set<OSType> = [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
@@ -379,32 +677,74 @@ public final class VideoRenderer: @unchecked Sendable {
                   let cvt, let t = CVMetalTextureGetTexture(cvt) else { return nil }
             tex.append(t); keep.append(cvt)
         }
-        return (tex, keep, bits, true, false)
+        return TextureUpload(tex: tex, keep: keep, bits: bits, msb: true, planar: false)
     }
 
-    private func swTextures(_ vf: VideoFrame) -> ([MTLTexture], [Any], Int, Bool, Bool)? {
+    private func swTextures(_ vf: VideoFrame) -> TextureUpload? {
         guard let ownedFrame = vf.frame else { return nil }
         var f = ownedFrame.ptr
         var pixfmt = AVPixelFormat(f.pointee.format)
         guard var desc = av_pix_fmt_desc_get(pixfmt) else { return nil }
-        let isPlanarYUV = desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_PLANAR) != 0 && desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_RGB) == 0
-            && desc.pointee.nb_components == 3 && desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_BE) == 0
-        let isNV = pixfmt == AV_PIX_FMT_NV12 || pixfmt == AV_PIX_FMT_P010LE || pixfmt == AV_PIX_FMT_P016LE
-        if !(isPlanarYUV || isNV) {
-            // convert anything else (RGB, packed YUV, paletted...) to yuv444p16
-            guard let conv = convertSW(f) else { return nil }
-            f = conv; pixfmt = AV_PIX_FMT_YUV444P16LE; desc = av_pix_fmt_desc_get(pixfmt)!
+        let isRGBFormat = desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_RGB) != 0
+        let isLittleEndian = desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_BE) == 0
+        let isFloatFmt = desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_FLOAT) != 0
+        // Require 3 distinct planes (excludes NV21/NV16 where chroma shares plane 1), zero bit-shift/offset, and positive linesize.
+        let distinct3Planes = desc.pointee.nb_components == 3
+            && desc.pointee.comp.0.plane != desc.pointee.comp.1.plane
+            && desc.pointee.comp.1.plane != desc.pointee.comp.2.plane
+            && desc.pointee.comp.0.plane != desc.pointee.comp.2.plane
+            && desc.pointee.comp.0.shift == 0 && desc.pointee.comp.1.shift == 0 && desc.pointee.comp.2.shift == 0
+            && desc.pointee.comp.0.offset == 0 && desc.pointee.comp.1.offset == 0 && desc.pointee.comp.2.offset == 0
+        let positiveStrides3 = f.pointee.linesize_at(0) > 0 && f.pointee.linesize_at(1) > 0 && f.pointee.linesize_at(2) > 0
+        let positiveStrides2 = f.pointee.linesize_at(0) > 0 && f.pointee.linesize_at(1) > 0
+        let isPlanar3Int = desc.pointee.flags & UInt64(AV_PIX_FMT_FLAG_PLANAR) != 0 && distinct3Planes && isLittleEndian && !isFloatFmt && positiveStrides3
+        let isPlanarRGBFloat = pixfmt == AV_PIX_FMT_GBRPF32LE && positiveStrides3
+        let isPlanarYUV = isPlanar3Int && !isRGBFormat
+        let isPlanarRGB = (isPlanar3Int && isRGBFormat) || isPlanarRGBFloat
+        let isNV = (pixfmt == AV_PIX_FMT_NV12 || pixfmt == AV_PIX_FMT_P010LE || pixfmt == AV_PIX_FMT_P016LE) && positiveStrides2
+        var matrixOverride: ColorMatrix? = isPlanarRGB ? .rgb : nil
+        var fullRangeOverride: Bool? = isPlanarRGBFloat ? true : nil
+        var uploadFloat = isPlanarRGBFloat
+        if !(isPlanarYUV || isPlanarRGB || isNV) {
+            if isRGBFormat {
+                // Convert packed/alpha/BE/float RGB (RGB24, RGBA, BGRA, RGB48, ProRes 4444 RGB...) losslessly to GBRP16LE.
+                // Preserve source range semantics: swscale preserves limited RGB (16..235 -> 4096..60160) without expanding it.
+                guard let conv = convertSW(f, dstFormat: AV_PIX_FMT_GBRP16LE, color: vf.color) else { return nil }
+                f = conv; pixfmt = AV_PIX_FMT_GBRP16LE; desc = av_pix_fmt_desc_get(pixfmt)!
+                matrixOverride = .rgb
+                fullRangeOverride = vf.color.rangeExplicit ? vf.color.fullRange : true
+                uploadFloat = false
+            } else {
+                // Convert packed/BE/alpha/NV21/negative-stride YUV to YUV444P16LE preserving source colorspace & range.
+                guard let conv = convertSW(f, dstFormat: AV_PIX_FMT_YUV444P16LE, color: vf.color) else { return nil }
+                f = conv; pixfmt = AV_PIX_FMT_YUV444P16LE; desc = av_pix_fmt_desc_get(pixfmt)!
+                uploadFloat = false
+                if vf.color.matrix == .rgb || vf.color.matrix == .unknown {
+                    matrixOverride = f.pointee.height > 576 || f.pointee.width > 1024 ? .bt709 : .bt601
+                }
+            }
         }
         let depth = Int(desc.pointee.comp.0.depth)
         let deep = depth > 8
         let planes = isNV ? 2 : 3
         let w = Int(f.pointee.width), h = Int(f.pointee.height)
+        guard w > 0, h > 0 else { return nil }
+        for p in 0..<planes {
+            guard f.pointee.data_ptr(p) != nil, f.pointee.linesize_at(p) > 0 else { return nil }
+        }
         let cw = -((-w) >> Int(desc.pointee.log2_chroma_w)), ch = -((-h) >> Int(desc.pointee.log2_chroma_h))
         let key = "\(w)x\(h)-\(pixfmt.rawValue)"
         if key != swPoolKey {
             swPool = (0..<3).map { _ in
                 (0..<planes).map { p in
-                    let pf: MTLPixelFormat = isNV && p == 1 ? (deep ? .rg16Unorm : .rg8Unorm) : (deep ? .r16Unorm : .r8Unorm)
+                    let pf: MTLPixelFormat
+                    if uploadFloat {
+                        pf = .r32Float
+                    } else if isNV && p == 1 {
+                        pf = deep ? .rg16Unorm : .rg8Unorm
+                    } else {
+                        pf = deep ? .r16Unorm : .r8Unorm
+                    }
                     let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pf, width: p == 0 ? w : cw, height: p == 0 ? h : ch, mipmapped: false)
                     d.storageMode = .shared; d.usage = .shaderRead
                     return ctx.device.makeTexture(descriptor: d)!
@@ -416,26 +756,44 @@ public final class VideoRenderer: @unchecked Sendable {
         let set = swPool[swIndex]
         for p in 0..<planes {
             let t = set[p]
-            guard let data = f.pointee.data_ptr(p) else { continue }
+            guard let data = f.pointee.data_ptr(p) else { return nil }
             t.replace(region: MTLRegionMake2D(0, 0, t.width, t.height), mipmapLevel: 0, withBytes: data,
                       bytesPerRow: Int(f.pointee.linesize_at(p)))
         }
         let msb = pixfmt == AV_PIX_FMT_P010LE || pixfmt == AV_PIX_FMT_P016LE
-        return (set, [ownedFrame], depth, msb, !isNV)
+        return TextureUpload(tex: set, keep: [ownedFrame], bits: depth, msb: msb, planar: !isNV, isFloat: uploadFloat,
+                             matrixOverride: matrixOverride, fullRangeOverride: fullRangeOverride)
     }
 
-    private func convertSW(_ f: UnsafeMutablePointer<AVFrame>) -> UnsafeMutablePointer<AVFrame>? {
+    private func convertSW(_ f: UnsafeMutablePointer<AVFrame>, dstFormat: AVPixelFormat, color: ColorInfo) -> UnsafeMutablePointer<AVFrame>? {
         let w = f.pointee.width, h = f.pointee.height
-        swsCtx = sws_getCachedContext(swsCtx, w, h, AVPixelFormat(f.pointee.format), w, h, AV_PIX_FMT_YUV444P16LE,
-                                      Int32(SWS_BICUBIC.rawValue), nil, nil, nil)
-        if swsFrame == nil || swsFrame!.ptr.pointee.width != w || swsFrame!.ptr.pointee.height != h {
+        guard w > 0, h > 0 else { return nil }
+        let flags = Int32(SWS_BICUBIC.rawValue | SWS_ACCURATE_RND.rawValue | SWS_FULL_CHR_H_INT.rawValue)
+        swsCtx = sws_getCachedContext(swsCtx, w, h, AVPixelFormat(f.pointee.format), w, h, dstFormat, flags, nil, nil, nil)
+        guard let swsCtx else { return nil }
+        if dstFormat == AV_PIX_FMT_YUV444P16LE {
+            let csCode: Int32
+            switch color.matrix {
+            case .bt2020nc, .bt2020c: csCode = SWS_CS_BT2020
+            case .bt709: csCode = SWS_CS_ITU709
+            case .smpte240m: csCode = SWS_CS_SMPTE240M
+            case .bt601: csCode = SWS_CS_ITU601
+            default: csCode = (h > 576 || w > 1024) ? SWS_CS_ITU709 : SWS_CS_ITU601
+            }
+            let rangeFlag: Int32 = color.fullRange ? 1 : 0
+            if let coeff = sws_getCoefficients(csCode) {
+                _ = sws_setColorspaceDetails(swsCtx, coeff, rangeFlag, coeff, rangeFlag, 0, 1 << 16, 1 << 16)
+            }
+        }
+        if swsFrame == nil || swsFrame!.ptr.pointee.width != w || swsFrame!.ptr.pointee.height != h || swsDstFormat != dstFormat {
             let fr = Frame()
-            fr.ptr.pointee.width = w; fr.ptr.pointee.height = h; fr.ptr.pointee.format = AV_PIX_FMT_YUV444P16LE.rawValue
-            av_frame_get_buffer(fr.ptr, 0)
+            fr.ptr.pointee.width = w; fr.ptr.pointee.height = h; fr.ptr.pointee.format = dstFormat.rawValue
+            guard av_frame_get_buffer(fr.ptr, 0) >= 0 else { return nil }
             swsFrame = fr
+            swsDstFormat = dstFormat
         }
         let dst = swsFrame!.ptr
-        _ = withUnsafePointer(to: &f.pointee.data) { sp in
+        let scaledRows = withUnsafePointer(to: &f.pointee.data) { sp in
             withUnsafePointer(to: &f.pointee.linesize) { sl in
                 withUnsafeMutablePointer(to: &dst.pointee.data) { dp in
                     withUnsafeMutablePointer(to: &dst.pointee.linesize) { dl in
@@ -448,6 +806,7 @@ public final class VideoRenderer: @unchecked Sendable {
                 }
             }
         }
+        guard scaledRows == h else { return nil }
         return dst
     }
 }

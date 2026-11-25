@@ -12,6 +12,7 @@ public final class DiscImageSource: ByteSource, @unchecked Sendable {
     public let formatHint: String
     public let chapters: [Chapter]
     public let size: Int64?
+    var blurayReader: BluraySource? { lock.withLock { reader as? BluraySource } }
 
     public init(path: String, cancellation: CancellationToken? = nil) throws {
         if cancellation?.isCancelled == true { throw HTTPSourceError.cancelled }

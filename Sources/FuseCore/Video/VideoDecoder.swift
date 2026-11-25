@@ -42,9 +42,12 @@ public final class VideoDecoder: @unchecked Sendable {
     private let startTime: Double
     private var streamColor: ColorInfo
     private let rotation: Int
+    private let streamStereo3D: Stereo3DMode
+    private let streamStereo3DPacking: Stereo3DPacking
     private let lock = NSLock()
     private var dropBefore: Double?
     private var pendingTarget: (t: Double, minSerial: Int)?
+    private var captionTimeline: ClosedCaptionTimeline?
     private var serial = 0
     private var storedStats = DecoderStats()
     public private(set) var stats: DecoderStats {
@@ -59,22 +62,44 @@ public final class VideoDecoder: @unchecked Sendable {
     }
     public var frameFilter: ((Frame) -> [Frame])?
     private var deinterlacer: Deinterlacer?
+    public let streamFPS: Double
     /// Changing the mode takes effect on the next decoded frame.
     public var deinterlaceMode: DeinterlaceMode = .bwdif {
         didSet { lock.lock(); deinterlacer = nil; lock.unlock() }
     }
 
-    public init(demuxer: Demuxer, streamIndex: Int, preferHardware: Bool = true, capacity: Int = 12, preference: DecoderPreference = .automatic) throws {
+    public static func prerollTargetFrames(forFPS fps: Double) -> Int {
+        let safeFPS = (fps.isFinite && fps > 0) ? fps : 24.0
+        let boundedFPS = min(1000.0, max(1.0, safeFPS))
+        return min(16, max(4, Int((boundedFPS * 0.25).rounded(.up))))
+    }
+
+    public init(demuxer: Demuxer, streamIndex: Int, preferHardware: Bool = true, capacity: Int? = nil, preference: DecoderPreference = .automatic, deinterlaceMode: DeinterlaceMode = .bwdif) throws {
         self.streamIndex = streamIndex
         self.preference = preferHardware ? preference : .software
         let st = demuxer.stream(streamIndex)
+        let streamInfo = demuxer.info.streams[streamIndex]
+        let fps = (streamInfo.frameRate.isFinite && streamInfo.frameRate > 0) ? streamInfo.frameRate : 24.0
+        self.streamFPS = fps
+        self.deinterlaceMode = deinterlaceMode
         timeBase = st.pointee.time_base
         let fs = demuxer.ctx!.pointee.start_time
         startTime = fs == AV_NOPTS ? 0 : Double(fs) / Double(AV_TIME_BASE)
-        streamColor = demuxer.info.streams[streamIndex].color
-        rotation = demuxer.info.streams[streamIndex].clockwiseRotation
+        streamColor = streamInfo.color
+        rotation = streamInfo.clockwiseRotation
+        streamStereo3D = streamInfo.stereo3D
+        streamStereo3DPacking = streamInfo.stereo3DPacking
         input = demuxer.queue(for: streamIndex)
-        output = FrameQueue(capacity: capacity)
+        let resolvedCapacity: Int
+        if let capacity {
+            resolvedCapacity = max(4, capacity)
+        } else {
+            let boundedFPS = min(1000.0, max(1.0, fps))
+            let target = Int((boundedFPS * 0.5).rounded(.up))
+            let maxCap = streamInfo.width > 2560 ? 24 : 32
+            resolvedCapacity = min(maxCap, max(12, target))
+        }
+        output = FrameQueue(capacity: resolvedCapacity)
         input.onFlush = { [weak self] s in self?.output.flush(serial: s) }
         let par = st.pointee.codecpar!
         let codecID = par.pointee.codec_id
@@ -157,33 +182,62 @@ public final class VideoDecoder: @unchecked Sendable {
 
     /// Frames with pts before `t` are discarded after the next flush (accurate seek).
     /// Applies `t` as drop-before target once the decoder sees a flush with serial >= minSerial.
-    public func setSeekTarget(_ t: Double?, minSerial: Int) { lock.lock(); pendingTarget = t.map { ($0, minSerial) }; if t == nil { dropBefore = nil }; lock.unlock() }
+    public func setSeekTarget(_ t: Double?, minSerial: Int) {
+        lock.withLock {
+            pendingTarget = t.map { ($0, minSerial) }
+            if t == nil { dropBefore = nil }
+            captionTimeline?.reset(minimumSerial: minSerial)
+        }
+    }
+
+    func setClosedCaptions(_ selection: ClosedCaptionSelection) {
+        lock.withLock { captionTimeline = selection == .off ? nil : ClosedCaptionTimeline(selection: selection) }
+    }
+
+    func ingestCaptionPreroll(_ items: [(time: Double, data: Data)], serial: Int) {
+        let timeline = lock.withLock { captionTimeline }
+        timeline?.addPreroll(items, serial: serial)
+    }
+
+    func captionPresentation(at time: Double) -> CaptionPresentation {
+        let timeline = lock.withLock { captionTimeline }
+        return timeline?.presentation(at: time) ?? .empty
+    }
     public var inputSerial: Int { input.serial }
 
     private func loop() {
         if native != nil { nativeLoop(); return }
         let frame = Frame()
         while running {
-            guard let item = input.get(timeout: 0.1) else { continue }
-            switch item {
-            case .flush(let s):
-                deinterlacer?.reset()
-                lock.lock(); if let p = pendingTarget, s >= p.minSerial { dropBefore = p.t; pendingTarget = nil } else { dropBefore = nil }; lock.unlock()
-                avcodec_flush_buffers(ctx)
-                serial = s
-                output.flush(serial: s)
-            case .eof(let s):
-                guard s == serial else { continue }
-                avcodec_send_packet(ctx, nil)
-                drain(frame)
-                output.putEOF(serial: serial)
-                avcodec_flush_buffers(ctx)
-            case .packet(let p, let s):
-                guard s == serial else { continue }
-                ctx?.pointee.skip_frame = skipNonReference ? AVDISCARD_NONREF : AVDISCARD_DEFAULT
-                var r = avcodec_send_packet(ctx, p.ptr)
-                if r == FFError.eagain { drain(frame); r = avcodec_send_packet(ctx, p.ptr) }
-                drain(frame)
+            autoreleasepool {
+                guard let item = input.get(timeout: 0.1) else { return }
+                switch item {
+                case .flush(let s):
+                    deinterlacer?.reset()
+                    lock.lock(); if let p = pendingTarget, s >= p.minSerial { dropBefore = p.t; pendingTarget = nil } else { dropBefore = nil }; lock.unlock()
+                    avcodec_flush_buffers(ctx)
+                    serial = s
+                    output.flush(serial: s)
+                case .eof(let s):
+                    guard s == serial else { return }
+                    avcodec_send_packet(ctx, nil)
+                    drain(frame)
+                    lock.lock()
+                    let d = deinterlacer
+                    lock.unlock()
+                    if let d {
+                        for f in d.flush() { emit(f) }
+                        d.reset()
+                    }
+                    output.putEOF(serial: serial)
+                    avcodec_flush_buffers(ctx)
+                case .packet(let p, let s):
+                    guard s == serial else { return }
+                    ctx?.pointee.skip_frame = skipNonReference ? AVDISCARD_NONREF : AVDISCARD_DEFAULT
+                    var r = avcodec_send_packet(ctx, p.ptr)
+                    if r == FFError.eagain { drain(frame); r = avcodec_send_packet(ctx, p.ptr) }
+                    drain(frame)
+                }
             }
         }
     }
@@ -196,35 +250,77 @@ public final class VideoDecoder: @unchecked Sendable {
         var recentErrors: [Double] = []
         var lastPTS = 0.0
         while running {
-            guard let item = input.get(timeout: 0.05) else { continue }
-            do {
-                switch item {
-                case .flush(let s):
-                    try native?.reset(); serial = s; output.flush(serial: s); waitingForKeyframe = false
-                    lock.lock(); dropBefore = pendingTarget?.t; pendingTarget = nil; lock.unlock()
-                case .packet(let p, let s):
-                    guard s == serial else { continue }
-                    if waitingForKeyframe {
-                        guard p.ptr.pointee.flags & AV_PKT_FLAG_KEY != 0 else { continue }
-                        waitingForKeyframe = false
+            var shouldReturn = false
+            autoreleasepool {
+                guard let item = input.get(timeout: 0.05) else { return }
+                do {
+                    switch item {
+                    case .flush(let s):
+                        lock.lock(); deinterlacer?.reset(); lock.unlock()
+                        try native?.reset(); serial = s; output.flush(serial: s); waitingForKeyframe = false
+                        lock.lock(); if let p = pendingTarget, s >= p.minSerial { dropBefore = p.t; pendingTarget = nil } else { dropBefore = nil }; lock.unlock()
+                    case .packet(let p, let s):
+                        guard s == serial else { return }
+                        if waitingForKeyframe {
+                            guard p.ptr.pointee.flags & AV_PKT_FLAG_KEY != 0 else { return }
+                            waitingForKeyframe = false
+                        }
+                        if p.ptr.pointee.pts != AV_NOPTS, let t = seconds(p.ptr.pointee.pts, timeBase) { lastPTS = t }
+                        for frame in try native!.submit(p, serial: s) {
+                            for out in processNativeFrame(frame) { emitNative(out) }
+                        }
+                    case .eof(let s):
+                        if s == serial {
+                            for frame in try native!.drain() {
+                                for out in processNativeFrame(frame) { emitNative(out) }
+                            }
+                            lock.lock(); let d = deinterlacer; lock.unlock()
+                            if let d {
+                                for out in d.flushVideoFrames() { emitNative(out) }
+                            }
+                            output.putEOF(serial: s)
+                        }
                     }
-                    if p.ptr.pointee.pts != AV_NOPTS, let t = seconds(p.ptr.pointee.pts, timeBase) { lastPTS = t }
-                    for frame in try native!.submit(p, serial: s) { emitNative(frame) }
-                case .eof(let s):
-                    if s == serial { for frame in try native!.drain() { emitNative(frame) }; output.putEOF(serial: s) }
+                } catch {
+                    recentErrors = recentErrors.filter { lastPTS - $0 < 10 } + [lastPTS]
+                    if recentErrors.count < 3, (try? native?.reset()) != nil {
+                        lock.lock(); deinterlacer?.reset(); lock.unlock()
+                        stats.recoveredErrors += 1
+                        NSLog("FuseCore: hardware decode error near %.2fs (%@); reset, resuming at next keyframe", lastPTS, "\(error)")
+                        waitingForKeyframe = true
+                        return
+                    }
+                    failure = error; output.putEOF(serial: serial); shouldReturn = true
                 }
-            } catch {
-                recentErrors = recentErrors.filter { lastPTS - $0 < 10 } + [lastPTS]
-                if recentErrors.count < 3, (try? native?.reset()) != nil {
-                    stats.recoveredErrors += 1
-                    NSLog("FuseCore: hardware decode error near %.2fs (%@); reset, resuming at next keyframe", lastPTS, "\(error)")
-                    waitingForKeyframe = true
-                    continue
-                }
-                failure = error; output.putEOF(serial: serial); return
             }
+            if shouldReturn { return }
         }
-        native?.invalidate()
+        autoreleasepool {
+            native?.invalidate()
+        }
+    }
+
+    private func processNativeFrame(_ frame: VideoFrame) -> [VideoFrame] {
+        if let captions = frame.captionTriplets {
+            let timeline = lock.withLock { captionTimeline }
+            timeline?.add(captions, time: frame.pts, serial: frame.serial)
+        }
+        lock.lock()
+        let mode = deinterlaceMode
+        if frame.isInterlaced && mode != .off {
+            if deinterlacer == nil {
+                deinterlacer = Deinterlacer(mode: mode, timeBase: AVRational(num: 1, den: 90000))
+            }
+            let d = deinterlacer!
+            lock.unlock()
+            let out = d.process(videoFrame: frame)
+            if out.contains(where: { !$0.isInterlaced }) || out.isEmpty {
+                stats.deinterlacing = true
+            }
+            return out
+        }
+        lock.unlock()
+        return [frame]
     }
 
     private func emitNative(_ frame: VideoFrame) {
@@ -241,6 +337,15 @@ public final class VideoDecoder: @unchecked Sendable {
         while running {
             let r = avcodec_receive_frame(ctx, frame.ptr)
             if r < 0 { return }
+            if let timeline = lock.withLock({ captionTimeline }),
+               let side = av_frame_get_side_data(frame.ptr, AV_FRAME_DATA_A53_CC)?.pointee,
+               (3...192).contains(Int(side.size)), let bytes = side.data {
+                let info = frame.ptr.pointee
+                let timestamp = info.best_effort_timestamp == AV_NOPTS ? info.pts : info.best_effort_timestamp
+                if let time = seconds(timestamp, timeBase) {
+                    timeline.add(Data(bytes: bytes, count: side.size), time: time - startTime, serial: serial)
+                }
+            }
             var outs: [Frame]
             if let ff = frameFilter { outs = ff(frame) }
             else if frame.ptr.pointee.flags & AV_FRAME_FLAG_INTERLACED != 0 && deinterlaceMode != .off {
@@ -270,7 +375,7 @@ public final class VideoDecoder: @unchecked Sendable {
         }
         stats.decodedFrames += 1
         if VideoDecoder.debug && stats.decodedFrames < 16 { NSLog("vdec pts=%.4f dur=%.4f ts=%lld", pts, dur, ts) }
-        let vf = VideoFrame(frame: f, pts: pts, duration: dur, serial: serial, streamColor: streamColor, rotation: rotation)
+        let vf = VideoFrame(frame: f, pts: pts, duration: dur, serial: serial, streamColor: streamColor, rotation: rotation, streamStereo3D: streamStereo3D, streamStereo3DPacking: streamStereo3DPacking)
         output.put(vf, serial: serial)
     }
 }

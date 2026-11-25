@@ -678,7 +678,7 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
     }
 
     /// Processes a single `BD_EVENT` under `stateLock`.
-    /// Consecutive `TITLE`/`PLAYLIST`/`PLAYITEM`/`DISCONTINUITY` events are coalesced into one
+    /// Consecutive `TITLE`/`PLAYLIST`/`DISCONTINUITY` events are coalesced into one
     /// generation-tagged handoff action. `BD_EVENT_ERROR` returns an explicit `.error` rather than EOF.
     private func handleEventLocked(
         _ ev: BD_EVENT,
@@ -705,7 +705,9 @@ public final class BlurayMenuSource: ByteSource, DiscMenuController, @unchecked 
             cachedTitleSize = (!inMenu && sz > 0) ? Int64(sz) : nil
             pendingProgramHandoff = true
         case UInt32(BD_EVENT_PLAYITEM.rawValue):
-            pendingProgramHandoff = true
+            // A PlayItem change also occurs at seamless connections. libbluray sends
+            // DISCONTINUITY separately when the new clip requires a demuxer reset.
+            break
         case UInt32(BD_EVENT_STILL_TIME.rawValue):
             stillTime = Int(ev.param)
         case UInt32(BD_EVENT_AUDIO_STREAM.rawValue):

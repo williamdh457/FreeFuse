@@ -1264,6 +1264,46 @@ final class DiscMenuTests: XCTestCase {
         XCTAssertEqual(out, newSecondPacket)
     }
 
+    func testBluraySeamlessPlayItemKeepsByteStreamAndNonSeamlessStillHandsOff() throws {
+        let packetSize = 192
+        let first = Data([0x47] + Array(repeating: 0x11, count: packetSize - 1))
+        let seamless = Data([0x47] + Array(repeating: 0x22, count: packetSize - 1))
+        let discontinuity = Data([0x47] + Array(repeating: 0x33, count: packetSize - 1))
+        let sequence: [(bd_event_e, UInt32, Data)] = [
+            (BD_EVENT_NONE, 0, first), (BD_EVENT_PLAYITEM, 1, Data()),
+            (BD_EVENT_NONE, 0, Data()), (BD_EVENT_NONE, 0, seamless),
+            (BD_EVENT_PLAYITEM, 2, Data()), (BD_EVENT_DISCONTINUITY, 45_000, Data()),
+            (BD_EVENT_NONE, 0, discontinuity)
+        ]
+        var cursor = 0
+        var seeks: [UInt64] = []
+        let backend = BlurayMenuSource.BlurayReadBackend(readExt: { buffer, capacity, outEvent in
+            guard sequence.indices.contains(cursor) else {
+                outEvent.pointee = BD_EVENT(event: UInt32(BD_EVENT_END_OF_TITLE.rawValue), param: 0)
+                return 0
+            }
+            let (event, parameter, payload) = sequence[cursor]
+            cursor += 1
+            outEvent.pointee = BD_EVENT(event: UInt32(event.rawValue), param: parameter)
+            let count = min(payload.count, Int(capacity))
+            if count > 0 { payload.copyBytes(to: buffer, count: count) }
+            return Int32(count)
+        }, getTitleSize: { 0 }, seek: { offset in seeks.append(offset); return Int64(offset) }, skipStill: { 0 })
+        let source = BlurayMenuSource(testBackend: backend, inMenu: false)
+        var actions: [DiscNavigationAction] = []
+        source.onProgramChange = { actions.append($0) }
+
+        XCTAssertEqual(try source.read(at: 0, count: packetSize), first)
+        XCTAssertEqual(try source.read(at: Int64(packetSize), count: packetSize), seamless)
+        XCTAssertEqual(source.programGeneration, 0)
+        XCTAssertTrue(actions.isEmpty)
+        XCTAssertTrue(try source.read(at: Int64(2 * packetSize), count: packetSize).isEmpty)
+        XCTAssertEqual(actions, [.programChanged(generation: 1)])
+        source.prepareForProgramSwitch()
+        XCTAssertEqual(try source.read(at: 0, count: packetSize), discontinuity)
+        XCTAssertTrue(seeks.isEmpty)
+    }
+
     /// P0-8: Verifies that when interactive disc probe times out after discovering a video stream,
     /// `Demuxer` resets FFmpeg `pb.error = 0` and `pb.eof_reached = 0` and resumes the menu source.
     func testInteractiveDiscProbeTimeoutResetsAVIOErrorAndEOF() throws {
@@ -2211,5 +2251,33 @@ final class DiscMenuTests: XCTestCase {
             }
         }
         return count
+    }
+}
+
+extension DiscMenuTests {
+    /// A UDF filesystem with synthetic file bytes. No media decoder or image mount is used.
+    func testRemoteDiscReaderReturnsUDFTitleBytesAcrossFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("FreeFuse-udf-test-\(UUID())")
+        let disc = root.appendingPathComponent("disc")
+        let video = disc.appendingPathComponent("VIDEO_TS")
+        try FileManager.default.createDirectory(at: video, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(repeating: 15, count: 4096).write(to: video.appendingPathComponent("VTS_01_1.VOB"))
+        try Data(repeating: 26, count: 4096).write(to: video.appendingPathComponent("VTS_01_2.VOB"))
+        let iso = root.appendingPathComponent("disc.iso")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = ["makehybrid", "-udf", "-quiet", "-o", iso.path, disc.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let input = try FileSource(path: iso.path)
+        let image = try RemoteDiscImageSource(image: input, cancellation: nil)
+        XCTAssertEqual(image.formatHint, "mpeg")
+        XCTAssertEqual(image.size, 8192)
+        XCTAssertEqual(try image.read(at: 4088, count: 16), Data(repeating: 15, count: 8) + Data(repeating: 26, count: 8))
+        XCTAssertTrue(try image.read(at: 8192, count: 2048).isEmpty)
     }
 }

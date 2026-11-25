@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// A decoded PGS / VobSub / DVB display set. Pixel data is premultiplied RGBA.
@@ -25,6 +26,34 @@ public struct BitmapSubtitle: @unchecked Sendable {
     public var end: Double
     public let rects: [Rect]
     public let canvasW: Int, canvasH: Int
+
+    /// Common bounding box keeps multi-rectangle graphics aligned when moved or scaled.
+    public func positionedRects(in videoRect: CGRect, style: SubtitleStyle) -> [(image: Rect, position: CGRect)] {
+        guard canvasW > 0, canvasH > 0, videoRect.width > 0, videoRect.height > 0 else { return [] }
+        let relevant = style.forcedBitmapsOnly ? rects.filter(\.forced) : rects
+        let sx = videoRect.width / CGFloat(canvasW), sy = videoRect.height / CGFloat(canvasH)
+        let positioned = relevant.map { image in
+            (image, CGRect(x: videoRect.minX + CGFloat(image.x) * sx,
+                           y: videoRect.maxY - CGFloat(image.y + image.h) * sy,
+                           width: CGFloat(image.w) * sx, height: CGFloat(image.h) * sy))
+        }
+        guard let first = positioned.first else { return [] }
+        let original = positioned.dropFirst().reduce(first.1) { $0.union($1.1) }
+        let limit = min(videoRect.width / max(1, original.width), videoRect.height / max(1, original.height))
+        let scale = min(limit, style.bitmapScale.isFinite ? min(2, max(0.5, style.bitmapScale)) : 1)
+        let requested = style.bitmapVerticalOffset.isFinite ? min(1, max(-1, style.bitmapVerticalOffset)) : 0
+        if scale == 1, requested == 0, !style.topAligned { return positioned }
+        let minY = style.topAligned
+            ? videoRect.maxY - original.height * scale - videoRect.height * 0.045
+            : original.minY
+        let y = min(max(videoRect.minY, minY + requested * videoRect.height), videoRect.maxY - original.height * scale)
+        let x = min(max(videoRect.minX, original.midX - original.width * scale / 2), videoRect.maxX - original.width * scale)
+        return positioned.map { image, rect in
+            (image, CGRect(x: x + (rect.minX - original.minX) * scale,
+                           y: y + (rect.minY - original.minY) * scale,
+                           width: rect.width * scale, height: rect.height * scale))
+        }
+    }
 }
 
 /// Retains external subtitle cues for backward seeks. Embedded cues may be pruned only after

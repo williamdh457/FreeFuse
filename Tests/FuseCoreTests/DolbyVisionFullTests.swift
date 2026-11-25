@@ -1,6 +1,8 @@
+import CDoviBridge
 import CFFmpeg
 import CoreVideo
 import Metal
+import QuartzCore
 import simd
 import XCTest
 @testable import FuseCore
@@ -84,7 +86,7 @@ final class DolbyVisionFullTests: XCTestCase {
                 "cmv40_metadata": [
                     "ext_metadata_blocks": [
                         ["Level8": [
-                            "target_display_index": 1,
+                            "target_display_index": 27,
                             "trim_slope": 2048,
                             "trim_offset": 2048,
                             "trim_power": 2560,
@@ -378,9 +380,9 @@ final class DolbyVisionFullTests: XCTestCase {
         let dvConfig = DolbyVisionConfig(profile: 8, level: 6, rpuPresent: true, elPresent: false, blPresent: true, blSignalCompatibilityID: 1)
         let color = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, fullRange: false, bitDepth: 10, dolbyVision: dvConfig)
 
-        let outBase = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimBase), width: 64, height: 32)
-        let outMS = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimMS), width: 64, height: 32)
-        let outClip = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimClip), width: 64, height: 32)
+        let outBase = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimBase), width: 64, height: 32, headroom: 2.0)
+        let outMS = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimMS), width: 64, height: 32, headroom: 2.0)
+        let outClip = try renderOffscreen(frame: VideoFrame(pixelBuffer: pb, pts: 0, duration: 1 / 24.0, serial: 1, color: color, aspect: 1, dovi: trimClip), width: 64, height: 32, headroom: 2.0)
 
         let pBase = outBase[16 * 64 + 32]
         let pMS = outMS[16 * 64 + 32]
@@ -846,7 +848,7 @@ final class DolbyVisionFullTests: XCTestCase {
         return buffer
     }
 
-    private func renderOffscreen(frame: VideoFrame, width: Int, height: Int, renderer: VideoRenderer? = nil) throws -> [SIMD4<Float>] {
+    private func renderOffscreen(frame: VideoFrame, width: Int, height: Int, renderer: VideoRenderer? = nil, headroom: Double = 4.0) throws -> [SIMD4<Float>] {
         let renderer = renderer ?? VideoRenderer()
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         desc.usage = [.renderTarget, .shaderRead]
@@ -858,7 +860,7 @@ final class DolbyVisionFullTests: XCTestCase {
         pass.colorAttachments[0].storeAction = .store
         let cmd = try XCTUnwrap(MetalContext.shared.queue.makeCommandBuffer())
         let enc = try XCTUnwrap(cmd.makeRenderCommandEncoder(descriptor: pass))
-        let display = DisplayCapabilities(headroom: 4.0, edrAllowed: true)
+        let display = DisplayCapabilities(headroom: headroom, edrAllowed: headroom > 1.01)
         let outCfg = renderer.outputConfig(for: frame.color, display: display)
         let keep = try renderer.encode(frame, encoder: enc, target: outCfg, display: display, rect: SIMD4(-1, -1, 1, 1))
         enc.endEncoding()
@@ -876,6 +878,187 @@ final class DolbyVisionFullTests: XCTestCase {
                   Float(Float16(bitPattern: raw[i + 1])),
                   Float(Float16(bitPattern: raw[i + 2])),
                   Float(Float16(bitPattern: raw[i + 3])))
+        }
+    }
+
+    func testZeroJSONRPUMatchesJSONPathAndThroughput() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let samples = [
+            root.appendingPathComponent("Samples/DolbyVision/Test Jellyfin 1080p DV P5.mp4").path,
+            root.appendingPathComponent("Samples/DolbyVision/Test Jellyfin 1080p DV P8.1.mp4").path
+        ]
+        for path in samples {
+            try XCTSkipUnless(FileManager.default.fileExists(atPath: path), "Missing sample: \(path)")
+            let demuxer = try Demuxer(url: path)
+            let vIdx = try XCTUnwrap(demuxer.info.videoStreams.first?.index)
+            let st = demuxer.stream(vIdx).pointee
+            let extradata = st.codecpar.pointee.extradata.map { Data(bytes: $0, count: Int(st.codecpar.pointee.extradata_size)) } ?? Data()
+            var lengthSize = 4
+            if extradata.first == 1, extradata.count > 21 { lengthSize = Int(extradata[21] & 3) + 1 }
+            let annexB = extradata.first != 1
+
+            var rpus: [Data] = []
+            let pkt = Packet()
+            while rpus.count < 180 && av_read_frame(demuxer.ctx, pkt.ptr) >= 0 {
+                defer { av_packet_unref(pkt.ptr) }
+                guard Int(pkt.ptr.pointee.stream_index) == vIdx, let raw = pkt.ptr.pointee.data, pkt.ptr.pointee.size > 0 else { continue }
+                let data = Data(bytes: raw, count: Int(pkt.ptr.pointee.size))
+                let units = try VideoBitstream.nalUnits(data, lengthSize: lengthSize, annexB: annexB)
+                if let rpu = units.first(where: { (($0.first ?? 0) >> 1) & 63 == 62 }) {
+                    rpus.append(rpu)
+                }
+            }
+            XCTAssertEqual(rpus.count, 180, "Expected 180 RPU NALUs in \(path)")
+
+            let fastParser = DolbyRPUParser()
+            let jsonCtx = ff_dovi_create()
+            defer { ff_dovi_destroy(jsonCtx) }
+
+            var fastResults: [DoviRenderMetadata] = []
+            fastResults.reserveCapacity(rpus.count)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            for rpu in rpus {
+                fastResults.append(try fastParser.parse(rpu))
+            }
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            XCTAssertLessThan(elapsedMs, 150.0, "180-frame RPU parse took \(elapsedMs)ms (>150ms budget) for \(path)")
+
+            for (idx, rpu) in rpus.enumerated() {
+                let text = rpu.withUnsafeBytes { ff_dovi_parse(jsonCtx, $0.bindMemory(to: UInt8.self).baseAddress, rpu.count) }
+                let cStr = try XCTUnwrap(text)
+                defer { ff_dovi_free(cStr) }
+                let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(String(cString: cStr).utf8)) as? [String: Any])
+                let expected = try DolbyRPUParser.parameters(obj)
+                let actual = fastResults[idx]
+
+                XCTAssertEqual(actual.shaderBytes.count, expected.shaderBytes.count)
+                let aFloats = actual.shaderBytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                let eFloats = expected.shaderBytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+                for fIdx in aFloats.indices {
+                    XCTAssertEqual(aFloats[fIdx], eFloats[fIdx], accuracy: 1e-5, "Frame \(idx) float \(fIdx) mismatch")
+                }
+                XCTAssertEqual(actual.maximumNits, expected.maximumNits, accuracy: 1e-6)
+                XCTAssertEqual(actual.minimumNits, expected.minimumNits, accuracy: 1e-6)
+                XCTAssertEqual(actual.sourceMaxNits, expected.sourceMaxNits, accuracy: 1e-6)
+                XCTAssertEqual(actual.l1MinNits, expected.l1MinNits, accuracy: 1e-6)
+                XCTAssertEqual(actual.l1AvgNits, expected.l1AvgNits, accuracy: 1e-6)
+                XCTAssertEqual(actual.trims, expected.trims)
+                XCTAssertEqual(actual.isFEL, expected.isFEL)
+            }
+        }
+    }
+
+    func test60FPSDVAndH264ColdStartAndEarlyDropBudget() throws {
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "FreeFuse 60fps DV and H264 cold start regression test"
+        )
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+
+        XCTAssertGreaterThanOrEqual(VideoDecoder.prerollTargetFrames(forFPS: 60), 12)
+        XCTAssertEqual(VideoDecoder.prerollTargetFrames(forFPS: 24), 6)
+
+        MetalContext.shared.prewarmSync()
+        let offscreen = OffscreenRenderer()
+        let display = DisplayCapabilities(headroom: 4.0, edrAllowed: true, gamut: .p3)
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let paths = [
+            root.appendingPathComponent("Samples/DolbyVision/Test Jellyfin 1080p DV P5.mp4").path,
+            root.appendingPathComponent("Samples/DolbyVision/Test Jellyfin 1080p DV P8.1.mp4").path,
+            root.appendingPathComponent("Samples/Engine/avsync.mp4").path
+        ]
+
+        for path in paths {
+            try XCTSkipUnless(FileManager.default.fileExists(atPath: path), "Missing sample: \(path)")
+            let engine = PlayerEngine()
+            defer { engine.close() }
+            engine.renderSettings.dolbyVisionTrims = true
+            offscreen.renderer.settings = engine.renderSettings
+            var req = PlayerEngine.OpenRequest(url: path)
+            req.autoplay = true
+            req.renderPreference = .metal
+            req.decoderPreference = .nativeVT
+            req.videoOutput = VideoOutputCapabilities(systemLayerAvailable: false, supportsHDR: true, supportsDolbyVision: true)
+
+            let openStart = CFAbsoluteTimeGetCurrent()
+            try engine.open(req)
+            let cap = try XCTUnwrap(engine.videoDecoder?.output.capacity)
+            XCTAssertGreaterThanOrEqual(cap, 24, "60fps queue capacity too small for \(path): \(cap)")
+
+            let deadline = Date().addingTimeInterval(2.5)
+            while engine.state != .playing, Date() < deadline {
+                if case .failed(let msg) = engine.state { XCTFail("Open failed: \(msg)"); return }
+                usleep(2000)
+            }
+            let openElapsed = CFAbsoluteTimeGetCurrent() - openStart
+            XCTAssertEqual(engine.state, .playing, "Failed to reach .playing for \(path)")
+            XCTAssertLessThan(openElapsed, 1.5, "Cold start took too long (\(openElapsed)s) for \(path)")
+            XCTAssertTrue(engine.stats.hardwareDecoding)
+
+            var sampledFrames: [VideoFrame] = []
+            var dropEvents: [String] = []
+            let loopDone = DispatchSemaphore(value: 0)
+            var pipelineError: Error?
+            let displayThread = Thread {
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+                var tbInfo = mach_timebase_info_data_t()
+                mach_timebase_info(&tbInfo)
+                let startTicks = mach_absolute_time()
+                let nsPerStep = 1_000_000_000.0 / 60.0
+                let loopStart = CACurrentMediaTime()
+                var lastDropped = 0
+                for step in 0..<240 {
+                    let targetNs = Double(step) * nsPerStep
+                    let deltaTicks = UInt64((targetNs * Double(tbInfo.denom)) / Double(tbInfo.numer))
+                    let targetTicks = startTicks + deltaTicks
+                    if mach_absolute_time() < targetTicks {
+                        mach_wait_until(targetTicks)
+                    }
+                    let t = engine.clock.time
+                    let (frame, changed) = engine.presenter.frame(for: t, force: false, tolerance: 0.0075)
+                    let curDropped = engine.presenter.dropped
+                    if curDropped != lastDropped {
+                        dropEvents.append(String(
+                            format: "step=%d wall=%.3f clock=%.3f presented=%d dropped=%d q=%d",
+                            step, CACurrentMediaTime() - loopStart, t,
+                            engine.presenter.presented, curDropped, engine.videoDecoder?.output.count ?? -1
+                        ))
+                        lastDropped = curDropped
+                    }
+                    engine.scheduleTick()
+                    if let frame, (changed && (step == 0 || step % 30 == 0)) {
+                        do {
+                            let pipe = try MetalContext.shared.videoPipeline(.init(
+                                planar: false,
+                                mode: frame.nativeDovi != nil ? 4 : (frame.color.isHDR ? 1 : 0),
+                                tonemap: engine.renderSettings.toneMapping.rawValue,
+                                ambient: false,
+                                format: frame.color.isHDR ? .rgba16Float : .bgra8Unorm
+                            ))
+                            XCTAssertNotNil(pipe)
+                            sampledFrames.append(frame)
+                        } catch {
+                            pipelineError = error
+                            break
+                        }
+                    }
+                    if t >= 3.02 && engine.presenter.presented >= 180 {
+                        break
+                    }
+                }
+                loopDone.signal()
+            }
+            displayThread.qualityOfService = .userInteractive
+            displayThread.threadPriority = 1.0
+            displayThread.start()
+            loopDone.wait()
+            if let pipelineError { throw pipelineError }
+            XCTAssertFalse(sampledFrames.isEmpty)
+            for frame in sampledFrames {
+                _ = try offscreen.render(frame, display: display, size: CGSize(width: 128, height: 72))
+            }
+            XCTAssertGreaterThanOrEqual(engine.presenter.presented, 175, "Too few presented frames on \(path): \(engine.presenter.presented)")
+            XCTAssertLessThanOrEqual(engine.presenter.dropped, 2, "60fps early playback dropped frames on \(path): \(engine.presenter.dropped) (\(dropEvents.joined(separator: "; ")))")
         }
     }
 }

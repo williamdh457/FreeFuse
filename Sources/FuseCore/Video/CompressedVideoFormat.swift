@@ -10,7 +10,10 @@ enum CompressedVideoFormat {
         switch color.primaries {
         case .bt2020: result[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_ITU_R_2020
         case .bt709: result[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_ITU_R_709_2
+        case .bt601: result[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_SMPTE_C
+        case .bt601PAL: result[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_EBU_3213
         case .p3: result[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_P3_D65
+        case .dciP3: result[kCMFormatDescriptionExtension_ColorPrimaries] = kCVImageBufferColorPrimaries_DCI_P3
         default: break
         }
         switch color.transfer {
@@ -18,14 +21,28 @@ enum CompressedVideoFormat {
         case .hlg: result[kCMFormatDescriptionExtension_TransferFunction] = kCVImageBufferTransferFunction_ITU_R_2100_HLG
         case .sdr: result[kCMFormatDescriptionExtension_TransferFunction] = kCVImageBufferTransferFunction_ITU_R_709_2
         case .linear: result[kCMFormatDescriptionExtension_TransferFunction] = kCVImageBufferTransferFunction_Linear
+        case .smpte428: result[kCMFormatDescriptionExtension_TransferFunction] = kCVImageBufferTransferFunction_SMPTE_ST_428_1
         }
         switch color.matrix {
         case .bt2020nc, .bt2020c: result[kCMFormatDescriptionExtension_YCbCrMatrix] = kCVImageBufferYCbCrMatrix_ITU_R_2020
         case .bt709: result[kCMFormatDescriptionExtension_YCbCrMatrix] = kCVImageBufferYCbCrMatrix_ITU_R_709_2
         case .bt601: result[kCMFormatDescriptionExtension_YCbCrMatrix] = kCVImageBufferYCbCrMatrix_ITU_R_601_4
+        case .smpte240m: result[kCMFormatDescriptionExtension_YCbCrMatrix] = kCVImageBufferYCbCrMatrix_SMPTE_240M_1995
         default: break
         }
         return result
+    }
+
+    static func nalUnitLengthSize(codec: AVCodecID, configuration: Data) -> (isAnnexB: Bool, lengthSize: Int) {
+        let isAnnexB = configuration.first != 1
+        guard !isAnnexB else { return (true, 4) }
+        if codec == AV_CODEC_ID_H264, configuration.count > 4 {
+            return (false, Int(configuration[4] & 3) + 1)
+        }
+        if codec == AV_CODEC_ID_HEVC, configuration.count > 21 {
+            return (false, Int(configuration[21] & 3) + 1)
+        }
+        return (false, 4)
     }
 
     static func make(codec: AVCodecID, width: Int32, height: Int32, configuration: Data, color: ColorInfo? = nil) throws -> (CMVideoFormatDescription, Int) {
@@ -41,8 +58,7 @@ enum CompressedVideoFormat {
         var desc: CMVideoFormatDescription?
         let status: OSStatus
         if configuration.first == 1 || codec == AV_CODEC_ID_VP9 || codec == AV_CODEC_ID_AV1 {
-            if codec == AV_CODEC_ID_H264, configuration.count > 4 { lengthSize = Int(configuration[4] & 3) + 1 }
-            if codec == AV_CODEC_ID_HEVC, configuration.count > 21 { lengthSize = Int(configuration[21] & 3) + 1 }
+            lengthSize = nalUnitLengthSize(codec: codec, configuration: configuration).lengthSize
             var normalized = configuration
             if codec == AV_CODEC_ID_H264, normalized.count > 4 { normalized[4] |= 3 }
             if codec == AV_CODEC_ID_HEVC, normalized.count > 21 { normalized[21] |= 3 }

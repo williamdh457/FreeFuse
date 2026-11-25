@@ -57,7 +57,9 @@ public final class PlayerEngine: @unchecked Sendable {
     }
     public private(set) var info: MediaInfo?
     public private(set) var systemVideo: SystemVideoRenderer?
-    public private(set) var videoDecoder: VideoDecoder?
+    public private(set) var videoDecoder: VideoDecoder? {
+        didSet { videoDecoder?.setClosedCaptions(captionSelection) }
+    }
     public private(set) var audioDecoder: AudioDecoder?
     public private(set) var audioOutput: AudioOutput?
     /// Separate demuxer when the audio comes from an external file (Infuse 8.5 外挂音轨).
@@ -66,8 +68,17 @@ public final class PlayerEngine: @unchecked Sendable {
     public private(set) var tracks = PlayerTracks()
     public let audioFilters = AudioFilterChain()
     public let subtitles = SubtitleOverlay()
-    public let secondarySubtitles = SubtitleOverlay()
+    public let secondarySubtitles: SubtitleOverlay = {
+        let overlay = SubtitleOverlay()
+        overlay.style.topAligned = true
+        return overlay
+    }()
     public let danmakuOverlay = SubtitleOverlay()
+    public let closedCaptions = SubtitleOverlay()
+    private var captionSelection: ClosedCaptionSelection = .off
+    private var lastCaptionPresentation = CaptionPresentation.empty
+    private var lastCaptionWidescreen = true
+    private var lastCaptionFlashVisible = true
     /// Shared render settings (tone mapping, HDR, Dolby Vision) applied by every presentation surface.
     public var renderSettings = RenderSettings()
     public private(set) var subtitleSource: SubtitleSource?
@@ -79,14 +90,23 @@ public final class PlayerEngine: @unchecked Sendable {
     public private(set) var lastSubtitleError: String?
     public private(set) var lastSecondarySubtitleError: String?
     /// Multichannel PCM goes to the system renderer, which downmixes or spatialises (AirPods) itself.
-    public var maxAudioChannels = 8
+    public var maxAudioChannels = 12
     /// Send AC-3 / E-AC-3 (Atmos) bitstreams to the system instead of decoding them (Infuse: 直通).
     public var audioPassthrough = true
+    public private(set) var dolbyAtmosEnabled = true
+    public private(set) var spatialAudioMode: SpatialAudioMode = .automatic
+    private var hdmiTrueHDEnabled = false
+    private var audioVolume: Float = 1
+    private var audioMuted = false
+    private var storedAudioPCMTap: (@Sendable (AudioFrame) -> Void)?
     public var preserveAudioPitch = true
     public private(set) var audioOutputMode: AudioOutputMode = .automatic
+    public private(set) var audioOutputDeviceUID: String?
     public private(set) var passthrough: PassthroughAudio?
     public private(set) var audioCapabilities = AudioOutputCapabilities()
+    public var onAudioDeviceFallback: ((_ missingUID: String, _ fallbackDeviceName: String) -> Void)?
     private var compressedAudioRejected = false
+    private var hdmiTrueHDRejected = false
     private var audioRouteReason = ""
     private var videoRouteReason = ""
     private var renderPreference: RenderPreference = .automatic
@@ -94,12 +114,18 @@ public final class PlayerEngine: @unchecked Sendable {
     /// Last capabilities reported by a display host; used by later opens whose request does not name a host.
     private var hostVideoOutput: VideoOutputCapabilities?
     private var requiresComposition = false
+    private var audioTimingOffset: Double = 0
     private var postProcessActive = false
+    private var sdrColorCompositionActive = false
 
     private let control = DispatchQueue(label: "fusecore.engine")
     private let controlKey = DispatchSpecificKey<Bool>()
     private let stateLock = NSLock()
     private var _state: PlayerState = .idle
+    private var playbackActivity: NSObjectProtocol?
+    private var tickScheduled = false
+    public var initialDeinterlaceMode: DeinterlaceMode = .bwdif
+    public var defaultPreferredAudioLanguages: [String] = []
     private var _renderEpoch: UInt64 = 0
     /// Monotonically increases across open/close/seek/disc-program-switch so late GPU completion handlers cannot pollute a newer playback epoch.
     public var renderEpoch: UInt64 {
@@ -154,6 +180,29 @@ public final class PlayerEngine: @unchecked Sendable {
 
     public init() { control.setSpecific(key: controlKey, value: true); MetalContext.shared.prewarm() }
 
+    deinit { endPlaybackActivity() }
+
+    private func beginPlaybackActivity() {
+        stateLock.lock()
+        if playbackActivity == nil {
+            playbackActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "FuseCore active playback"
+            )
+        }
+        stateLock.unlock()
+    }
+
+    private func endPlaybackActivity() {
+        stateLock.lock()
+        let activity = playbackActivity
+        playbackActivity = nil
+        stateLock.unlock()
+        if let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+        }
+    }
+
     private func serialized<T>(_ work: () throws -> T) rethrows -> T {
         if DispatchQueue.getSpecific(key: controlKey) == true { return try work() }
         return try control.sync(execute: work)
@@ -162,6 +211,14 @@ public final class PlayerEngine: @unchecked Sendable {
     public var state: PlayerState { stateLock.lock(); defer { stateLock.unlock() }; return _state }
     private func setState(_ s: PlayerState) {
         stateLock.lock(); let changed = _state != s; _state = s; stateLock.unlock()
+        switch s {
+        case .playing:
+            beginPlaybackActivity()
+        case .idle, .paused, .ended, .failed:
+            endPlaybackActivity()
+        case .opening, .buffering:
+            break
+        }
         if changed { onStateChange?(s) }
     }
 
@@ -201,11 +258,13 @@ public final class PlayerEngine: @unchecked Sendable {
         lastOpenRequest = req
         decoderPreference = req.hardwareDecoding ? req.decoderPreference : .software; fallbackReason = nil
         compressedAudioRejected = false
+        hdmiTrueHDRejected = false
         audioRecoveryWindow = (ProcessInfo.processInfo.systemUptime, 0)
         renderPreference = req.renderPreference
         videoOutputCapabilities = req.videoOutput.systemLayerAvailable ? req.videoOutput : (hostVideoOutput ?? req.videoOutput)
         requiresComposition = req.requiresVideoComposition
-        audioCapabilities = .current(); audioRouteReason = ""; videoRouteReason = ""
+        audioCapabilities = .current(deviceUID: audioOutputDeviceUID); audioRouteReason = ""; videoRouteReason = ""
+        checkAndApplyAudioDeviceFallbackLocked()
         setState(.opening)
         do {
             let d: Demuxer
@@ -225,6 +284,10 @@ public final class PlayerEngine: @unchecked Sendable {
                 d = try Demuxer(url: req.url, options: req.options)
             }
             demuxer = d; info = d.info
+            d.captionPrerollEnabled = (captionSelection != .off)
+            d.onSeekCaptionPreroll = { [weak self] items, serial in
+                self?.videoDecoder?.ingestCaptionPreroll(items, serial: serial)
+            }
             let menu = d.discMenu
             lastDiscProgramGeneration = menu?.programGeneration ?? 0
             pendingDiscTrackSelection = nil
@@ -243,13 +306,14 @@ public final class PlayerEngine: @unchecked Sendable {
             let ctx = d.ctx!
             let v = av_find_best_stream(ctx, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
             var a = av_find_best_stream(ctx, AVMEDIA_TYPE_AUDIO, -1, v >= 0 ? v : -1, nil, 0)
-            if let lang = preferredAudio(d.info, req.preferredAudioLanguages) { a = Int32(lang) }
+            let audioLangs = req.preferredAudioLanguages.isEmpty ? defaultPreferredAudioLanguages : req.preferredAudioLanguages
+            if let lang = preferredAudio(d.info, audioLangs) { a = Int32(lang) }
             if v >= 0, !(d.info.streams[Int(v)].isAttachedPic) {
                 tracks.video = Int(v)
                 let st = d.info.streams[Int(v)]
                 let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || menu != nil || req.requiresVideoComposition || postProcessActive || renderSettings.requiresMetalComposition || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || menu != nil || req.requiresVideoComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
                     interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
@@ -261,7 +325,7 @@ public final class PlayerEngine: @unchecked Sendable {
                     }
                 }
                 if systemVideo == nil {
-                    let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req.hardwareDecoding, preference: decoderPreference)
+                    let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req.hardwareDecoding, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
                     vd.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
                     videoDecoder = vd; presenter.attach(vd.output)
                 }
@@ -290,8 +354,10 @@ public final class PlayerEngine: @unchecked Sendable {
                 d.seek(to: req.startTime)
             }
             d.start()
-            prerollThenStart(at: req.startTime, generation: seekGeneration)
+            let initialSerial = req.startTime > 0 ? 1 : 0
+            prerollThenStart(at: req.startTime, generation: seekGeneration, minVideoSerial: initialSerial, minAudioSerial: initialSerial)
         } catch {
+            releaseFailedHDMIOutput()
             setState(.failed("\(error)"))
             throw error
         }
@@ -305,7 +371,14 @@ public final class PlayerEngine: @unchecked Sendable {
     private func startAudio(_ index: Int, from ext: Demuxer? = nil) throws {
         guard let d = ext ?? demuxer else { return }
         let out = audioOutput ?? AudioOutput(clock: clock)
+        out.delay = audioTimingOffset
+        out.volume = min(audioVolume, 1)
+        out.muted = audioMuted
         out.preservePitch = preserveAudioPitch
+        out.outputDeviceUID = audioOutputDeviceUID
+        out.spatialAudioMode = spatialAudioMode
+        out.headphoneSurroundMode = audioFilters.settings.headphoneSurround
+        out.pcmTap = storedAudioPCMTap
         audioOutput = out
         out.onOutputDeviceChange = { [weak self, weak out] in
             self?.control.async { [weak self] in
@@ -319,11 +392,45 @@ public final class PlayerEngine: @unchecked Sendable {
                 self.scheduleAudioRecovery(output: out, generation: request.generation, reason: request.reason, reconfigure: false)
             }
         }
-        let codec = d.stream(index).pointee.codecpar.pointee.codec_id
-        // passthrough only when no software processing is requested (volume boost needs PCM)
+        let st = d.stream(index)
+        let codec = st.pointee.codecpar.pointee.codec_id
+        // passthrough only when no software processing is requested (volume boost / active ReplayGain needs PCM)
         let name = String(cString: avcodec_get_name(codec))
+        let rg = AudioDecoder.parseReplayGain(stream: st, containerMeta: d.ctx?.pointee.metadata)
+        let effectiveReplayGain = abs(rg.effectiveGainDB(for: audioFilters.settings.replayGainMode)) >= 0.05
+        let requiresPCM = audioFilters.settings.requiresPCM || effectiveReplayGain
+        let parameters = st.pointee.codecpar!
+        let isAtmosStream = parameters.pointee.profile == AV_PROFILE_EAC3_DDP_ATMOS || parameters.pointee.profile == AV_PROFILE_TRUEHD_ATMOS
+        var hdmiReason: String?
+        if audioOutputMode == .automatic, let hdmiCodec = HDMICompressedCodec(codec: codec, profile: parameters.pointee.profile) {
+            if !hdmiTrueHDEnabled { hdmiReason = "hdmi-hd-bitstream-disabled" }
+            else if !dolbyAtmosEnabled && isAtmosStream { hdmiReason = "dolby-atmos-disabled" }
+            else if hdmiTrueHDRejected { hdmiReason = "hdmi-hd-bitstream-rejected-for-session" }
+            else if requiresPCM || clock.playbackRate != 1 || audioVolume != 1 || audioMuted || abs(audioTimingOffset) > 0.0001 {
+                hdmiReason = "hdmi-hd-bitstream-requires-unmodified-audio"
+            } else if !HDMITrueHDFormat.canUseSourceRate(parameters.pointee.sample_rate) {
+                hdmiReason = "hdmi-hd-carrier-rate-unsupported"
+            } else {
+                do {
+                    _ = try IEC61937Muxer(parameters: UnsafePointer(parameters))
+                    out.prepareHDMIAttachment()
+                    let output = try HDMITrueHDOutput(deviceUID: audioOutputDeviceUID, serial: d.queue(for: index).serial, codec: hdmiCodec)
+                    let worker = try PassthroughAudio(demuxer: d, streamIndex: index, hdmiOutput: output)
+                    passthrough = worker; tracks.audio = index
+                    audioRouteReason = hdmiCodec == .dtsHD
+                        ? "hdmi-dts-hd-carrier-negotiated (\(output.carrierKind.rawValue); receiver-decode-unverified)"
+                        : "hdmi-truehd-mat-carrier-negotiated (\(output.carrierKind.rawValue); receiver-decode-unverified)"
+                    out.attach(hdmi: output.ring)
+                    return
+                } catch {
+                    hdmiReason = "hdmi-hd-bitstream-fallback: \(error)"
+                    hdmiTrueHDRejected = true
+                }
+            }
+        }
         let reason = PlaybackPolicy.compressedAudio(codec: name, enabled: audioPassthrough && audioOutputMode == .automatic, rate: clock.playbackRate,
-            requiresPCM: audioFilters.settings.requiresPCM, rejected: compressedAudioRejected, capabilities: audioCapabilities)
+            requiresPCM: requiresPCM, rejected: compressedAudioRejected, capabilities: audioCapabilities,
+            isAtmos: isAtmosStream, dolbyAtmosEnabled: dolbyAtmosEnabled)
         if reason == nil,
            let pt = try? PassthroughAudio(demuxer: d, streamIndex: index) {
             passthrough = pt; tracks.audio = index
@@ -331,9 +438,16 @@ public final class PlayerEngine: @unchecked Sendable {
             out.attach(passthrough: pt.output)
             return
         }
-        audioRouteReason = audioOutputMode == .automatic ? (reason ?? "compressed-format-creation-failed") : "\(audioOutputMode.rawValue)-pcm-requested"
-        let ad = try AudioDecoder(demuxer: d, streamIndex: index,
-            maxChannels: audioOutputMode == .stereoPCM ? min(2, maxAudioChannels) : maxAudioChannels, filters: audioFilters)
+        audioRouteReason = audioOutputMode == .automatic ? (hdmiReason ?? reason ?? "compressed-format-creation-failed") : "\(audioOutputMode.rawValue)-pcm-requested"
+        let targetChannels = PlaybackPolicy.targetPCMChannels(
+            sourceChannels: Int(parameters.pointee.ch_layout.nb_channels),
+            maxChannels: maxAudioChannels,
+            outputMode: audioOutputMode,
+            spatialAudioMode: spatialAudioMode,
+            headphoneSurround: audioFilters.settings.headphoneSurround,
+            channelMixMode: audioFilters.settings.channelMixMode
+        )
+        let ad = try AudioDecoder(demuxer: d, streamIndex: index, maxChannels: targetChannels, filters: audioFilters)
         audioDecoder = ad; tracks.audio = index
         out.attach(ad.output)
     }
@@ -341,6 +455,7 @@ public final class PlayerEngine: @unchecked Sendable {
     public func close() { serialized { _close() } }
 
     private func _close() {
+        endPlaybackActivity()
         audioRecoveryEpoch += 1; audioRecoveryWork?.cancel(); audioRecoveryWork = nil; audioNeedsReconfiguration = false
         seekGeneration += 1
         lastDiscProgramGeneration = 0
@@ -368,6 +483,7 @@ public final class PlayerEngine: @unchecked Sendable {
 
     private func _play() {
         wantsPlay = true
+        if isSeeking { return }
         if state == .ended { seek(to: 0); return }
         if state == .paused { clock.resume(); setState(.playing) }
     }
@@ -376,6 +492,7 @@ public final class PlayerEngine: @unchecked Sendable {
 
     private func _pause() {
         wantsPlay = false
+        endPlaybackActivity()
         if state == .playing || state == .buffering { clock.pause(); setState(.paused) }
     }
 
@@ -469,6 +586,9 @@ public final class PlayerEngine: @unchecked Sendable {
     private func prerollThenStart(at t: Double, generation gen: Int, minVideoSerial: Int = 0, minAudioSerial: Int = 0) {
         let deadline = Date().addingTimeInterval(10)
         var firstVideoAt: Date?
+        let fps = tracks.video.flatMap { info?.streams[safe: $0]?.frameRate } ?? 24.0
+        let queueCap = videoDecoder?.output.capacity ?? 12
+        let videoTarget = min(VideoDecoder.prerollTargetFrames(forFPS: fps), max(3, queueCap - 2))
         func poll() {
             guard gen == seekGeneration else { return }
             if let failure = audioOutput?.failure { handleAudioOutputFailure(failure); return }
@@ -477,19 +597,23 @@ public final class PlayerEngine: @unchecked Sendable {
             if let failure = videoDecoder?.failure {
                 if !fallbackToSoftware(failure) { fail(failure) }; return
             }
-            let frame = videoDecoder?.output.peek()
-            let hasValidFrame = frame.map { $0.serial >= minVideoSerial } ?? false
+            let videoQueue = videoDecoder?.output.preroll(minimumSerial: minVideoSerial)
+            let frame = videoQueue?.frame
+            let hasValidFrame = frame != nil
             if hasValidFrame && firstVideoAt == nil { firstVideoAt = Date() }
-            let videoReady = systemVideo.map { $0.bufferedAhead > 0.05 || $0.reachedEOF } ?? (
+            let videoReady = systemVideo.map { $0.readyForPreroll(minimumSerial: minVideoSerial, time: t) } ?? (
                 videoDecoder == nil
-                || videoDecoder?.output.headIsEOF == true
-                || (hasValidFrame && ((videoDecoder?.output.count ?? 0) >= 3
-                    || (firstVideoAt.map { Date().timeIntervalSince($0) >= 0.08 } ?? false)))
+                || videoQueue?.eof == true
+                || (hasValidFrame && ((videoQueue?.count ?? 0) >= videoTarget
+                    || (demuxer?.reachedEOF == true && (firstVideoAt.map { Date().timeIntervalSince($0) >= 0.05 } ?? false))
+                    || (firstVideoAt.map { Date().timeIntervalSince($0) >= 0.35 } ?? false)))
             )
+            let pcmQueue = audioDecoder?.output.preroll(minimumSerial: minAudioSerial)
+            let compressedQueue = passthrough?.output.preroll(minimumSerial: minAudioSerial)
             let audioReady = (audioDecoder == nil && passthrough == nil)
-                || (audioOutput?.bufferedAhead ?? 0) > 0.2 || audioOutput?.reachedEOF == true
-                || (audioDecoder?.output.count ?? passthrough?.output.count ?? 0) >= 3
-                || demuxer?.reachedEOF == true
+                || audioOutput?.readyForPreroll(minimumSerial: minAudioSerial, time: t) == true
+                || (pcmQueue?.count ?? compressedQueue?.count ?? 0) >= 3
+                || pcmQueue?.eof == true || compressedQueue?.eof == true
             if videoReady && audioReady {
                 let start = frame.map { abs($0.pts - t) < 0.5 ? max(t, $0.pts) : $0.pts } ?? t
                 _ = presenter.frame(for: start, force: true)
@@ -510,9 +634,10 @@ public final class PlayerEngine: @unchecked Sendable {
         guard decoderPreference == .automatic, let old = videoDecoder, old.stats.hardware,
               let demuxer, let index = tracks.video else { return false }
         let time = currentTime
+        let deint = old.deinterlaceMode
         clock.pause(); old.stop(); demuxer.removeQueue(for: index)
         do {
-            let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preferHardware: false)
+            let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preferHardware: false, deinterlaceMode: deint)
             videoDecoder = decoder; presenter.attach(decoder.output); decoder.start()
             fallbackReason = String(describing: error)
             seek(to: time)
@@ -525,7 +650,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let time = currentTime
         clock.pause(); old.stop(); systemVideo = nil; demuxer.removeQueue(for: index)
         do {
-            let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preference: decoderPreference)
+            let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
             videoDecoder = decoder; presenter.attach(decoder.output); decoder.start()
             fallbackReason = "system video failed: \(error)"; videoRouteReason = "system-runtime-fallback-to-metal"
             seek(to: time); return true
@@ -534,12 +659,21 @@ public final class PlayerEngine: @unchecked Sendable {
 
     private func fail(_ error: Error) {
         seekGeneration += 1; isSeeking = false; clock.pause()
+        releaseFailedHDMIOutput()
         setState(.failed(String(describing: error)))
+    }
+
+    private func releaseFailedHDMIOutput() {
+        guard passthrough?.hdmiOutput != nil else { return }
+        audioOutput?.detach()
+        passthrough?.stop(); passthrough = nil
     }
 
     private func handleAudioOutputFailure(_ error: Error) {
         if passthrough != nil {
-            fallbackReason = String(describing: error); compressedAudioRejected = true
+            fallbackReason = String(describing: passthrough?.failure ?? error)
+            if passthrough?.hdmiOutput != nil { hdmiTrueHDRejected = true }
+            else { compressedAudioRejected = true }
             reconfigureAudio()
         } else { fail(error) }
     }
@@ -567,6 +701,24 @@ public final class PlayerEngine: @unchecked Sendable {
     private var isSeeking = false
 
     public func tick() { serialized { _tick() } }
+
+    /// Non-blocking tick scheduling for main-thread display links (`CADisplayLink`), coalescing at most one pending run.
+    public func scheduleTick() {
+        stateLock.lock()
+        if tickScheduled {
+            stateLock.unlock()
+            return
+        }
+        tickScheduled = true
+        stateLock.unlock()
+        control.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.tickScheduled = false
+            self.stateLock.unlock()
+            self._tick()
+        }
+    }
 
     private func _tick() {
         if let error = systemVideo?.failure { if !fallbackFromSystemVideo(error) { fail(error) }; return }
@@ -631,6 +783,67 @@ public final class PlayerEngine: @unchecked Sendable {
             reconsiderVideoRoute()
         }
     }
+
+    public func setSDRColorCompositionActive(_ active: Bool) {
+        serialized {
+            guard sdrColorCompositionActive != active else { return }
+            sdrColorCompositionActive = active
+            reconsiderVideoRoute()
+        }
+    }
+
+    public func setClosedCaptions(_ selection: ClosedCaptionSelection) {
+        serialized {
+            guard captionSelection != selection else { return }
+            captionSelection = selection
+            demuxer?.captionPrerollEnabled = (selection != .off)
+            videoDecoder?.setClosedCaptions(selection)
+            let before = seekGeneration
+            reconsiderVideoRoute()
+            if selection != .off, seekGeneration == before, videoDecoder != nil { seek(to: currentTime) }
+        }
+    }
+
+    /// Called from the presentation surface, once per display tick. The decoder feeds the
+    /// caption timeline separately, so captions on skipped video frames are still observed.
+    func updateClosedCaptionOverlay(at time: Double, widescreen: Bool) {
+        let presentation = videoDecoder?.captionPresentation(at: time) ?? .empty
+        let flashVisible = presentation.hasFlashing ? (Int(floor(max(0, time) * 2.0)) % 2 == 0) : true
+        guard presentation != lastCaptionPresentation || widescreen != lastCaptionWidescreen || flashVisible != lastCaptionFlashVisible else { return }
+        lastCaptionPresentation = presentation
+        lastCaptionWidescreen = widescreen
+        lastCaptionFlashVisible = flashVisible
+        if case .digital = presentation { closedCaptions.honorsEncodedPosition = true }
+        else { closedCaptions.honorsEncodedPosition = false }
+        if closedCaptions.track == nil {
+            guard presentation != .empty else { return }
+            closedCaptions.track = SubtitleTrack(assScriptData: Data(Self.captionASSHeader.utf8), label: "CEA")
+        }
+        guard let track = closedCaptions.track else { return }
+        track.ass.flushEvents()
+        for event in CaptionASS.events(for: presentation, widescreen: widescreen, flashVisible: flashVisible) {
+            // Each event represents the caption state until replaced, not an estimated subtitle duration.
+            track.ass.addChunk(Data(event.utf8), startMs: 0, durationMs: Int64.max / 4)
+        }
+        closedCaptions.invalidatePreparedContent()
+    }
+
+    private static let captionASSHeader = """
+    [Script Info]
+    ScriptType: v4.00+
+    PlayResX: 1920
+    PlayResY: 1080
+    ScaledBorderAndShadow: yes
+
+    [V4+ Styles]
+    Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+    Style: Caption,Menlo,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H20000000,0,0,0,0,100,100,0,0,4,2,1,2,72,72,48,1
+    Style: Caption708,Menlo,45,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+
+    [Events]
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+
+    """
 
     private func resolveDiscAudioStreamIndex(_ raw: Int) -> Int? {
         guard raw >= 0, raw != 0xfff, let info = demuxer?.info, !info.audioStreams.isEmpty else { return nil }
@@ -803,6 +1016,10 @@ public final class PlayerEngine: @unchecked Sendable {
         generation gen: Int
     ) throws {
         demuxer = d; info = d.info
+        d.captionPrerollEnabled = (captionSelection != .off)
+        d.onSeekCaptionPreroll = { [weak self] items, serial in
+            self?.videoDecoder?.ingestCaptionPreroll(items, serial: serial)
+        }
         stateLock.lock(); _discMenu = activeMenu; stateLock.unlock()
         activeMenu?.onProgramChange = { [weak self, weak activeMenu] action in
             self?.control.async { [weak self, weak activeMenu] in
@@ -833,7 +1050,7 @@ public final class PlayerEngine: @unchecked Sendable {
             let st = d.info.streams[Int(v)]
             let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
                 output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                needsComposition: activeMenu != nil || requiresComposition || postProcessActive || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || renderSettings.requiresMetalComposition || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+                needsComposition: activeMenu != nil || requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
                 interlaced: st.isInterlaced,
                 rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
             videoRouteReason = route.reason
@@ -845,7 +1062,7 @@ public final class PlayerEngine: @unchecked Sendable {
                 }
             }
             if systemVideo == nil {
-                let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req?.hardwareDecoding ?? true, preference: decoderPreference)
+                let vd = try VideoDecoder(demuxer: d, streamIndex: Int(v), preferHardware: req?.hardwareDecoding ?? true, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
                 vd.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
                 videoDecoder = vd; presenter.attach(vd.output)
             }
@@ -881,11 +1098,12 @@ public final class PlayerEngine: @unchecked Sendable {
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || postProcessActive || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || discMenu != nil || renderSettings.requiresMetalComposition || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+            needsComposition: requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || discMenu != nil || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
             interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
         let position = currentTime; clock.pause()
+        let deint = videoDecoder?.deinterlaceMode ?? initialDeinterlaceMode
         systemVideo?.stop(); systemVideo = nil; videoDecoder?.stop(); videoDecoder = nil
         presenter.attach(nil); demuxer.removeQueue(for: index)
         videoRouteReason = route.reason
@@ -896,7 +1114,7 @@ public final class PlayerEngine: @unchecked Sendable {
         do {
             if let systemVideo { systemVideo.start() }
             else {
-                let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preference: decoderPreference)
+                let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: index, preference: decoderPreference, deinterlaceMode: deint)
                 decoder.dolbyVisionFELEnabled = renderSettings.dolbyVisionFEL
                 videoDecoder = decoder; presenter.attach(decoder.output); decoder.start()
             }
@@ -915,6 +1133,82 @@ public final class PlayerEngine: @unchecked Sendable {
         audioOutputMode = mode
         if tracks.audio != nil { reconfigureAudio() }
     } }
+
+    public func setHDMITrueHDPassthrough(_ enabled: Bool) { serialized {
+        guard hdmiTrueHDEnabled != enabled else { return }
+        hdmiTrueHDEnabled = enabled
+        guard let i = tracks.audio, let source = audioDemuxer ?? demuxer else { return }
+        let par = source.stream(i).pointee.codecpar.pointee
+        guard HDMICompressedCodec(codec: par.codec_id, profile: par.profile) != nil else { return }
+        hdmiTrueHDRejected = false
+        reconfigureAudio()
+    } }
+
+    public func setDolbyAtmosEnabled(_ enabled: Bool) { serialized {
+        guard dolbyAtmosEnabled != enabled else { return }
+        dolbyAtmosEnabled = enabled
+        guard let i = tracks.audio, let source = audioDemuxer ?? demuxer else { return }
+        let par = source.stream(i).pointee.codecpar.pointee
+        if par.profile == AV_PROFILE_EAC3_DDP_ATMOS || par.profile == AV_PROFILE_TRUEHD_ATMOS {
+            reconfigureAudio()
+        }
+    } }
+
+    public func setSpatialAudioMode(_ mode: SpatialAudioMode) { serialized {
+        guard spatialAudioMode != mode else { return }
+        spatialAudioMode = mode
+        audioOutput?.spatialAudioMode = mode
+        if let idx = tracks.audio, let d = audioDemuxer ?? demuxer, passthrough == nil {
+            let srcCh = Int(d.stream(idx).pointee.codecpar.pointee.ch_layout.nb_channels)
+            if srcCh > 2 && audioOutputMode == .automatic {
+                reconfigureAudio()
+            }
+        }
+    } }
+
+    public var spatialAudioCapabilities: SpatialAudioDeviceCapabilities {
+        serialized { SpatialAudioDeviceCapabilities.current(deviceUID: audioOutputDeviceUID) }
+    }
+
+    public var currentAudioSampleRate: Int? {
+        serialized {
+            guard let idx = tracks.audio else { return nil }
+            return (audioDemuxer?.info ?? info)?.streams[safe: idx]?.sampleRate
+        }
+    }
+
+    public func setAudioOutputDeviceUID(_ uid: String?) {
+        let normalized = (uid?.isEmpty == true) ? nil : uid
+        serialized {
+            guard normalized != audioOutputDeviceUID else { return }
+            audioOutputDeviceUID = normalized
+            compressedAudioRejected = false
+            hdmiTrueHDRejected = false
+            audioRecoveryEpoch += 1
+            audioRecoveryWork?.cancel()
+            audioRecoveryWork = nil
+            audioNeedsReconfiguration = false
+            audioCapabilities = .current(deviceUID: normalized)
+            checkAndApplyAudioDeviceFallbackLocked()
+            if tracks.audio != nil {
+                reconfigureAudio()
+            } else {
+                audioOutput?.outputDeviceUID = audioOutputDeviceUID
+            }
+        }
+    }
+
+    private func checkAndApplyAudioDeviceFallbackLocked() {
+        guard let requested = audioOutputDeviceUID else { return }
+        if audioCapabilities.deviceUID != requested {
+            let fallbackName = audioCapabilities.deviceName
+            audioOutputDeviceUID = nil
+            audioOutput?.outputDeviceUID = nil
+            compressedAudioRejected = false
+            let cb = onAudioDeviceFallback
+            DispatchQueue.main.async { cb?(requested, fallbackName) }
+        }
+    }
 
     public func setPreserveAudioPitch(_ enabled: Bool) { serialized {
         preserveAudioPitch = enabled
@@ -937,9 +1231,17 @@ public final class PlayerEngine: @unchecked Sendable {
             guard self.audioRecoveryWindow.count <= 3 else {
                 self.fail(FFError(code: -1, context: "audio output repeatedly reset: \(reason)")); return
             }
-            self.audioCapabilities = .current()
-            if rebuild { self.compressedAudioRejected = false; self.reconfigureAudio() }
-            else { self.seek(to: self.currentTime) }
+            let prevUID = self.audioCapabilities.deviceUID
+            self.audioCapabilities = .current(deviceUID: self.audioOutputDeviceUID)
+            self.checkAndApplyAudioDeviceFallbackLocked()
+            let deviceChanged = prevUID != self.audioCapabilities.deviceUID
+            if rebuild {
+                self.compressedAudioRejected = false
+                if deviceChanged { self.hdmiTrueHDRejected = false }
+                self.reconfigureAudio()
+            } else {
+                self.seek(to: self.currentTime)
+            }
         }
         audioRecoveryWork = work
         control.asyncAfter(deadline: .now() + 0.2, execute: work)
@@ -986,6 +1288,8 @@ public final class PlayerEngine: @unchecked Sendable {
 
     private func _selectSubtitle(_ src: SubtitleSource?) {
         guard src != subtitleSource else { return }
+        if let src, src == secondarySubtitleSource { _selectSecondarySubtitle(nil) }
+        lastSubtitleError = nil
         do { try attachSubtitle(src, refresh: true) }
         catch { lastSubtitleError = "\(error)"; fputs("[FuseCore] subtitle attach failed: \(error)\n", stderr) }
         if src == nil { reconsiderVideoRoute() }
@@ -996,9 +1300,25 @@ public final class PlayerEngine: @unchecked Sendable {
     private func _selectSecondarySubtitle(_ src: SubtitleSource?) {
         guard src != secondarySubtitleSource else { return }
         if let src, src == subtitleSource { return }
+        lastSecondarySubtitleError = nil
         do { try attachSecondarySubtitle(src, refresh: true) }
         catch { lastSecondarySubtitleError = "\(error)"; fputs("[FuseCore] secondary subtitle attach failed: \(error)\n", stderr) }
         if src == nil { reconsiderVideoRoute() }
+    }
+
+    /// Decodes the replacement before disturbing the existing selection.
+    public func setExternalSubtitleEncoding(_ encoding: SubtitleTextEncoding, secondary: Bool = false) throws {
+        try serialized {
+            let source = secondary ? secondarySubtitleSource : subtitleSource
+            guard case .external(let path)? = source else {
+                throw FFError(code: -1, context: "没有选中的外挂字幕")
+            }
+            let track = try SubtitleTrack(externalURL: path, encoding: encoding, videoURL: demuxer?.url)
+            let overlay = secondary ? secondarySubtitles : subtitles
+            overlay.track?.close()
+            overlay.track = track
+            if secondary { lastSecondarySubtitleError = nil } else { lastSubtitleError = nil }
+        }
     }
 
     public func loadDanmaku(url: URL, settings: DanmakuSettings? = nil) throws {
@@ -1041,7 +1361,7 @@ public final class PlayerEngine: @unchecked Sendable {
         var changedRenderer = false
         if src != nil, let system = systemVideo, let index = tracks.video {
             system.stop(); systemVideo = nil; d.removeQueue(for: index)
-            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference)
+            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
             videoDecoder = decoder; presenter.attach(decoder.output); decoder.start(); changedRenderer = true
             videoRouteReason = "subtitle-composition-requires-metal"
         }
@@ -1051,7 +1371,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let track: SubtitleTrack
         switch src {
         case .embedded(let i): track = try SubtitleTrack(demuxer: d, streamIndex: i); tracks.subtitle = i
-        case .external(let url): track = try SubtitleTrack(externalURL: url)
+        case .external(let url): track = try SubtitleTrack(externalURL: url, videoURL: d.url)
         }
         track.ass.setStyle(subtitles.style)
         subtitles.track = track; subtitleSource = src
@@ -1065,7 +1385,7 @@ public final class PlayerEngine: @unchecked Sendable {
         var changedRenderer = false
         if src != nil, let system = systemVideo, let index = tracks.video {
             system.stop(); systemVideo = nil; d.removeQueue(for: index)
-            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference)
+            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
             videoDecoder = decoder; presenter.attach(decoder.output); decoder.start(); changedRenderer = true
             videoRouteReason = "subtitle-composition-requires-metal"
         }
@@ -1077,39 +1397,97 @@ public final class PlayerEngine: @unchecked Sendable {
         let track: SubtitleTrack
         switch src {
         case .embedded(let i): track = try SubtitleTrack(demuxer: d, streamIndex: i); tracks.secondarySubtitle = i
-        case .external(let url): track = try SubtitleTrack(externalURL: url)
+        case .external(let url): track = try SubtitleTrack(externalURL: url, videoURL: d.url)
         }
-        var st = secondarySubtitles.style
-        st.topAligned = true
-        secondarySubtitles.style = st
-        track.ass.setStyle(st)
+        track.ass.setStyle(secondarySubtitles.style)
         secondarySubtitles.track = track; secondarySubtitleSource = src
         if changedRenderer { seek(to: currentTime) }
         else if refresh, case .embedded = src { seek(to: currentTime) }
+    }
+
+    public func setAudioPCMTap(_ tap: (@Sendable (AudioFrame) -> Void)?) {
+        serialized {
+            storedAudioPCMTap = tap
+            audioOutput?.pcmTap = tap
+        }
+    }
+
+    public var isMuted: Bool { serialized { audioMuted } }
+
+    public func setMuted(_ muted: Bool) { serialized { _setMuted(muted) } }
+
+    private func _setMuted(_ muted: Bool) {
+        audioMuted = muted
+        audioOutput?.muted = muted
+        if muted && passthrough?.hdmiOutput != nil { reconfigureAudio() }
     }
 
     public func setVolume(_ v: Float) { serialized { _setVolume(v) } }
 
     private func _setVolume(_ v: Float) {
         let v = v.isFinite ? min(3, max(0, v)) : 1
+        audioVolume = v
         // 0...3 : up to 1 uses renderer volume, above uses software gain (Infuse 300% boost)
         audioOutput?.volume = min(v, 1)
         audioFilters.gain = max(1, min(v, 3))
-        if v > 1, passthrough != nil { reconfigureAudio() }
+        if (v > 1 && passthrough != nil) || (v != 1 && passthrough?.hdmiOutput != nil) { reconfigureAudio() }
     }
 
     public func setAudioProcessing(_ settings: AudioProcessingSettings) {
         serialized {
-            audioFilters.settings = settings
-            if settings.requiresPCM, passthrough != nil { reconfigureAudio() }
+            let oldSettings = audioFilters.settings
+            var needsReconfigure = false
+            if let idx = tracks.audio, let d = audioDemuxer ?? demuxer {
+                let rg = AudioDecoder.parseReplayGain(stream: d.stream(idx), containerMeta: d.ctx?.pointee.metadata)
+                let effectiveReplayGain = abs(rg.effectiveGainDB(for: settings.replayGainMode)) >= 0.05
+                let par = d.stream(idx).pointee.codecpar.pointee
+                let srcCh = Int(par.ch_layout.nb_channels)
+                let oldTarget = PlaybackPolicy.targetPCMChannels(
+                    sourceChannels: srcCh, maxChannels: maxAudioChannels, outputMode: audioOutputMode,
+                    spatialAudioMode: spatialAudioMode, headphoneSurround: oldSettings.headphoneSurround, channelMixMode: oldSettings.channelMixMode
+                )
+                let newTarget = PlaybackPolicy.targetPCMChannels(
+                    sourceChannels: srcCh, maxChannels: maxAudioChannels, outputMode: audioOutputMode,
+                    spatialAudioMode: spatialAudioMode, headphoneSurround: settings.headphoneSurround, channelMixMode: settings.channelMixMode
+                )
+                let needsPCM = settings.requiresPCM || effectiveReplayGain
+                needsReconfigure = (needsPCM && passthrough != nil)
+                    || (oldTarget != newTarget && passthrough == nil)
+                    || (!needsPCM && passthrough == nil && audioOutputMode == .automatic && audioPassthrough
+                        && !compressedAudioRejected && clock.playbackRate == 1
+                        && (PassthroughAudio.canPassthrough(codec: par.codec_id)
+                            || (hdmiTrueHDEnabled && !hdmiTrueHDRejected && HDMICompressedCodec(codec: par.codec_id, profile: par.profile) != nil)))
+            }
+            if needsReconfigure {
+                // Stop the live AudioDecoder before mutating shared audioFilters.settings so channel-downmix
+                // filters are never applied mid-flight with a mismatched channel layout.
+                audioOutput?.detach()
+                audioDecoder?.stop(); audioDecoder = nil
+                passthrough?.stop(); passthrough = nil
+                audioFilters.settings = settings
+                audioOutput?.headphoneSurroundMode = settings.headphoneSurround
+                reconfigureAudio()
+            } else {
+                audioFilters.settings = settings
+                audioOutput?.headphoneSurroundMode = settings.headphoneSurround
+            }
         }
     }
 
     public func setAudioDelay(_ seconds: Double) { serialized { _setAudioDelay(seconds) } }
 
     private func _setAudioDelay(_ seconds: Double) {
-        audioOutput?.delay = seconds
-        seek(to: currentTime)
+        let offset = seconds.isFinite ? min(30, max(-35, seconds)) : 0
+        guard abs(audioTimingOffset - offset) > 0.0001 else { return }
+        audioTimingOffset = offset
+        if passthrough?.hdmiOutput != nil {
+            reconfigureAudio()
+            return
+        }
+        if let audioOutput {
+            audioOutput.delay = offset
+            seek(to: currentTime)
+        }
     }
 
     // MARK: stats
@@ -1157,7 +1535,11 @@ public final class PlayerEngine: @unchecked Sendable {
         s.videoRouteReason = videoRouteReason; s.audioRouteReason = audioRouteReason
         s.audioDevice = audioCapabilities.deviceName
         s.audioOutput = audioOutput?.diagnostics
-        s.atmosStatus = passthrough?.isAtmos == true ? "eac3-joc-submitted; endpoint-unconfirmed" : "not-requested"
+        s.atmosStatus = passthrough?.hdmiOutput.map { out in
+            out.codec == .dtsHD
+                ? "dts-hd-hbr-carrier-\(out.carrierKind.rawValue); receiver-decode-unconfirmed"
+                : "truehd-mat-carrier-negotiated; endpoint-unconfirmed"
+        } ?? (passthrough?.isAtmos == true ? "eac3-joc-submitted; endpoint-unconfirmed" : "not-requested")
         s.droppedFrames = presenter.dropped
         s.presentedFrames = presenter.presented
         s.bufferedSeconds = demuxer?.bufferedSeconds ?? 0

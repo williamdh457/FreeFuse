@@ -7,15 +7,18 @@ public struct DanmakuSettings: Equatable, Sendable, Codable {
     public var scrollDuration: Double = 10.0   // 6 ... 16 seconds across screen
     public var fontName: String = "PingFang SC"
     public var maxDensity: Int = 60
+    public var avoidSubtitles = true
 
     public init(opacity: Double = 0.85, fontScale: Double = 1.0, screenArea: Double = 0.5,
-                scrollDuration: Double = 10.0, fontName: String = "PingFang SC", maxDensity: Int = 60) {
+                scrollDuration: Double = 10.0, fontName: String = "PingFang SC", maxDensity: Int = 60,
+                avoidSubtitles: Bool = true) {
         self.opacity = opacity
         self.fontScale = fontScale
         self.screenArea = screenArea
         self.scrollDuration = scrollDuration
         self.fontName = fontName
         self.maxDensity = maxDensity
+        self.avoidSubtitles = avoidSubtitles
     }
 
     public init(from decoder: Decoder) throws {
@@ -26,6 +29,7 @@ public struct DanmakuSettings: Equatable, Sendable, Codable {
         scrollDuration = try c.decodeIfPresent(Double.self, forKey: .scrollDuration) ?? 10.0
         fontName = try c.decodeIfPresent(String.self, forKey: .fontName) ?? "PingFang SC"
         maxDensity = try c.decodeIfPresent(Int.self, forKey: .maxDensity) ?? 60
+        avoidSubtitles = try c.decodeIfPresent(Bool.self, forKey: .avoidSubtitles) ?? true
     }
 }
 
@@ -49,6 +53,7 @@ public enum DanmakuParser {
     public static func parseXML(data: Data) throws -> [DanmakuItem] {
         let delegate = BilibiliXMLDelegate()
         let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
         parser.delegate = delegate
         guard parser.parse() else {
             throw parser.parserError ?? FFError(code: -1, context: "failed to parse danmaku XML")
@@ -63,8 +68,10 @@ public enum DanmakuParser {
         let baseFontSize = Int((42.0 * scale).rounded())
         let laneHeight = max(24.0, Double(baseFontSize) * 1.18)
         let area = min(1.0, max(0.15, settings.screenArea))
-        let maxScrollLanes = max(1, Int(floor((Double(playResY) * area - 24.0) / laneHeight)))
-        let maxFixedLanes = max(1, Int(floor((Double(playResY) * 0.45 - 24.0) / laneHeight)))
+        let bottomReserve = settings.avoidSubtitles ? Double(playResY) * 0.22 : 0
+        let availableHeight = max(0, Double(playResY) - bottomReserve)
+        let maxScrollLanes = max(0, Int(floor((min(Double(playResY) * area, availableHeight) - 24.0) / laneHeight)))
+        let maxFixedLanes = max(0, Int(floor((min(Double(playResY) * 0.45, availableHeight) - 24.0) / laneHeight)))
         let scrollDur = min(20.0, max(4.0, settings.scrollDuration))
         let fixedDur = 4.0
         let alphaByte = min(255, max(0, Int(((1.0 - min(1.0, max(0.05, settings.opacity))) * 255.0).rounded())))
@@ -93,13 +100,15 @@ public enum DanmakuParser {
         var activeEndTimes: [Double] = []
 
         for item in items {
+            guard item.time.isFinite, (0...31_536_000).contains(item.time) else { continue }
             // Prune expired items from density window
             activeEndTimes.removeAll { $0 <= item.time }
             if activeEndTimes.count >= densityLimit { continue }
 
             let escaped = escapeASS(item.text)
             guard !escaped.isEmpty else { continue }
-            let itemFontSize = max(16, Int((Double(item.fontSize) * 1.65 * scale).rounded()))
+            let scaledFontSize = (Double(item.fontSize) * 1.65 * scale).rounded()
+            let itemFontSize = Int(min(Double(baseFontSize), max(16, scaledFontSize)))
             let estWidth = estimateTextWidth(item.text, fontSize: Double(itemFontSize))
             let colorTag = assColorTag(rgb: item.colorRGB)
             let alphaTag = "\\alpha&H\(alphaHex)&"
@@ -107,14 +116,14 @@ public enum DanmakuParser {
 
             switch item.mode {
             case 4: // bottom fixed
-                let lane = pickLane(in: &bottomClearAt, at: item.time, duration: fixedDur)
-                let y = Double(playResY) - 24.0 - Double(lane) * laneHeight
+                guard let lane = pickLane(in: &bottomClearAt, at: item.time, duration: fixedDur) else { continue }
+                let y = availableHeight - 24.0 - Double(lane) * laneHeight
                 let start = formatASSTime(item.time)
                 let end = formatASSTime(item.time + fixedDur)
                 activeEndTimes.append(item.time + fixedDur)
                 lines.append("Dialogue: 1,\(start),\(end),Danmaku,,0,0,0,,{\\an2\\pos(\(playResX / 2),\(Int(y.rounded())))\(colorTag)\(alphaTag)\(fontTag)}\(escaped)")
             case 5: // top fixed
-                let lane = pickLane(in: &topClearAt, at: item.time, duration: fixedDur)
+                guard let lane = pickLane(in: &topClearAt, at: item.time, duration: fixedDur) else { continue }
                 let y = 16.0 + Double(lane) * laneHeight
                 let start = formatASSTime(item.time)
                 let end = formatASSTime(item.time + fixedDur)
@@ -125,7 +134,7 @@ public enum DanmakuParser {
                 let speed = totalDist / scrollDur
                 // Entry clears right edge after (estWidth + 32) / speed seconds
                 let entryClearDelay = min(scrollDur, (estWidth + 32.0) / max(1.0, speed))
-                let lane = pickLane(in: &scrollClearAt, at: item.time, duration: entryClearDelay)
+                guard let lane = pickLane(in: &scrollClearAt, at: item.time, duration: entryClearDelay) else { continue }
                 let y = 16.0 + Double(lane) * laneHeight
                 let x1 = Double(playResX) + 10.0
                 let x2 = -estWidth - 20.0
@@ -138,16 +147,10 @@ public enum DanmakuParser {
         return Data(lines.joined(separator: "\n").utf8)
     }
 
-    private static func pickLane(in lanes: inout [Double], at time: Double, duration: Double) -> Int {
-        if let idx = lanes.firstIndex(where: { $0 <= time }) {
-            lanes[idx] = time + duration
-            return idx
-        }
-        // All lanes busy: pick the one clearing earliest
-        var best = 0
-        for i in 1..<lanes.count where lanes[i] < lanes[best] { best = i }
-        lanes[best] = max(lanes[best], time) + duration
-        return best
+    private static func pickLane(in lanes: inout [Double], at time: Double, duration: Double) -> Int? {
+        guard let lane = lanes.firstIndex(where: { $0 <= time }) else { return nil }
+        lanes[lane] = time + duration
+        return lane
     }
 
     private static func estimateTextWidth(_ text: String, fontSize: Double) -> Double {

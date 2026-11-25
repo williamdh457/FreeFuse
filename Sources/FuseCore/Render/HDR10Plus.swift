@@ -78,6 +78,8 @@ public struct HDR10PlusMetadata: Sendable {
     }
 
     public let windows: [HDR10PlusWindow]
+    /// Targeted system display maximum luminance in nits (SMPTE ST 2094-40, typically 400 nits; 0 if unspecified).
+    public let targetedDisplayMaxNits: Double
 
     /// Global processing window (index 0), if it carries a valid tone-mapping curve.
     public var globalWindow: HDR10PlusWindow? { windows.first(where: { $0.windowIndex == 0 }) }
@@ -93,17 +95,18 @@ public struct HDR10PlusMetadata: Sendable {
     public var kneeY: Double { globalWindow?.kneeY ?? 0.5 }
     public var anchors: [Double] { globalWindow?.anchors ?? [] }
 
-    public init?(windows: [HDR10PlusWindow]) {
+    public init?(windows: [HDR10PlusWindow], targetedDisplayMaxNits: Double = 0) {
         guard !windows.isEmpty, windows.count <= 3 else { return nil }
         var seenIndices = Set<Int>()
         for w in windows {
             guard w.isValid, seenIndices.insert(w.windowIndex).inserted else { return nil }
         }
         self.windows = windows.sorted { $0.windowIndex < $1.windowIndex }
+        self.targetedDisplayMaxNits = (targetedDisplayMaxNits.isFinite && targetedDisplayMaxNits > 0 && targetedDisplayMaxNits <= 10000) ? targetedDisplayMaxNits : 0
     }
 
-    public init?(validatingWindows windows: [HDR10PlusWindow]) {
-        self.init(windows: windows)
+    public init?(validatingWindows windows: [HDR10PlusWindow], targetedDisplayMaxNits: Double = 0) {
+        self.init(windows: windows, targetedDisplayMaxNits: targetedDisplayMaxNits)
     }
 
     init?(_ metadata: AVDynamicHDRPlus, frameSize: CGSize? = nil, coordinateSpace: CoordinateSpace = .normalized) {
@@ -221,6 +224,8 @@ public struct HDR10PlusMetadata: Sendable {
         }
         guard !parsed.isEmpty else { return nil }
         self.windows = parsed
+        let rawTarget = metadata.targeted_system_display_maximum_luminance.double
+        self.targetedDisplayMaxNits = (rawTarget.isFinite && rawTarget > 0 && rawTarget <= 10000) ? rawTarget : 0
     }
 
     /// De Casteljau evaluation avoids unstable factorial/power coefficients near curve endpoints.

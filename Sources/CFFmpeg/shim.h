@@ -15,6 +15,7 @@
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/dovi_meta.h>
+#include <libavutil/replaygain.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/audio_fifo.h>
 #include <libavutil/display.h>
@@ -25,6 +26,14 @@
 #include <libbluray/overlay.h>
 #include <libbluray/keys.h>
 #include <libbluray/player_settings.h>
+#include <udfread/udfread.h>
+#include <udfread/blockinput.h>
+
+typedef struct FFUdfBlockInput {
+    udfread_block_input callbacks;
+    void *opaque;
+} FFUdfBlockInput;
+
 
 // Swift cannot import function-like macros; expose helpers.
 static inline int ff_averror(int e) { return AVERROR(e); }

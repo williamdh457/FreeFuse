@@ -1,6 +1,48 @@
 import CoreAudio
 import Foundation
 
+/// Metadata for an available CoreAudio output device.
+public struct AudioOutputDeviceInfo: Identifiable, Equatable, Sendable {
+    public var id: AudioDeviceID
+    public var uid: String
+    public var name: String
+    public var transportType: String
+    public var outputChannels: Int
+    public var currentSampleRate: Double
+    public var supportedSampleRates: [ClosedRange<Double>]
+    public var latencySeconds: Double
+    public var isDefault: Bool
+
+    /// Device-reported latency only. An unavailable or implausible value leaves manual sync unchanged.
+    public var wirelessSyncCompensation: Double {
+        guard ["bluetooth", "bluetooth-le", "airplay"].contains(transportType),
+              latencySeconds.isFinite, latencySeconds > 0, latencySeconds <= 5 else { return 0 }
+        return latencySeconds
+    }
+
+    public init(
+        id: AudioDeviceID,
+        uid: String,
+        name: String,
+        transportType: String,
+        outputChannels: Int,
+        currentSampleRate: Double,
+        supportedSampleRates: [ClosedRange<Double>],
+        latencySeconds: Double,
+        isDefault: Bool
+    ) {
+        self.id = id
+        self.uid = uid
+        self.name = name
+        self.transportType = transportType
+        self.outputChannels = outputChannels
+        self.currentSampleRate = currentSampleRate
+        self.supportedSampleRates = supportedSampleRates
+        self.latencySeconds = latencySeconds
+        self.isDefault = isDefault
+    }
+}
+
 /// Status report for CoreAudio HAL sample-rate matching and exclusive hog mode.
 public struct HiFiOutputStatus: Equatable, Sendable {
     public var deviceName: String
@@ -9,6 +51,8 @@ public struct HiFiOutputStatus: Equatable, Sendable {
     public var matched: Bool
     public var exclusive: Bool
     public var note: String
+    public var deviceUID: String?
+    public var fellBackToDefault: Bool
 
     public init(
         deviceName: String,
@@ -16,7 +60,9 @@ public struct HiFiOutputStatus: Equatable, Sendable {
         hardwareRateHz: Double,
         matched: Bool,
         exclusive: Bool,
-        note: String
+        note: String,
+        deviceUID: String? = nil,
+        fellBackToDefault: Bool = false
     ) {
         self.deviceName = deviceName
         self.sourceRateHz = sourceRateHz
@@ -24,13 +70,21 @@ public struct HiFiOutputStatus: Equatable, Sendable {
         self.matched = matched
         self.exclusive = exclusive
         self.note = note
+        self.deviceUID = deviceUID
+        self.fellBackToDefault = fellBackToDefault
     }
 }
 
 /// Abstraction over CoreAudio HAL calls for dependency injection and deterministic testing.
 public protocol CoreAudioHALBackend: AnyObject, Sendable {
     func defaultOutputDeviceID() -> AudioDeviceID?
+    func allDeviceIDs() -> [AudioDeviceID]
+    func deviceUID(for deviceID: AudioDeviceID) -> String?
     func deviceName(for deviceID: AudioDeviceID) -> String?
+    func outputChannelCount(for deviceID: AudioDeviceID) -> Int
+    func transportType(for deviceID: AudioDeviceID) -> String
+    func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool
+    func outputLatencySeconds(for deviceID: AudioDeviceID) -> Double
     func nominalSampleRate(for deviceID: AudioDeviceID) -> Double?
     func setNominalSampleRate(_ rate: Double, on deviceID: AudioDeviceID) -> Bool
     func supportedSampleRates(for deviceID: AudioDeviceID) -> [ClosedRange<Double>]
@@ -39,6 +93,10 @@ public protocol CoreAudioHALBackend: AnyObject, Sendable {
     func setHogOwnerPID(_ pid: pid_t, on deviceID: AudioDeviceID) -> Bool
     func addDefaultOutputDeviceListener(_ handler: @escaping @Sendable () -> Void) -> AnyObject?
     func removeDefaultOutputDeviceListener(_ token: AnyObject)
+    func addDeviceListListener(_ handler: @escaping @Sendable () -> Void) -> AnyObject?
+    func removeDeviceListListener(_ token: AnyObject)
+    func addDeviceAliveListener(for deviceID: AudioDeviceID, handler: @escaping @Sendable () -> Void) -> AnyObject?
+    func removeDeviceAliveListener(_ token: AnyObject, from deviceID: AudioDeviceID)
 }
 
 /// Default CoreAudio HAL backend backed by system AudioObject APIs.
@@ -70,6 +128,42 @@ public final class SystemCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable 
         return deviceID
     }
 
+    public func allDeviceIDs() -> [AudioDeviceID] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        let sysObj = AudioObjectID(kAudioObjectSystemObject)
+        guard AudioObjectGetPropertyDataSize(sysObj, &addr, 0, nil, &size) == noErr, size > 0 else {
+            return []
+        }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.stride
+        guard count > 0 else { return [] }
+        var devices = [AudioDeviceID](repeating: AudioDeviceID(kAudioObjectUnknown), count: count)
+        guard AudioObjectGetPropertyData(sysObj, &addr, 0, nil, &size, &devices) == noErr else {
+            return []
+        }
+        return devices.filter { $0 != kAudioObjectUnknown }
+    }
+
+    public func deviceUID(for deviceID: AudioDeviceID) -> String? {
+        var uidRef: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uidRef) == noErr,
+              let retained = uidRef?.takeRetainedValue() else {
+            return nil
+        }
+        let str = retained as String
+        return str.isEmpty ? nil : str
+    }
+
     public func deviceName(for deviceID: AudioDeviceID) -> String? {
         var nameRef: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -83,6 +177,94 @@ public final class SystemCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable 
             return nil
         }
         return retained as String
+    }
+
+    public func outputChannelCount(for deviceID: AudioDeviceID) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+              size >= MemoryLayout<AudioBufferList>.size else {
+            return 0
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, raw) == noErr else {
+            return 0
+        }
+        return UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+            .reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    public func transportType(for deviceID: AudioDeviceID) -> String {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport) == noErr else {
+            return "other"
+        }
+        return Self.transportLabel(transport)
+    }
+
+    public static func transportLabel(_ raw: UInt32) -> String {
+        switch raw {
+        case kAudioDeviceTransportTypeBuiltIn: return "built-in"
+        case kAudioDeviceTransportTypeHDMI: return "hdmi"
+        case kAudioDeviceTransportTypeDisplayPort: return "displayport"
+        case kAudioDeviceTransportTypeBluetooth: return "bluetooth"
+        case kAudioDeviceTransportTypeBluetoothLE: return "bluetooth-le"
+        case kAudioDeviceTransportTypeUSB: return "usb"
+        case kAudioDeviceTransportTypeAirPlay: return "airplay"
+        case kAudioDeviceTransportTypeVirtual: return "virtual"
+        case kAudioDeviceTransportTypeAggregate: return "aggregate"
+        default: return "other"
+        }
+    }
+
+    public func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &addr) else { return true }
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &alive) == noErr else {
+            return false
+        }
+        return alive != 0
+    }
+
+    public func outputLatencySeconds(for deviceID: AudioDeviceID) -> Double {
+        let rate = nominalSampleRate(for: deviceID) ?? 48000
+        guard rate.isFinite, rate > 0 else { return 0 }
+        var totalFrames: UInt32 = 0
+        for selector in [kAudioDevicePropertyLatency, kAudioDevicePropertySafetyOffset] {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(deviceID, &addr) {
+                var frames: UInt32 = 0
+                var size = UInt32(MemoryLayout<UInt32>.size)
+                if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &frames) == noErr {
+                    totalFrames &+= frames
+                }
+            }
+        }
+        return Double(totalFrames) / rate
     }
 
     public func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
@@ -210,17 +392,95 @@ public final class SystemCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable 
             t.block
         )
     }
+
+    public func addDeviceListListener(_ handler: @escaping @Sendable () -> Void) -> AnyObject? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let queue = DispatchQueue.global(qos: .utility)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            handler()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            queue,
+            block
+        )
+        guard status == noErr else { return nil }
+        return ListenerToken(block: block, queue: queue)
+    }
+
+    public func removeDeviceListListener(_ token: AnyObject) {
+        guard let t = token as? ListenerToken else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            t.queue,
+            t.block
+        )
+    }
+
+    public func addDeviceAliveListener(for deviceID: AudioDeviceID, handler: @escaping @Sendable () -> Void) -> AnyObject? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let queue = DispatchQueue.global(qos: .utility)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            handler()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(deviceID, &addr, queue, block)
+        guard status == noErr else { return nil }
+        return ListenerToken(block: block, queue: queue)
+    }
+
+    public func removeDeviceAliveListener(_ token: AnyObject, from deviceID: AudioDeviceID) {
+        guard let t = token as? ListenerToken else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(deviceID, &addr, t.queue, t.block)
+    }
 }
 
-/// Manages CoreAudio HAL default output sample-rate matching and optional exclusive hog mode.
+/// Manages CoreAudio HAL output sample-rate matching, device UID routing, and optional exclusive hog mode.
 public final class CoreAudioHardwareControl: @unchecked Sendable {
-    public var onDefaultOutputDeviceChange: (@Sendable () -> Void)?
+    public var onDefaultOutputDeviceChange: (@Sendable () -> Void)? {
+        get { lock.withLock { defaultOutputDeviceChanged } }
+        set { lock.withLock { defaultOutputDeviceChanged = newValue } }
+    }
+    public var onOutputDevicesChange: (@Sendable () -> Void)? {
+        get { lock.withLock { outputDevicesChanged } }
+        set { lock.withLock { outputDevicesChanged = newValue } }
+    }
+    public var onTargetDeviceUnavailable: (@Sendable (_ missingUID: String) -> Void)? {
+        get { lock.withLock { targetDeviceUnavailable } }
+        set { lock.withLock { targetDeviceUnavailable = newValue } }
+    }
 
     private let hal: CoreAudioHALBackend
     private let lock = NSLock()
+    private var defaultOutputDeviceChanged: (@Sendable () -> Void)?
+    private var outputDevicesChanged: (@Sendable () -> Void)?
+    private var targetDeviceUnavailable: (@Sendable (String) -> Void)?
     private var savedRatesByDevice: [AudioDeviceID: (original: Double, applied: Double)] = [:]
     private var ownedHogDevices: Set<AudioDeviceID> = []
+    private var activeTargetDeviceID: AudioDeviceID?
+    private var activeTargetUID: String?
     private var defaultDeviceListenerToken: AnyObject?
+    private var deviceListListenerToken: AnyObject?
+    private var targetAliveListener: (deviceID: AudioDeviceID, token: AnyObject)?
 
     internal var managedRateDeviceIDs: Set<AudioDeviceID> {
         lock.lock()
@@ -239,11 +499,17 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
         self.defaultDeviceListenerToken = hal.addDefaultOutputDeviceListener { [weak self] in
             self?.handleDefaultOutputDeviceChanged()
         }
+        self.deviceListListenerToken = hal.addDeviceListListener { [weak self] in
+            self?.handleDeviceListOrAliveChanged()
+        }
     }
 
     deinit {
         if let token = defaultDeviceListenerToken {
             hal.removeDefaultOutputDeviceListener(token)
+        }
+        if let token = deviceListListenerToken {
+            hal.removeDeviceListListener(token)
         }
         restore()
     }
@@ -282,6 +548,72 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
         return nil
     }
 
+    /// Enumerates all alive CoreAudio output devices (excluding input-only or dead devices).
+    public func outputDevices() -> [AudioOutputDeviceInfo] {
+        let defaultID = hal.defaultOutputDeviceID()
+        let ids = hal.allDeviceIDs()
+        var list: [AudioOutputDeviceInfo] = []
+        for id in ids {
+            let channels = hal.outputChannelCount(for: id)
+            guard channels > 0, hal.isDeviceAlive(id) else { continue }
+            guard let uid = hal.deviceUID(for: id), !uid.isEmpty else { continue }
+            let info = AudioOutputDeviceInfo(
+                id: id,
+                uid: uid,
+                name: hal.deviceName(for: id) ?? "音频输出设备",
+                transportType: hal.transportType(for: id),
+                outputChannels: channels,
+                currentSampleRate: hal.nominalSampleRate(for: id) ?? 0,
+                supportedSampleRates: hal.supportedSampleRates(for: id),
+                latencySeconds: hal.outputLatencySeconds(for: id),
+                isDefault: id == defaultID
+            )
+            list.append(info)
+        }
+        return list.sorted { lhs, rhs in
+            if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    /// Queries an alive output device by UID, or falls back to the system default device when `uid` is nil/empty.
+    public func outputDeviceInfo(forUID uid: String?) -> AudioOutputDeviceInfo? {
+        let normalized = (uid?.isEmpty == true) ? nil : uid
+        let defaultID = hal.defaultOutputDeviceID()
+        if let normalized {
+            for id in hal.allDeviceIDs() {
+                guard hal.outputChannelCount(for: id) > 0, hal.isDeviceAlive(id),
+                      hal.deviceUID(for: id) == normalized else { continue }
+                return AudioOutputDeviceInfo(
+                    id: id,
+                    uid: normalized,
+                    name: hal.deviceName(for: id) ?? "音频输出设备",
+                    transportType: hal.transportType(for: id),
+                    outputChannels: hal.outputChannelCount(for: id),
+                    currentSampleRate: hal.nominalSampleRate(for: id) ?? 0,
+                    supportedSampleRates: hal.supportedSampleRates(for: id),
+                    latencySeconds: hal.outputLatencySeconds(for: id),
+                    isDefault: id == defaultID
+                )
+            }
+            return nil
+        }
+        guard let deviceID = defaultID else { return nil }
+        let rawUID = hal.deviceUID(for: deviceID)
+        let fallbackUID = (rawUID?.isEmpty == false) ? rawUID! : "default-\(deviceID)"
+        return AudioOutputDeviceInfo(
+            id: deviceID,
+            uid: fallbackUID,
+            name: hal.deviceName(for: deviceID) ?? "默认音频设备",
+            transportType: hal.transportType(for: deviceID),
+            outputChannels: hal.outputChannelCount(for: deviceID),
+            currentSampleRate: hal.nominalSampleRate(for: deviceID) ?? 0,
+            supportedSampleRates: hal.supportedSampleRates(for: deviceID),
+            latencySeconds: hal.outputLatencySeconds(for: deviceID),
+            isDefault: true
+        )
+    }
+
     /// Queries the current default audio output device, its nominal sample rate, and supported rate ranges.
     public func defaultOutputDeviceInfo() -> (
         id: AudioDeviceID,
@@ -303,30 +635,75 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
         hal.hogOwnerPID(on: deviceID)
     }
 
-    /// Attempts to match the hardware output sample rate to `targetHz` and optionally acquire exclusive hog mode.
+    /// Attempts to match the hardware output sample rate to `targetHz` on `deviceUID` (or system default when nil)
+    /// and optionally acquire exclusive hog mode.
     @discardableResult
-    public func matchSampleRate(_ targetHz: Double, exclusive: Bool = false) -> HiFiOutputStatus {
-        lock.lock()
-        defer { lock.unlock() }
+    public func matchSampleRate(_ targetHz: Double, deviceUID: String? = nil, exclusive: Bool = false) -> HiFiOutputStatus {
+        let normalizedUID = (deviceUID?.isEmpty == true) ? nil : deviceUID
+        var oldAliveListener: (deviceID: AudioDeviceID, token: AnyObject)?
+        var newAliveDeviceID: AudioDeviceID?
 
-        guard let info = defaultOutputDeviceInfo() else {
+        lock.lock()
+
+        let resolvedTarget: (
+            id: AudioDeviceID,
+            uid: String?,
+            name: String,
+            currentRate: Double,
+            supportedRanges: [ClosedRange<Double>],
+            fellBackToDefault: Bool
+        )? = {
+            if let uid = normalizedUID, let matched = resolveAliveDeviceLocked(forUID: uid) {
+                return (matched.id, matched.uid, matched.name, matched.currentSampleRate, matched.supportedSampleRates, false)
+            }
+            if let def = defaultOutputDeviceInfo() {
+                let rawDefUID = hal.deviceUID(for: def.id)
+                let defUID = (rawDefUID?.isEmpty == false) ? rawDefUID! : "default-\(def.id)"
+                return (def.id, defUID, def.name, def.currentRate, def.supportedRanges, normalizedUID != nil)
+            }
+            return nil
+        }()
+
+        guard let info = resolvedTarget else {
+            activeTargetDeviceID = nil
+            activeTargetUID = nil
+            oldAliveListener = targetAliveListener
+            targetAliveListener = nil
+            restoreDevicesLocked(excluding: nil)
+            lock.unlock()
+            if let old = oldAliveListener {
+                hal.removeDeviceAliveListener(old.token, from: old.deviceID)
+            }
             return HiFiOutputStatus(
                 deviceName: "未知设备",
                 sourceRateHz: targetHz,
                 hardwareRateHz: 0,
                 matched: false,
                 exclusive: false,
-                note: "未找到默认音频输出设备"
+                note: "未找到音频输出设备",
+                deviceUID: nil,
+                fellBackToDefault: normalizedUID != nil
             )
         }
 
-        // Attempt to restore any previously managed devices other than the current default
+        activeTargetDeviceID = info.id
+        activeTargetUID = info.fellBackToDefault ? nil : normalizedUID
+        if targetAliveListener?.deviceID != info.id {
+            oldAliveListener = targetAliveListener
+            targetAliveListener = nil
+            newAliveDeviceID = info.id
+        }
+
+        // Attempt to restore any previously managed devices other than the current target
         // without clobbering entries that fail to restore.
         restoreDevicesLocked(excluding: info.id)
 
         var hardwareRate = info.currentRate
         var matched = false
         var notes: [String] = []
+        if info.fellBackToDefault {
+            notes.append("指定音频设备不可用，已回退系统默认")
+        }
 
         if let desiredRate = Self.bestMatchingSampleRate(
             targetHz: targetHz,
@@ -381,32 +758,124 @@ public final class CoreAudioHardwareControl: @unchecked Sendable {
             releaseHogModeLocked(on: info.id)
         }
 
+        lock.unlock()
+
+        if let old = oldAliveListener {
+            hal.removeDeviceAliveListener(old.token, from: old.deviceID)
+        }
+        if let watchID = newAliveDeviceID {
+            if let token = hal.addDeviceAliveListener(for: watchID, handler: { [weak self] in
+                self?.handleDeviceListOrAliveChanged()
+            }) {
+                lock.lock()
+                if activeTargetDeviceID == watchID && targetAliveListener == nil {
+                    targetAliveListener = (watchID, token)
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    hal.removeDeviceAliveListener(token, from: watchID)
+                }
+            }
+        }
+
         return HiFiOutputStatus(
             deviceName: info.name,
             sourceRateHz: targetHz,
             hardwareRateHz: hardwareRate,
             matched: matched,
             exclusive: exclusiveActive,
-            note: notes.joined(separator: "；")
+            note: notes.joined(separator: "；"),
+            deviceUID: info.uid,
+            fellBackToDefault: info.fellBackToDefault
         )
     }
 
     /// Restores the original hardware sample rate and releases hog mode on all managed devices.
     public func restore() {
         lock.lock()
-        defer { lock.unlock() }
+        activeTargetDeviceID = nil
+        activeTargetUID = nil
+        let oldAlive = targetAliveListener
+        targetAliveListener = nil
         restoreDevicesLocked(excluding: nil)
+        lock.unlock()
+        if let oldAlive {
+            hal.removeDeviceAliveListener(oldAlive.token, from: oldAlive.deviceID)
+        }
     }
 
     // MARK: - Private HAL Helpers
 
+    private func resolveAliveDeviceLocked(forUID uid: String) -> AudioOutputDeviceInfo? {
+        let defaultID = hal.defaultOutputDeviceID()
+        for id in hal.allDeviceIDs() {
+            guard hal.outputChannelCount(for: id) > 0, hal.isDeviceAlive(id),
+                  hal.deviceUID(for: id) == uid else { continue }
+            return AudioOutputDeviceInfo(
+                id: id,
+                uid: uid,
+                name: hal.deviceName(for: id) ?? "音频输出设备",
+                transportType: hal.transportType(for: id),
+                outputChannels: hal.outputChannelCount(for: id),
+                currentSampleRate: hal.nominalSampleRate(for: id) ?? 0,
+                supportedSampleRates: hal.supportedSampleRates(for: id),
+                latencySeconds: hal.outputLatencySeconds(for: id),
+                isDefault: id == defaultID
+            )
+        }
+        return nil
+    }
+
     private func handleDefaultOutputDeviceChanged() {
         lock.lock()
         let currentDefault = hal.defaultOutputDeviceID()
-        restoreDevicesLocked(excluding: currentDefault)
-        let cb = onDefaultOutputDeviceChange
+        var excludedID = currentDefault
+        if let targetUID = activeTargetUID, let lockedTarget = resolveAliveDeviceLocked(forUID: targetUID) {
+            // An explicit non-default UID is locked and still alive: do not release its lease when system default changes.
+            activeTargetDeviceID = lockedTarget.id
+            excludedID = lockedTarget.id
+        }
+        restoreDevicesLocked(excluding: excludedID)
+        let defaultCb = defaultOutputDeviceChanged
+        let listCb = outputDevicesChanged
         lock.unlock()
-        cb?()
+        defaultCb?()
+        listCb?()
+    }
+
+    private func handleDeviceListOrAliveChanged() {
+        var missingUID: String?
+        var deadAliveListener: (deviceID: AudioDeviceID, token: AnyObject)?
+
+        lock.lock()
+        let liveIDs = Set(hal.allDeviceIDs().filter { hal.outputChannelCount(for: $0) > 0 && hal.isDeviceAlive($0) })
+        // Drop leases for devices that have physically disappeared so stale dead IDs never accumulate.
+        for devID in ownedHogDevices where !liveIDs.contains(devID) {
+            ownedHogDevices.remove(devID)
+        }
+        for devID in Array(savedRatesByDevice.keys) where !liveIDs.contains(devID) {
+            savedRatesByDevice.removeValue(forKey: devID)
+        }
+        if let targetID = activeTargetDeviceID, !liveIDs.contains(targetID) {
+            if let uid = activeTargetUID {
+                missingUID = uid
+            }
+            activeTargetDeviceID = nil
+            activeTargetUID = nil
+            deadAliveListener = targetAliveListener
+            targetAliveListener = nil
+        }
+        let listCb = outputDevicesChanged
+        let unavailCb = targetDeviceUnavailable
+        lock.unlock()
+
+        if let deadAliveListener {
+            hal.removeDeviceAliveListener(deadAliveListener.token, from: deadAliveListener.deviceID)
+        }
+        if let missingUID {
+            unavailCb?(missingUID)
+        }
+        listCb?()
     }
 
     private func restoreDevicesLocked(excluding excludedID: AudioDeviceID?) {

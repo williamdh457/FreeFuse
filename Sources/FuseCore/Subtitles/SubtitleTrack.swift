@@ -6,6 +6,32 @@ public enum SubtitleSource: Equatable, Sendable {
     case external(String)
 }
 
+public enum SubtitleTextEncoding: String, CaseIterable, Sendable {
+    case auto = "自动"
+    case utf8 = "UTF-8"
+    case utf16 = "UTF-16"
+    case gb18030 = "GB18030"
+    case big5 = "Big5"
+    case shiftJIS = "Shift_JIS"
+    case eucKR = "EUC-KR"
+    case windows1252 = "Windows-1252"
+
+    var foundationEncoding: String.Encoding {
+        func mapped(_ value: CFStringEncodings) -> String.Encoding {
+            String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(value.rawValue)))
+        }
+        switch self {
+        case .auto, .utf8: return .utf8
+        case .utf16: return .utf16
+        case .gb18030: return mapped(.GB_18030_2000)
+        case .big5: return mapped(.big5_HKSCS_1999)
+        case .shiftJIS: return mapped(.shiftJIS)
+        case .eucKR: return mapped(.EUC_KR)
+        case .windows1252: return .windowsCP1252
+        }
+    }
+}
+
 /// Owns one active subtitle track: decodes packets (embedded) or whole files (external) into libass / bitmaps.
 public final class SubtitleTrack: @unchecked Sendable {
     public let source: SubtitleSource
@@ -38,6 +64,7 @@ public final class SubtitleTrack: @unchecked Sendable {
         let fs = demuxer.ctx!.pointee.start_time
         startTime = fs == AV_NOPTS ? 0 : Double(fs) / Double(AV_TIME_BASE)
         loadAttachments(demuxer)
+        loadFonts(near: [demuxer.url])
         try openCodec(par: st.pointee.codecpar)
         input = demuxer.queue(for: streamIndex)
         running = true
@@ -46,7 +73,7 @@ public final class SubtitleTrack: @unchecked Sendable {
     }
 
     /// External subtitle file (srt/ass/ssa/vtt/sub/smi...), charset auto-detected.
-    public init(externalURL: String) throws {
+    public init(externalURL: String, encoding: SubtitleTextEncoding = .auto, videoURL: String? = nil) throws {
         source = .external(externalURL)
         let path = externalURL.hasPrefix("file:") ? URL(string: externalURL)?.path : externalURL
         let resolved: String
@@ -61,8 +88,11 @@ public final class SubtitleTrack: @unchecked Sendable {
         }
         // Text subtitles are converted to UTF-8 up front: FFmpeg's per-event recoding cannot handle UTF-16 (the SRT
         // reader splits lines on bytes) and its charset option needs a correct guess anyway.
-        let isBinary = ["sub", "idx", "sup"].contains(URL(fileURLWithPath: resolved).pathExtension.lowercased())
-        let transcoded = isBinary ? nil : SubtitleTrack.transcodeToUTF8(path: resolved)
+        let isBinary = ["idx", "sup"].contains(URL(fileURLWithPath: resolved).pathExtension.lowercased())
+        if isBinary && encoding != .auto {
+            throw FFError(code: -1, context: "位图字幕不支持字符编码")
+        }
+        let transcoded = isBinary ? nil : try Self.transcodeToUTF8(path: resolved, encoding: encoding)
         defer { if let transcoded { try? FileManager.default.removeItem(at: transcoded) } }
         let openPath = transcoded?.path ?? resolved
         var opts = OpenOptions(); opts.probeSize = 5_000_000
@@ -72,6 +102,7 @@ public final class SubtitleTrack: @unchecked Sendable {
         timeBase = st.pointee.time_base
         // VobSub / PGS are binary; charset probing is only meaningful for text files.
         let charset = isBinary || transcoded != nil ? nil : SubtitleTrack.detectCharset(path: resolved)
+        loadFonts(near: [externalURL, videoURL].compactMap { $0 })
         try openCodec(par: st.pointee.codecpar, charset: charset)
         let pkt = av_packet_alloc()!
         defer { var p: UnsafeMutablePointer<AVPacket>? = pkt; av_packet_free(&p) }
@@ -115,6 +146,47 @@ public final class SubtitleTrack: @unchecked Sendable {
             guard mime.contains("font") || mime.contains("truetype") || mime.contains("opentype") || lower.hasSuffix(".ttf") || lower.hasSuffix(".otf") || lower.hasSuffix(".ttc") else { continue }
             ass.addFont(name: name, data: Data(bytes: ext, count: Int(par.extradata_size)))
         }
+    }
+
+    private func loadFonts(near paths: [String]) {
+        for url in Self.sidecarFonts(near: paths) {
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+            ass.addFont(name: url.lastPathComponent, data: data)
+        }
+    }
+
+    static func sidecarFonts(near paths: [String]) -> [URL] {
+        let manager = FileManager.default
+        let directoryKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let fontKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let fontExtensions: Set<String> = ["ttf", "otf", "ttc", "otc"]
+        var seen = Set<URL>()
+        var remaining = 48 << 20
+        var result: [URL] = []
+        for path in paths {
+            let url: URL
+            if path.hasPrefix("/") { url = URL(fileURLWithPath: path) }
+            else if let parsed = URL(string: path), parsed.isFileURL { url = parsed }
+            else { continue }
+            let neighbor = url.deletingLastPathComponent()
+            guard let directories = try? manager.contentsOfDirectory(at: neighbor, includingPropertiesForKeys: Array(directoryKeys),
+                                                                        options: .skipsHiddenFiles) else { continue }
+            for directory in directories.sorted(by: { $0.path < $1.path }) where directory.lastPathComponent.lowercased() == "fonts" {
+                guard let attributes = try? directory.resourceValues(forKeys: directoryKeys),
+                      attributes.isDirectory == true, attributes.isSymbolicLink != true,
+                      seen.insert(directory.resolvingSymlinksInPath()).inserted,
+                      let fonts = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(fontKeys),
+                                                                   options: .skipsHiddenFiles) else { continue }
+                for font in fonts.sorted(by: { $0.path < $1.path }) where fontExtensions.contains(font.pathExtension.lowercased()) {
+                    guard result.count < 64, let attributes = try? font.resourceValues(forKeys: fontKeys),
+                          attributes.isRegularFile == true, attributes.isSymbolicLink != true,
+                          let size = attributes.fileSize, size > 0, size <= min(remaining, 12 << 20) else { continue }
+                    remaining -= size
+                    result.append(font)
+                }
+            }
+        }
+        return result
     }
 
     private func openCodec(par: UnsafeMutablePointer<AVCodecParameters>, charset: String? = nil) throws {
@@ -218,17 +290,38 @@ public final class SubtitleTrack: @unchecked Sendable {
 
     /// Decodes a text subtitle in any common encoding and writes a UTF-8 copy to a private temp file.
     /// Returns nil when the file already is UTF-8 (or cannot be read), so the original is used as-is.
-    static func transcodeToUTF8(path: String) -> URL? {
+    static func transcodeToUTF8(path: String, encoding: SubtitleTextEncoding = .auto) throws -> URL? {
         let localPath = path.hasPrefix("file:") ? URL(string: path)?.path : path
-        guard let localPath, let data = try? Data(contentsOf: URL(fileURLWithPath: localPath), options: .mappedIfSafe),
-              !data.isEmpty, data.count <= 32 << 20 else { return nil }
-        guard let text = decodeText(data) else { return nil }
+        let input = localPath.map { URL(fileURLWithPath: $0) }
+        guard let input, let size = try? input.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0, size <= 32 << 20,
+              let data = try? Data(contentsOf: input, options: .mappedIfSafe), data.count <= 32 << 20 else {
+            if encoding == .auto { return nil }
+            throw FFError(code: -1, context: "无法读取外部字幕或文件过大")
+        }
+        let text: String
+        if encoding == .auto {
+            guard let decoded = decodeText(data) else { return nil }
+            text = decoded
+        } else {
+            text = try decodeText(data, encoding: encoding)
+        }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FreeFuseSubtitles", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let ext = URL(fileURLWithPath: localPath).pathExtension
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let ext = input.pathExtension
         let out = dir.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext.isEmpty ? "srt" : ext)
-        guard (try? Data(text.utf8).write(to: out, options: .atomic)) != nil else { return nil }
+        try Data(text.utf8).write(to: out, options: .atomic)
         return out
+    }
+
+    public static func decodeText(_ data: Data, encoding: SubtitleTextEncoding) throws -> String {
+        let result = encoding == .auto
+            ? (decodeText(data) ?? String(data: data, encoding: .utf8))
+            : String(data: data, encoding: encoding.foundationEncoding)
+        guard let result, !result.contains("\u{FFFD}"), !result.contains("\0") else {
+            throw FFError(code: -1, context: "字幕无法按 \(encoding.rawValue) 解码")
+        }
+        return result
     }
 
     static let commonHangul = Set("이다의는에하고가을지서기로사니자리도어대한요나해수게시구들인보주정일우제라상전부있아되면러르그여오원장비만세국마무성경소공모와거유동문식적신중연습실학생계조위번째막입안녕테스트두것내저말없네을를은요까죠데까지했어서는다고".map { $0 })

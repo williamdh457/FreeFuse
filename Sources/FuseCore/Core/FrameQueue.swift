@@ -25,6 +25,17 @@ public final class FrameQueue<T>: @unchecked Sendable {
 
     public var count: Int { cond.lock(); defer { cond.unlock() }; return items.count }
 
+    /// A seek must ignore the complete snapshot of a previous serial, including a queued EOF.
+    func preroll(minimumSerial: Int) -> (frame: T?, count: Int, eof: Bool) {
+        cond.lock(); defer { cond.unlock() }
+        guard _serial >= minimumSerial else { return (nil, 0, false) }
+        switch items.first?.0 {
+        case .frame(let frame): return (frame, items.count, false)
+        case .eof: return (nil, 0, true)
+        case nil: return (nil, 0, _eofReached)
+        }
+    }
+
     /// Blocks while full. Returns false if the frame was discarded (abort / _serial changed).
     @discardableResult
     public func put(_ f: T, serial s: Int) -> Bool {

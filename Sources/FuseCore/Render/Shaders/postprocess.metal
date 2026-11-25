@@ -18,6 +18,47 @@ struct PostUniforms {
     float _pad2;
 };
 
+struct ColorLUTUniforms {
+    float3x3 toSRGB;
+    float3x3 fromSRGB;
+    float4 domainMinimum;
+    float4 domainMaximum;
+    float4 control;
+};
+
+static inline float3 cubeSRGBDecode(float3 value) {
+    float3 v = abs(value);
+    return sign(value) * select(v / 12.92, pow((v + 0.055) / 1.055, float3(2.4)), v > 0.04045);
+}
+
+static inline float3 cubeSRGBEncode(float3 value) {
+    float3 v = abs(value);
+    return sign(value) * select(v * 12.92, 1.055 * pow(v, float3(1.0 / 2.4)) - 0.055, v > 0.0031308);
+}
+
+// Display-referred SDR grading in sRGB code values, after color management and before overlays.
+// Apply the LUT's delta within its input domain so identity leaves wide gamut excursions intact.
+fragment float4 colorCubeFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    texture3d<float> cube [[texture(1)]],
+    sampler sourceSampler [[sampler(0)]],
+    constant ColorLUTUniforms &u [[buffer(1)]]
+) {
+    constexpr sampler tableSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 pixel = source.sample(sourceSampler, in.uv);
+    bool inLinear = u.control.z > 0.5;
+    float3 linear = inLinear ? pixel.rgb : cubeSRGBDecode(pixel.rgb);
+    float3 code = cubeSRGBEncode(u.toSRGB * linear);
+    float3 minimum = u.domainMinimum.xyz, maximum = u.domainMaximum.xyz;
+    float3 inDomain = clamp(code, minimum, maximum);
+    float3 coordinates = (inDomain - minimum) / (maximum - minimum);
+    coordinates = (coordinates * (u.control.x - 1.0) + 0.5) / u.control.x;
+    float3 grade = cube.sample(tableSampler, coordinates).rgb;
+    float3 graded = u.fromSRGB * cubeSRGBDecode(code + (grade - inDomain) * u.control.y);
+    return float4(inLinear ? graded : cubeSRGBEncode(graded), pixel.a);
+}
+
 vertex VSOut postQuadVertex(uint vid [[vertex_id]], constant float4 &rect [[buffer(0)]]) {
     // rect = (x0, y0, x1, y1) in NDC
     float2 p[4] = {
@@ -275,6 +316,52 @@ fragment float4 casFragment(
     // Anti-overshoot clamp to neighborhood bounds
     result = clamp(result, max(mnRGB, float3(0.0)), max(mxRGB, float3(0.0)));
     return float4(result, 1.0);
+}
+
+// Edge-preserving lightweight 3x3 bilateral spatial denoise in perceptual domain.
+fragment float4 denoiseFragment(
+    VSOut in [[stage_in]],
+    texture2d<float> tex [[texture(0)]],
+    sampler samp [[sampler(0)]],
+    constant PostUniforms &u [[buffer(0)]]
+) {
+    float2 dims = float2(tex.get_width(), tex.get_height());
+    float2 px = 1.0 / max(dims, float2(1.0));
+    float3 center = tex.sample(samp, in.uv).rgb;
+    float s = clamp(u.strength, 0.0, 1.0);
+    if (s <= 0.001) {
+        return float4(center, 1.0);
+    }
+
+    float3 centerP = toPerceptualRGB(center, u.lumaScale, u.isLinear);
+    float centerLuma = computePerceptualLuma(center, u);
+    float sigmaR = mix(0.025, 0.09, s);
+    float invTwoSigmaR2 = 0.5 / (sigmaR * sigmaR);
+
+    float3 sum = center;
+    float wSum = 1.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float2 uv = clamp(in.uv + float2(float(dx), float(dy)) * px, float2(0.0), float2(1.0));
+            float3 sampleRGB = tex.sample(samp, uv).rgb;
+            float3 sampleP = toPerceptualRGB(sampleRGB, u.lumaScale, u.isLinear);
+            float sampleLuma = computePerceptualLuma(sampleRGB, u);
+            float lumaDiff = sampleLuma - centerLuma;
+            float3 cDiff = sampleP - centerP;
+            float rangeDist2 = lumaDiff * lumaDiff + 0.35 * dot(cDiff, cDiff);
+            float spatialW = (dx == 0 || dy == 0) ? 0.5 : 0.25;
+            float rangeW = exp(-rangeDist2 * invTwoSigmaR2);
+            float w = spatialW * rangeW;
+            sum += sampleRGB * w;
+            wSum += w;
+        }
+    }
+
+    float3 filtered = sum / max(wSum, 1e-5);
+    float blend = mix(0.45, 0.90, s);
+    return float4(mix(center, filtered, blend), 1.0);
 }
 
 fragment float4 postBlitFragment(

@@ -13,6 +13,9 @@ public struct SubtitleStyle: Equatable, Sendable, Codable {
     public var background: Background = .none
     public var verticalPosition: Double = 100    // 100 = default bottom, lower = higher on screen
     public var topAligned = false                // top-center alignment (for secondary bilingual subtitle)
+    public var bitmapVerticalOffset: Double = 0   // fraction of video height, positive moves up
+    public var bitmapScale: Double = 1
+    public var forcedBitmapsOnly = false
     public var overrideASS = false               // apply style to ASS/SSA tracks too
     public var hdrBrightness: Double = 0.8       // relative to SDR reference white
     public init() {}
@@ -29,6 +32,9 @@ public struct SubtitleStyle: Equatable, Sendable, Codable {
         background = try c.decodeIfPresent(Background.self, forKey: .background) ?? .none
         verticalPosition = try c.decodeIfPresent(Double.self, forKey: .verticalPosition) ?? 100
         topAligned = try c.decodeIfPresent(Bool.self, forKey: .topAligned) ?? false
+        bitmapVerticalOffset = try c.decodeIfPresent(Double.self, forKey: .bitmapVerticalOffset) ?? 0
+        bitmapScale = try c.decodeIfPresent(Double.self, forKey: .bitmapScale) ?? 1
+        forcedBitmapsOnly = try c.decodeIfPresent(Bool.self, forKey: .forcedBitmapsOnly) ?? false
         overrideASS = try c.decodeIfPresent(Bool.self, forKey: .overrideASS) ?? false
         hdrBrightness = try c.decodeIfPresent(Double.self, forKey: .hdrBrightness) ?? 0.8
     }

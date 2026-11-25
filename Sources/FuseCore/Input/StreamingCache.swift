@@ -9,13 +9,55 @@ public struct StreamingCacheConfiguration: Codable, Sendable, Equatable {
     public var memoryMB: Int
     public var diskMB: Int
     public var directory: URL?
-    public init(mode: Mode = .automatic, memoryMB: Int = 64, diskMB: Int = 512, directory: URL? = nil) {
-        self.mode = mode; self.memoryMB = memoryMB; self.diskMB = diskMB; self.directory = directory
+    public var prefetchConcurrency: Int
+    public var recoveryMaxRetries: Int
+    public var recoveryTimeout: TimeInterval
+    public var recoveryInitialBackoff: TimeInterval
+    public var recoveryMaxBackoff: TimeInterval
+
+    public init(
+        mode: Mode = .automatic,
+        memoryMB: Int = 64,
+        diskMB: Int = 512,
+        directory: URL? = nil,
+        prefetchConcurrency: Int = 4,
+        recoveryMaxRetries: Int = 8,
+        recoveryTimeout: TimeInterval = 15.0,
+        recoveryInitialBackoff: TimeInterval = 0.25,
+        recoveryMaxBackoff: TimeInterval = 4.0
+    ) {
+        self.mode = mode
+        self.memoryMB = memoryMB
+        self.diskMB = diskMB
+        self.directory = directory
+        self.prefetchConcurrency = min(8, max(1, prefetchConcurrency))
+        self.recoveryMaxRetries = max(0, recoveryMaxRetries)
+        self.recoveryTimeout = max(0, recoveryTimeout)
+        self.recoveryInitialBackoff = max(0, recoveryInitialBackoff)
+        self.recoveryMaxBackoff = max(self.recoveryInitialBackoff, recoveryMaxBackoff)
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, memoryMB, diskMB, directory, prefetchConcurrency, recoveryMaxRetries, recoveryTimeout, recoveryInitialBackoff, recoveryMaxBackoff
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .automatic
+        memoryMB = try c.decodeIfPresent(Int.self, forKey: .memoryMB) ?? 64
+        diskMB = try c.decodeIfPresent(Int.self, forKey: .diskMB) ?? 512
+        directory = try c.decodeIfPresent(URL.self, forKey: .directory)
+        prefetchConcurrency = min(8, max(1, try c.decodeIfPresent(Int.self, forKey: .prefetchConcurrency) ?? 4))
+        recoveryMaxRetries = max(0, try c.decodeIfPresent(Int.self, forKey: .recoveryMaxRetries) ?? 8)
+        recoveryTimeout = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .recoveryTimeout) ?? 15.0)
+        recoveryInitialBackoff = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .recoveryInitialBackoff) ?? 0.25)
+        recoveryMaxBackoff = max(recoveryInitialBackoff, try c.decodeIfPresent(TimeInterval.self, forKey: .recoveryMaxBackoff) ?? 4.0)
+    }
+
     public static let automatic = Self()
     public static let limited = Self(mode: .limited, diskMB: 128)
     public static let memoryOnly = Self(mode: .memoryOnly)
-    public static let legacy = Self(mode: .legacy)
+    public static let legacy = Self(mode: .legacy, prefetchConcurrency: 1)
 }
 
 public struct StreamingCacheSnapshot: Sendable {
@@ -34,11 +76,14 @@ public struct StreamingCacheSnapshot: Sendable {
 }
 
 /// One session directory, protected from stale-session cleanup with a process lock.
-/// Caller serializes all access. Filenames contain chunk numbers only, never URLs or credentials.
-final class StreamingDiskCache {
+/// Thread-safe via internal lock; file I/O executes outside the lock with atomic rename.
+/// Filenames contain chunk numbers only, never URLs or credentials.
+final class StreamingDiskCache: @unchecked Sendable {
     let directory: URL
     private(set) var limit: Int64
-    private(set) var bytes: Int64 = 0
+    private let lock = NSLock()
+    private var storedBytes: Int64 = 0
+    var bytes: Int64 { lock.lock(); defer { lock.unlock() }; return storedBytes }
     private var entries: [Int64: Int] = [:]
     private var access: [Int64: UInt64] = [:]
     private var tick: UInt64 = 0
@@ -52,6 +97,7 @@ final class StreamingDiskCache {
             .appendingPathComponent("FreeFuse/Streaming", isDirectory: true)
         directory = base.appendingPathComponent("session-\(UUID().uuidString)", isDirectory: true)
         self.limit = limit
+        var staging: URL?
         do {
             try fm.createDirectory(at: base, withIntermediateDirectories: true)
             if let free = (try? fm.attributesOfFileSystem(forPath: base.path)[.systemFreeSize]) as? NSNumber {
@@ -60,44 +106,111 @@ final class StreamingDiskCache {
             }
             guard self.limit > 0 else { return nil }
             Self.removeAbandoned(in: base)
-            try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            // Create & flock `.lease` inside a non-`session-*` staging dir before atomically publishing `session-*`,
+            // so CacheGovernance never observes an unlocked `session-*` directory.
+            let stageDir = base.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: stageDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            staging = stageDir
             var resource = URLResourceValues(); resource.isExcludedFromBackup = true
-            var mutableDirectory = directory; try mutableDirectory.setResourceValues(resource)
-            lease = open(directory.appendingPathComponent(".lease").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-            guard lease >= 0, flock(lease, LOCK_EX | LOCK_NB) == 0 else { close(); return nil }
-        } catch { close(); return nil }
+            var mutableStage = stageDir; try mutableStage.setResourceValues(resource)
+            lease = open(stageDir.appendingPathComponent(".lease").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+            guard lease >= 0, flock(lease, LOCK_EX | LOCK_NB) == 0 else {
+                close()
+                try? fm.removeItem(at: stageDir)
+                return nil
+            }
+            guard Darwin.rename(stageDir.path, directory.path) == 0 else {
+                close()
+                try? fm.removeItem(at: stageDir)
+                return nil
+            }
+            staging = nil
+        } catch {
+            close()
+            if let staging { try? fm.removeItem(at: staging) }
+            return nil
+        }
     }
     deinit { close() }
-    func contains(_ index: Int64) -> Bool { entries[index] != nil }
-    func length(_ index: Int64) -> Int? { entries[index] }
+    func contains(_ index: Int64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !closed && entries[index] != nil
+    }
+    func length(_ index: Int64) -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        return closed ? nil : entries[index]
+    }
     func read(_ index: Int64) -> Data? {
-        guard let expected = entries[index] else { return nil }
-        guard let data = try? Data(contentsOf: file(index)), data.count == expected else { remove(index); return nil }
+        lock.lock()
+        guard !closed, let expected = entries[index] else { lock.unlock(); return nil }
+        let target = file(index)
+        lock.unlock()
+
+        let data = try? Data(contentsOf: target)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed, entries[index] == expected else { return nil }
+        guard let data, data.count == expected else {
+            removeLocked(index)
+            return nil
+        }
         tick &+= 1; access[index] = tick
         return data
     }
     func store(_ data: Data, at index: Int64, protecting current: Int64) throws {
-        guard !closed, Int64(data.count) <= limit else { return }
-        // Evict before allocating the next file so the configured disk bound is never exceeded.
-        if entries[index] != nil { remove(index) }
-        while bytes + Int64(data.count) > limit {
-            guard let victim = entries.keys.filter({ $0 != current }).min(by: { access[$0, default: 0] < access[$1, default: 0] }) else { return }
-            remove(victim)
+        lock.lock()
+        let isClosed = closed
+        let maxLimit = limit
+        let dir = directory
+        lock.unlock()
+        guard !isClosed, Int64(data.count) <= maxLimit else { return }
+
+        let tempFile = dir.appendingPathComponent("\(index).\(UUID().uuidString).tmp")
+        try data.write(to: tempFile, options: [])
+        _ = chmod(tempFile.path, 0o600)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else {
+            try? FileManager.default.removeItem(at: tempFile)
+            return
         }
-        try data.write(to: file(index), options: [.atomic])
-        _ = chmod(file(index).path, 0o600)
-        entries[index] = data.count; bytes += Int64(data.count); tick &+= 1; access[index] = tick
+        // Evict before moving the temp file into place so the configured disk bound is never exceeded.
+        if entries[index] != nil { removeLocked(index) }
+        while storedBytes + Int64(data.count) > limit {
+            guard let victim = entries.keys.filter({ $0 != current && $0 != index }).min(by: { access[$0, default: 0] < access[$1, default: 0] }) else {
+                try? FileManager.default.removeItem(at: tempFile)
+                return
+            }
+            removeLocked(victim)
+        }
+        let destination = file(index)
+        if Darwin.rename(tempFile.path, destination.path) != 0 {
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            try? FileManager.default.removeItem(at: tempFile)
+            throw err
+        }
+        entries[index] = data.count; storedBytes += Int64(data.count); tick &+= 1; access[index] = tick
     }
     func close() {
-        guard !closed else { return }; closed = true
-        try? FileManager.default.removeItem(at: directory)
-        if lease >= 0 { _ = flock(lease, LOCK_UN); Darwin.close(lease); lease = -1 }
-        entries.removeAll(); access.removeAll(); bytes = 0
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        let dir = directory
+        let fd = lease
+        lease = -1
+        entries.removeAll(); access.removeAll(); storedBytes = 0
+        lock.unlock()
+
+        try? FileManager.default.removeItem(at: dir)
+        if fd >= 0 { _ = flock(fd, LOCK_UN); Darwin.close(fd) }
     }
     private func file(_ index: Int64) -> URL { directory.appendingPathComponent("\(index).chunk") }
-    private func remove(_ index: Int64) {
-        if let count = entries.removeValue(forKey: index) { bytes -= Int64(count) }
-        access[index] = nil; try? FileManager.default.removeItem(at: file(index))
+    private func removeLocked(_ index: Int64) {
+        if let count = entries.removeValue(forKey: index) { storedBytes -= Int64(count) }
+        access[index] = nil
+        try? FileManager.default.removeItem(at: file(index))
     }
     private static func removeAbandoned(in root: URL) {
         let fm = FileManager.default

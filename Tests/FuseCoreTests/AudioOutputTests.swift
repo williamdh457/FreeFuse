@@ -52,6 +52,42 @@ final class AudioOutputTests: XCTestCase {
         let descriptions = UnsafeRawPointer(layout).advanced(by: offset).assumingMemoryBound(to: AudioChannelDescription.self)
         XCTAssertEqual((0..<8).map { descriptions[$0].mChannelLabel }, labels)
     }
+
+    func testAudioOutputDiagnosticsEncodesAndDecodesOutputDeviceUID() throws {
+        var diag = AudioOutputDiagnostics()
+        XCTAssertNil(diag.outputDeviceUID)
+        diag.outputDeviceUID = "AppleUSBAudioEngine:TestDAC:1234"
+        let data = try JSONEncoder().encode(diag)
+        let decoded = try JSONDecoder().decode(AudioOutputDiagnostics.self, from: data)
+        XCTAssertEqual(decoded.outputDeviceUID, "AppleUSBAudioEngine:TestDAC:1234")
+    }
+
+    // MARK: - Real AudioOutput / PlayerEngine Session Tests (touch CoreAudio/AVFoundation; defer when audio hardware tests are disabled)
+
+    func testOutputDeviceUIDPersistsAcrossFlushAndClearInput() {
+        let out = AudioOutput(clock: MasterClock())
+        out.volume = 0
+        out.outputDeviceUID = "Mock-USB-DAC-UID"
+        XCTAssertEqual(out.outputDeviceUID, "Mock-USB-DAC-UID")
+        XCTAssertEqual(out.renderer.audioOutputDeviceUniqueID, "Mock-USB-DAC-UID")
+        XCTAssertEqual(out.diagnostics.outputDeviceUID, "Mock-USB-DAC-UID")
+
+        out.flush(serial: 1)
+        XCTAssertEqual(out.outputDeviceUID, "Mock-USB-DAC-UID")
+        XCTAssertEqual(out.diagnostics.outputDeviceUID, "Mock-USB-DAC-UID")
+
+        let q = FrameQueue<AudioFrame>(capacity: 4)
+        out.attach(q)
+        out.detach()
+        XCTAssertEqual(out.outputDeviceUID, "Mock-USB-DAC-UID")
+        XCTAssertEqual(out.renderer.audioOutputDeviceUniqueID, "Mock-USB-DAC-UID")
+        XCTAssertEqual(out.diagnostics.outputDeviceUID, "Mock-USB-DAC-UID")
+
+        out.outputDeviceUID = ""
+        XCTAssertNil(out.outputDeviceUID)
+        XCTAssertNil(out.renderer.audioOutputDeviceUniqueID)
+        XCTAssertNil(out.diagnostics.outputDeviceUID)
+    }
     func testEmptyDecoderQueueWakesOnNewData() {
         let out = AudioOutput(clock: MasterClock()); out.volume = 0
         let q = FrameQueue<AudioFrame>(capacity: 4); out.attach(q)

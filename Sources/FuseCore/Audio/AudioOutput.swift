@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import CoreMedia
 import Foundation
 
@@ -24,6 +25,9 @@ public struct AudioOutputDiagnostics: Sendable, Codable {
     public var hasSufficientMediaData = false
     public var error: String?
     public var recoveryPending = false
+    public var outputDeviceUID: String?
+    public var spatialAudioMode: String = SpatialAudioMode.automatic.rawValue
+    public var spatialAudioRoute: String = "inactive"
 }
 
 public struct AudioOutputRecovery: Sendable {
@@ -33,12 +37,13 @@ public struct AudioOutputRecovery: Sendable {
 
 /// All renderer mutations and feed callbacks share one queue. No callback synchronously enters the engine.
 public final class AudioOutput: @unchecked Sendable {
-    public let renderer = AVSampleBufferAudioRenderer()
+    public private(set) var renderer = AVSampleBufferAudioRenderer()
     private let clock: MasterClock
     private let feedQueue = DispatchQueue(label: "fusecore.audio.feed", qos: .userInteractive)
     private let feedKey = DispatchSpecificKey<Bool>()
     private var source: FrameQueue<AudioFrame>?
     private var sbSource: FrameQueue<CMSampleBuffer>?
+    private var hdmi: HDMITrueHDRing?
     private var builder = AudioSampleBufferBuilder()
     private var batcher = PCMFrameBatcher()
     private var serial = 0
@@ -50,6 +55,11 @@ public final class AudioOutput: @unchecked Sendable {
     private var storedFailure: Error?
     private var recoveryPending = false
     private var storedDelay: Double = 0
+    private var storedOutputDeviceUID: String?
+    private var storedSpatialAudioMode: SpatialAudioMode = .automatic
+    private var storedHeadphoneSurround: HeadphoneSurroundMode = .off
+    private var cachedSpatialCapabilities: SpatialAudioDeviceCapabilities?
+    private var spatialRouteKey = ""
     private var tap: (@Sendable (AudioFrame) -> Void)?
     private var recovery: ((AudioOutputRecovery) -> Void)?
     private var deviceChange: (() -> Void)?
@@ -62,10 +72,50 @@ public final class AudioOutput: @unchecked Sendable {
     }
 
     public var failure: Error? { sync {
-        storedFailure ?? (renderer.status == .failed ? (renderer.error ?? FFError(code: -1, context: "audio renderer failed")) : nil)
+        if let hdmi {
+            return hdmi.invalid ? FFError(code: -1, context: "Exclusive HDMI MAT route changed or failed") : nil
+        }
+        return storedFailure ?? (renderer.status == .failed ? (renderer.error ?? FFError(code: -1, context: "audio renderer failed")) : nil)
     } }
     public var onOutputDeviceChange: (() -> Void)? { get { sync { deviceChange } } set { sync { deviceChange = newValue } } }
     public var onRecoveryRequest: ((AudioOutputRecovery) -> Void)? { get { sync { recovery } } set { sync { recovery = newValue } } }
+    public var outputDeviceUID: String? {
+        get { sync { storedOutputDeviceUID } }
+        set {
+            let normalized = newValue?.isEmpty == true ? nil : newValue
+            sync {
+                guard storedOutputDeviceUID != normalized else { return }
+                storedOutputDeviceUID = normalized
+                if let normalized {
+                    renderer.audioOutputDeviceUniqueID = normalized
+                } else if renderer.audioOutputDeviceUniqueID != nil {
+                    replaceRendererForDefaultDeviceLocked()
+                }
+                routeMonitor?.setTargetDeviceUID(normalized)
+                applySpatializationLocked()
+            }
+        }
+    }
+    public var spatialAudioMode: SpatialAudioMode {
+        get { sync { storedSpatialAudioMode } }
+        set {
+            sync {
+                guard storedSpatialAudioMode != newValue else { return }
+                storedSpatialAudioMode = newValue
+                applySpatializationLocked()
+            }
+        }
+    }
+    public var headphoneSurroundMode: HeadphoneSurroundMode {
+        get { sync { storedHeadphoneSurround } }
+        set {
+            sync {
+                guard storedHeadphoneSurround != newValue else { return }
+                storedHeadphoneSurround = newValue
+                applySpatializationLocked()
+            }
+        }
+    }
     /// Receives PCM exactly as submitted, before the system applies volume/downmix/spatialization.
     public var pcmTap: (@Sendable (AudioFrame) -> Void)? { get { sync { tap } } set { sync { tap = newValue } } }
     public var delay: Double { get { sync { storedDelay } } set { sync { if newValue.isFinite { storedDelay = min(3600, max(-3600, newValue)) } } } }
@@ -73,17 +123,68 @@ public final class AudioOutput: @unchecked Sendable {
         get { sync { renderer.audioTimePitchAlgorithm == .timeDomain } }
         set { sync { renderer.audioTimePitchAlgorithm = newValue ? .timeDomain : .varispeed } }
     }
-    public var volume: Float { get { sync { renderer.volume } } set { sync { renderer.volume = newValue.isFinite ? min(1, max(0, newValue)) : 1 } } }
-    public var muted: Bool { get { sync { renderer.isMuted } } set { sync { renderer.isMuted = newValue } } }
-    public var enqueuedUntil: Double { sync { stats.enqueuedUntil } }
-    public var reachedEOF: Bool { sync { reachedEnd } }
+    static var isSilentTestEnvironment: Bool {
+        ProcessInfo.processInfo.environment["FC_SILENT_TEST"] == "1"
+    }
+
+    private func applySilentGateIfNeeded() {
+        if Self.isSilentTestEnvironment {
+            renderer.isMuted = true
+            renderer.volume = 0
+        }
+    }
+
+    public var volume: Float {
+        get { sync { renderer.volume } }
+        set {
+            sync {
+                if Self.isSilentTestEnvironment {
+                    renderer.isMuted = true
+                    renderer.volume = 0
+                } else {
+                    renderer.volume = newValue.isFinite ? min(1, max(0, newValue)) : 1
+                }
+            }
+        }
+    }
+    public var muted: Bool {
+        get { sync { renderer.isMuted } }
+        set {
+            sync {
+                if Self.isSilentTestEnvironment {
+                    renderer.isMuted = true
+                    renderer.volume = 0
+                } else {
+                    renderer.isMuted = newValue
+                }
+            }
+        }
+    }
+    public var enqueuedUntil: Double { sync { hdmi?.snapshot().end ?? stats.enqueuedUntil } }
+    public var reachedEOF: Bool { sync { hdmi?.snapshot().eof ?? reachedEnd } }
     public var bufferedAhead: Double { max(0, enqueuedUntil - clock.time) }
+    func readyForPreroll(minimumSerial: Int, time: Double) -> Bool { sync {
+        if let hdmi {
+            let queue = hdmi.snapshot()
+            return queue.serial >= minimumSerial && (queue.count >= 10 || queue.eof)
+        }
+        guard serial >= minimumSerial else { return false }
+        return reachedEnd || (stats.lastPTS != nil && stats.enqueuedUntil >= time + 0.2)
+    } }
     public var diagnostics: AudioOutputDiagnostics { sync {
         var value = stats
         value.generation = generation; value.serial = serial; value.rendererStatus = renderer.status.rawValue
         value.clockTime = clock.time; value.volume = renderer.volume; value.muted = renderer.isMuted
         value.hasSufficientMediaData = renderer.hasSufficientMediaDataForReliablePlaybackStart
         value.error = failure.map(String.init(describing:)); value.recoveryPending = recoveryPending
+        value.outputDeviceUID = storedOutputDeviceUID
+        value.spatialAudioMode = storedSpatialAudioMode.rawValue
+        if let hdmi {
+            let queue = hdmi.snapshot()
+            value.serial = queue.serial; value.buffersEnqueued = queue.written; value.enqueuedUntil = queue.end
+            value.sampleRate = Int(HDMITrueHDFormat.rate); value.channels = 2
+            value.hasSufficientMediaData = queue.count >= 10 || queue.eof
+        }
         return value
     } }
 
@@ -91,12 +192,22 @@ public final class AudioOutput: @unchecked Sendable {
         self.clock = clock
         feedQueue.setSpecific(key: feedKey, value: true)
         renderer.audioTimePitchAlgorithm = .timeDomain
+        applySilentGateIfNeeded()
+        applySpatializationLocked()
         routeMonitor = AudioRouteMonitor { [weak self] in self?.feedQueue.async { [weak self] in self?.deviceChange?() } }
+        observeRenderer()
+    }
+
+    private func observeRenderer() {
+        let observedRenderer = renderer
         for name in [Notification.Name.AVSampleBufferAudioRendererWasFlushedAutomatically,
                      .AVSampleBufferAudioRendererOutputConfigurationDidChange] {
-            observers.append(NotificationCenter.default.addObserver(forName: name, object: renderer, queue: nil) { [weak self] note in
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: observedRenderer, queue: nil) { [weak self, weak observedRenderer] note in
                 let automatic = note.name == .AVSampleBufferAudioRendererWasFlushedAutomatically
-                self?.feedQueue.async { [weak self] in self?.outputWasReset(automatic: automatic) }
+                self?.feedQueue.async { [weak self, weak observedRenderer] in
+                    guard let self, let observedRenderer, self.renderer === observedRenderer else { return }
+                    self.outputWasReset(automatic: automatic)
+                }
             })
         }
     }
@@ -113,6 +224,7 @@ public final class AudioOutput: @unchecked Sendable {
     public func attach(_ q: FrameQueue<AudioFrame>) { sync {
         clearInput()
         source = q; serial = q.serial; stats.mode = "pcm"
+        applySpatializationLocked()
         if !added { clock.synchronizer.addRenderer(renderer); added = true }
         q.setReadableHandler { [weak self, weak q] in self?.feedQueue.async { [weak self, weak q] in
             guard let self, let q, self.source === q else { return }; self.requestIfNeeded()
@@ -123,6 +235,7 @@ public final class AudioOutput: @unchecked Sendable {
     public func attach(passthrough q: FrameQueue<CMSampleBuffer>) { sync {
         clearInput()
         sbSource = q; serial = q.serial; stats.mode = "system-compressed"
+        applySpatializationLocked()
         if !added { clock.synchronizer.addRenderer(renderer); added = true }
         q.setReadableHandler { [weak self, weak q] in self?.feedQueue.async { [weak self, weak q] in
             guard let self, let q, self.sbSource === q else { return }; self.requestIfNeeded()
@@ -130,7 +243,95 @@ public final class AudioOutput: @unchecked Sendable {
         requestIfNeeded()
     } }
 
-    public func detach() { sync { clearInput(); stats.mode = "detached" } }
+    func prepareHDMIAttachment() { sync {
+        if added {
+            let previous = renderer
+            clock.synchronizer.removeRenderer(previous, at: .invalid, completionHandler: nil)
+            added = false
+            // Removal is asynchronous. A failed HDMI setup may attach PCM again immediately.
+            renderer = AVSampleBufferAudioRenderer()
+            if Self.isSilentTestEnvironment {
+                renderer.isMuted = true
+                renderer.volume = 0
+            } else {
+                renderer.volume = previous.volume; renderer.isMuted = previous.isMuted
+            }
+            renderer.audioTimePitchAlgorithm = previous.audioTimePitchAlgorithm
+            if let storedOutputDeviceUID {
+                renderer.audioOutputDeviceUniqueID = storedOutputDeviceUID
+            }
+            renderer.allowedAudioSpatializationFormats = previous.allowedAudioSpatializationFormats
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers.removeAll()
+            observeRenderer()
+            applySpatializationLocked()
+        }
+    } }
+
+    private func replaceRendererForDefaultDeviceLocked() {
+        let wasAdded = added
+        let previous = renderer
+        stopRequesting()
+        previous.flush()
+        if wasAdded {
+            clock.synchronizer.removeRenderer(previous, at: .invalid, completionHandler: nil)
+            added = false
+        }
+        renderer = AVSampleBufferAudioRenderer()
+        if Self.isSilentTestEnvironment {
+            renderer.isMuted = true
+            renderer.volume = 0
+        } else {
+            renderer.volume = previous.volume
+            renderer.isMuted = previous.isMuted
+        }
+        renderer.audioTimePitchAlgorithm = previous.audioTimePitchAlgorithm
+        renderer.allowedAudioSpatializationFormats = previous.allowedAudioSpatializationFormats
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+        observeRenderer()
+        if wasAdded {
+            clock.synchronizer.addRenderer(renderer)
+            added = true
+            requestIfNeeded()
+        }
+    }
+
+    func attach(hdmi ring: HDMITrueHDRing) {
+        sync {
+            clearInput()
+            hdmi = ring; serial = ring.snapshot().serial
+            stats.mode = ring.codec == .dtsHD ? "hdmi-dts-hd" : "hdmi-truehd-mat"
+            applySpatializationLocked()
+        }
+        clock.onHDMITimingChange = { [weak ring] time, running in
+            let host = Double(AudioConvertHostTimeToNanos(AudioGetCurrentHostTime())) * 1e-9
+            ring?.setTiming(media: time, host: host, running: running)
+        }
+        clock.notifyHDMITiming()
+    }
+
+    public func detach() {
+        clock.onHDMITimingChange = nil
+        sync { clearInput(); stats.mode = "detached"; applySpatializationLocked() }
+    }
+
+    private func applySpatializationLocked() {
+        let caps = SpatialAudioDeviceCapabilities.current(deviceUID: storedOutputDeviceUID)
+        cachedSpatialCapabilities = caps
+        renderer.allowedAudioSpatializationFormats = storedSpatialAudioMode.allowedSpatializationFormats(
+            for: caps,
+            headphoneSurround: storedHeadphoneSurround
+        )
+        stats.spatialAudioMode = storedSpatialAudioMode.rawValue
+        spatialRouteKey = "\(stats.mode)|\(storedSpatialAudioMode.rawValue)|\(storedHeadphoneSurround.rawValue)|\(stats.channels)"
+        stats.spatialAudioRoute = caps.routeDiagnosticLabel(
+            mode: storedSpatialAudioMode,
+            headphoneSurround: storedHeadphoneSurround,
+            rendererMode: stats.mode,
+            channels: stats.channels
+        )
+    }
 
     private func stopRequesting() {
         renderer.stopRequestingMediaData(); requesting = false
@@ -141,10 +342,13 @@ public final class AudioOutput: @unchecked Sendable {
     }
     private func clearInput() {
         source?.setReadableHandler(nil); sbSource?.setReadableHandler(nil)
+        hdmi?.invalidate(); hdmi = nil
         source = nil; sbSource = nil; recoveryPending = false; storedFailure = nil
         resetRenderer(); stats = AudioOutputDiagnostics()
+        applySpatializationLocked()
     }
     public func flush(serial s: Int) { sync {
+        hdmi?.flush(serial: s)
         resetRenderer(); serial = s; storedFailure = nil; recoveryPending = false
         requestIfNeeded()
     } }
@@ -218,6 +422,18 @@ public final class AudioOutput: @unchecked Sendable {
         renderer.enqueue(sb)
         stats.lastPTS = f.pts + storedDelay; stats.enqueuedUntil = f.pts + storedDelay + f.duration
         stats.buffersEnqueued += 1; stats.sampleRate = f.sampleRate; stats.channels = f.channels; stats.channelLabels = f.channelLabels
+        let routeKey = "\(stats.mode)|\(storedSpatialAudioMode.rawValue)|\(storedHeadphoneSurround.rawValue)|\(f.channels)"
+        if routeKey != spatialRouteKey {
+            let caps = cachedSpatialCapabilities ?? SpatialAudioDeviceCapabilities.current(deviceUID: storedOutputDeviceUID)
+            cachedSpatialCapabilities = caps
+            spatialRouteKey = routeKey
+            stats.spatialAudioRoute = caps.routeDiagnosticLabel(
+                mode: storedSpatialAudioMode,
+                headphoneSurround: storedHeadphoneSurround,
+                rendererMode: stats.mode,
+                channels: f.channels
+            )
+        }
         f.data.withUnsafeBytes { raw in
             var peak: Float = 0; var energy: Double = 0
             let samples = raw.bindMemory(to: Float.self)
@@ -237,6 +453,9 @@ public final class AudioOutput: @unchecked Sendable {
         case 6: return kAudioChannelLayoutTag_WAVE_5_1_A      // L R C LFE Ls Rs  == FFmpeg 5.1(side) order
         case 7: return kAudioChannelLayoutTag_WAVE_6_1        // L R C LFE Cs Ls Rs
         case 8: return kAudioChannelLayoutTag_WAVE_7_1        // L R C LFE Rls Rrs Ls Rs == FFmpeg 7.1 order
+        case 10: return kAudioChannelLayoutTag_Atmos_5_1_4
+        case 12: return kAudioChannelLayoutTag_Atmos_7_1_4
+        case 16: return kAudioChannelLayoutTag_Atmos_9_1_6
         default: return kAudioChannelLayoutTag_DiscreteInOrder | AudioChannelLayoutTag(channels)
         }
     }

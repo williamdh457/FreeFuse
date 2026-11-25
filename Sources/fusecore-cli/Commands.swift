@@ -59,20 +59,23 @@ enum CLICommands {
         while engine.state != .paused, Date() < deadline { usleep(5000) }
         guard let f = engine.presenter.current else { print("no frame decoded: \(engine.state)"); exit(1) }
         let off = OffscreenRenderer()
-        if let tm = opt("--tonemap"), let v = ["clip": ToneMapping.clip, "bt2390": .bt2390, "hable": .hable, "reinhard": .reinhard][tm] { off.renderer.settings.toneMapping = v }
+        if let tm = opt("--tonemap"), let v = ["clip": ToneMapping.clip, "bt2390": .bt2390, "hable": .hable, "reinhard": .reinhard, "spline": .spline][tm] { off.renderer.settings.toneMapping = v }
+        if CommandLine.arguments.contains("--dynamic-peak") { off.renderer.settings.dynamicPeakDetection = true }
         let headroom = Double(opt("--headroom") ?? "1") ?? 1
+        let refHeadroom = Double(opt("--ref-headroom") ?? "0") ?? 0
+        let gamut = opt("--gamut").flatMap { DisplayGamut(rawValue: $0.lowercased()) }
         if CommandLine.arguments.contains("--no-dovi") { off.renderer.settings.dolbyVisionEnabled = false }
         let t0 = Date()
         usleep(200_000)   // let the subtitle decoder consume packets around the target
-        let img = try off.render(f, display: DisplayCapabilities(headroom: headroom)) { enc, cfg in
+        let img = try off.render(f, display: DisplayCapabilities(headroom: headroom, gamut: gamut, referenceHeadroom: refHeadroom)) { enc, cfg in
             let size = CGSize(width: f.displaySize.width.rounded(), height: f.displaySize.height.rounded())
             engine.subtitles.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: CGRect(origin: .zero, size: size), time: f.pts)
         }
         let ms = Date().timeIntervalSince(t0) * 1000
         var exported = img
-        // --display-709: colour-manage into BT.709 the way macOS does for the on-screen layer (SDR output is tagged
-        // with the source primaries and left to ColorSync), so code values can be compared against BT.709 references.
-        if CommandLine.arguments.contains("--display-709"), let space = CGColorSpace(name: CGColorSpace.itur_709),
+        // --display-709: colour-manage into sRGB (BT.709 primaries + desktop ~2.2 sRGB TRC) matching macOS desktop
+        // presentation (Infuse / mpv gpu-next / sRGB displays), avoiding Apple CGColorSpace.itur_709's 2.4 gamma shift.
+        if CommandLine.arguments.contains("--display-709"), let space = CGColorSpace(name: CGColorSpace.sRGB),
            let c = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) {
             c.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
@@ -119,11 +122,14 @@ enum CLICommands {
         // --host-hdr: pretend the host is HDR-capable (route test only; nothing is shown on screen).
         if CommandLine.arguments.contains("--host-display") { req.videoOutput = .probe(screen: nil) }
         if CommandLine.arguments.contains("--host-hdr") { req.videoOutput = VideoOutputCapabilities(systemLayerAvailable: true, supportsHDR: true, supportsDolbyVision: true) }
+        if CommandLine.arguments.contains("--mute") || ProcessInfo.processInfo.environment["FC_SILENT_TEST"] == "1" {
+            engine.setMuted(true)
+            engine.setVolume(0)
+        }
         try engine.open(req)
         if let a = opt("--audio"), let i = Int(a) { engine.selectAudio(i) }
         let recorder = opt("--dump-pcm").map { PCMRecorder(url: URL(fileURLWithPath: $0)) }
         if let recorder { engine.audioOutput?.pcmTap = { recorder.append($0) } }
-        if CommandLine.arguments.contains("--mute") { engine.setVolume(0) }
         if let r = opt("--rate") { engine.setRate(Float(r) ?? 1) }
         let t0 = Date()
         var errors: [Double] = []
@@ -253,12 +259,37 @@ import AppKit
 /// `window <file> [--duration s]`: real on-screen playback through MetalVideoView; prints display stats.
 enum WindowTest {
     @MainActor static func run(_ file: String, duration: Double) throws {
+        let env = ProcessInfo.processInfo.environment
+        let suppressActivate = env["FREEFUSE_NO_ACTIVATE"] == "1"
+            || env["FREEFUSE_BACKGROUND_TEST"] == "1"
+            || env["FC_SILENT_TEST"] == "1"
+            || CommandLine.arguments.contains("--no-activate")
+        let bgTest = suppressActivate
+            || !(env["FREEFUSE_AUTOPLAY"] ?? "").isEmpty
+            || !(env["FREEFUSE_SNAPSHOT_DIR"] ?? "").isEmpty
+        nonisolated(unsafe) var activity: NSObjectProtocol? = bgTest ? ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "fusecore-cli window playback"
+        ) : nil
+        let endActivityOnce: @MainActor () -> Void = {
+            if let token = activity {
+                ProcessInfo.processInfo.endActivity(token)
+                activity = nil
+            }
+        }
+        defer { endActivityOnce() }
+
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(suppressActivate ? .accessory : .regular)
         let win = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 960, height: 540), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         win.title = "FuseCore – \(URL(fileURLWithPath: file).lastPathComponent)"
-        // For renderer profiling only: keep the test surface unoccluded when another app is focused.
-        if CommandLine.arguments.contains("--keep-visible") { win.level = .floating }
+        // For renderer profiling only: keep the test surface unoccluded when another app is focused, unless background-test suppression is active.
+        let keepVisibleRequested = CommandLine.arguments.contains("--keep-visible")
+        if keepVisibleRequested && !suppressActivate {
+            win.level = .floating
+        } else if keepVisibleRequested && suppressActivate {
+            print("keep_visible_suppressed=true")
+        }
         let view = MetalVideoView(frame: win.contentView!.bounds)
         view.autoresizingMask = [.width, .height]
         win.contentView!.addSubview(view)
@@ -268,15 +299,22 @@ enum WindowTest {
         if let a = CommandLine.arguments.firstIndex(of: "--ambient"), a + 1 < CommandLine.arguments.count { view.ambient = AmbientMode(rawValue: CommandLine.arguments[a + 1]) ?? .off }
         if let a = CommandLine.arguments.firstIndex(of: "--upscale"), a + 1 < CommandLine.arguments.count { view.upscale = UpscaleMode(rawValue: CommandLine.arguments[a + 1]) ?? .auto }
         if let a = CommandLine.arguments.firstIndex(of: "--gravity"), a + 1 < CommandLine.arguments.count { view.gravity = VideoGravity(rawValue: CommandLine.arguments[a + 1]) ?? .fit }
-        win.makeKeyAndOrderFront(nil)
-        app.activate(ignoringOtherApps: true)
+        if suppressActivate {
+            win.orderBack(nil)
+        } else {
+            win.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+        }
         var req = PlayerEngine.OpenRequest(url: file)
         req.hardwareDecoding = !CommandLine.arguments.contains("--sw")
         if let a = CommandLine.arguments.firstIndex(of: "--sub"), a + 1 < CommandLine.arguments.count {
             let v = CommandLine.arguments[a + 1]; req.subtitle = Int(v).map { .embedded($0) } ?? .external(v)
         }
+        if CommandLine.arguments.contains("--mute") || env["FC_SILENT_TEST"] == "1" {
+            engine.setMuted(true)
+            engine.setVolume(0)
+        }
         try engine.open(req)
-        if CommandLine.arguments.contains("--mute") { engine.setVolume(0) }
         var pip: PiPController?
         if CommandLine.arguments.contains("--pip"), PiPController.isSupported {
             let p = PiPController(engine: engine)
@@ -291,18 +329,26 @@ enum WindowTest {
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { t in
             MainActor.assumeIsolated {
                 let s = engine.stats
-                print(String(format: "t=%.1f clock=%.2f presented=%d dropped=%d displayFPS=%.0f out=%@ edr=%@ headroom=%.2f state=%@ upscale=%@ render=%@ route=%@",
+                let diag = view.diagnostics
+                print(String(format: "t=%.1f clock=%.2f presented=%d dropped=%d displayFPS=%.0f out=%@ edr=%@ headroom=%.2f potential=%.2f ref=%.2f state=%@ upscale=%@ render=%@ route=%@",
                              Date().timeIntervalSince(start), engine.clock.time, s.presentedFrames, s.droppedFrames, view.displayFPS,
                              view.lastConfig.map { "\($0.pixelFormat == .rgba16Float ? "rgba16F" : "bgra8")/\($0.colorSpaceName)" } ?? "-",
-                             "\(view.lastConfig?.wantsEDR ?? false)", view.displayCaps.headroom, "\(engine.state)", "\(view.isUpscaling)", s.renderPath, s.videoRouteReason))
-                print(String(format: "  callbacks=%d encodeCPU=%.2fms drawableWait=%.2fms GPU=%.2fms visible=%@ active=%@", view.displayCallbacks,
+                             "\(diag.metalSurfaceRequestsEDR ?? false)", diag.currentHeadroom, diag.potentialHeadroom, diag.referenceHeadroom,
+                             "\(engine.state)", "\(view.isUpscaling)", s.renderPath, s.videoRouteReason))
+                print(String(format: "  callbacks=%d encodeCPU=%.2fms drawableWait=%.2fms GPU=%.2fms isVisible=%@ occlusion=0x%lx visible=%@ active=%@", view.displayCallbacks,
                              view.lastRenderCPUMilliseconds, view.lastDrawableWaitMilliseconds, view.lastRenderGPUMilliseconds,
-                             "\(win.occlusionState.contains(.visible))", "\(app.isActive)"))
+                             "\(win.isVisible)", win.occlusionState.rawValue, "\(win.occlusionState.contains(.visible))", "\(app.isActive)"))
                 if let pip { print("  pip active=\(pip.isActive) layerStatus=\(pip.displayLayer.sampleBufferRenderer.status.rawValue)") }
-                if Date().timeIntervalSince(start) > duration || engine.state == .ended { t.invalidate(); engine.close(); app.terminate(nil) }
+                if Date().timeIntervalSince(start) > duration || engine.state == .ended {
+                    t.invalidate()
+                    engine.close()
+                    endActivityOnce()
+                    app.terminate(nil)
+                }
             }
         }
         app.run()
+        endActivityOnce()
     }
 }
 

@@ -878,10 +878,141 @@ final class ShaderAndHiFiTests: XCTestCase {
         cb.waitUntilCompleted()
         XCTAssertEqual(cb.status, .completed)
     }
+
+    func testCoreAudioMockOutputDevicesFiltersInputOnlyAndDeadDevices() {
+        let hal = MockCoreAudioHAL()
+        hal.deviceIDs = [100, 200, 300, 400]
+        hal.uids = [100: "uid-built-in", 200: "uid-usb-dac", 300: "uid-mic", 400: "uid-dead-dac"]
+        hal.names = [100: "Built-in Speakers", 200: "USB DAC", 300: "Studio Mic", 400: "Dead DAC"]
+        hal.outputChannels = [100: 2, 200: 2, 300: 0, 400: 2]
+        hal.aliveDevices = [100, 200, 300]
+        hal.transports = [100: "built-in", 200: "usb"]
+        hal.latencies = [100: 0.005, 200: 0.012]
+
+        let control = CoreAudioHardwareControl(hal: hal)
+        let devices = control.outputDevices()
+        XCTAssertEqual(devices.map(\.uid), ["uid-built-in", "uid-usb-dac"])
+        XCTAssertEqual(devices.first?.isDefault, true)
+        XCTAssertEqual(devices.last?.transportType, "usb")
+        XCTAssertEqual(devices.last?.latencySeconds ?? 0, 0.012, accuracy: 1e-6)
+        XCTAssertNil(control.outputDeviceInfo(forUID: "uid-mic"))
+        XCTAssertNil(control.outputDeviceInfo(forUID: "uid-dead-dac"))
+        XCTAssertEqual(control.outputDeviceInfo(forUID: nil)?.uid, "uid-built-in")
+
+        // Empty UID on default device normalizes to "default-<id>"
+        hal.uids[100] = ""
+        XCTAssertEqual(control.outputDeviceInfo(forUID: nil)?.uid, "default-100")
+    }
+
+    func testCoreAudioMockMatchSampleRateByDeviceUIDAndFallback() {
+        let hal = MockCoreAudioHAL()
+        hal.deviceIDs = [100, 200]
+        hal.uids = [100: "uid-default", 200: "uid-dac"]
+        hal.names = [100: "System Speakers", 200: "Reference DAC"]
+        hal.setRate(48000, for: 100)
+        hal.setRate(44100, for: 200)
+
+        let control = CoreAudioHardwareControl(hal: hal)
+        let status = control.matchSampleRate(96000, deviceUID: "uid-dac", exclusive: true)
+        XCTAssertTrue(status.matched)
+        XCTAssertTrue(status.exclusive)
+        XCTAssertFalse(status.fellBackToDefault)
+        XCTAssertEqual(status.deviceUID, "uid-dac")
+        XCTAssertEqual(hal.rate(for: 200), 96000)
+        XCTAssertEqual(hal.hogOwner(for: 200), getpid())
+        XCTAssertEqual(hal.rate(for: 100), 48000, "Default device must remain untouched when targeting explicit UID")
+        XCTAssertEqual(hal.hogOwner(for: 100), -1)
+
+        // Missing UID falls back to default device
+        let fallback = control.matchSampleRate(48000, deviceUID: "uid-missing", exclusive: false)
+        XCTAssertTrue(fallback.fellBackToDefault)
+        XCTAssertEqual(fallback.deviceUID, "uid-default")
+        XCTAssertEqual(hal.rate(for: 200), 44100)
+        XCTAssertEqual(hal.hogOwner(for: 200), -1)
+    }
+
+    func testCoreAudioMockDefaultDeviceChangePreservesLockedNonDefaultUIDLease() {
+        let hal = MockCoreAudioHAL()
+        hal.deviceIDs = [100, 200, 300]
+        hal.uids = [100: "uid-default", 200: "uid-usb-dac", 300: "uid-bt"]
+        hal.setRate(48000, for: 100)
+        hal.setRate(44100, for: 200)
+        hal.setRate(48000, for: 300)
+
+        let control = CoreAudioHardwareControl(hal: hal)
+        let s = control.matchSampleRate(96000, deviceUID: "uid-usb-dac", exclusive: true)
+        XCTAssertTrue(s.matched)
+        XCTAssertTrue(s.exclusive)
+        XCTAssertEqual(control.managedRateDeviceIDs, [200])
+        XCTAssertEqual(control.managedHogDeviceIDs, [200])
+
+        // System default changes from 100 -> 300 (e.g. Bluetooth connected), while USB DAC 200 is still alive.
+        hal.defaultDeviceID = 300
+        hal.triggerDefaultDeviceChange()
+
+        XCTAssertEqual(hal.rate(for: 200), 96000, "System default switch must not release locked non-default UID sample rate")
+        XCTAssertEqual(hal.hogOwner(for: 200), getpid(), "System default switch must not release locked non-default UID hog lease")
+        XCTAssertEqual(control.managedRateDeviceIDs, [200])
+        XCTAssertEqual(control.managedHogDeviceIDs, [200])
+
+        control.restore()
+        XCTAssertEqual(hal.rate(for: 200), 44100)
+        XCTAssertEqual(hal.hogOwner(for: 200), -1)
+    }
+
+    func testCoreAudioMockNoFallbackDeviceRestoresPreviousLease() {
+        let hal = MockCoreAudioHAL()
+        let control = CoreAudioHardwareControl(hal: hal)
+        XCTAssertTrue(control.matchSampleRate(96000, deviceUID: "mock-uid-200", exclusive: true).exclusive)
+
+        hal.defaultDeviceID = nil
+        let missing = control.matchSampleRate(96000, deviceUID: "unavailable-device", exclusive: true)
+        XCTAssertFalse(missing.matched)
+        XCTAssertEqual(hal.rate(for: 200), 44100)
+        XCTAssertEqual(hal.hogOwner(for: 200), -1)
+        XCTAssertTrue(control.managedRateDeviceIDs.isEmpty)
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty)
+    }
+
+    func testCoreAudioMockDeviceDisconnectCleansLeaseAndNotifiesUnavailable() {
+        let hal = MockCoreAudioHAL()
+        hal.deviceIDs = [100, 200]
+        hal.uids = [100: "uid-default", 200: "uid-usb-dac"]
+        hal.setRate(44100, for: 200)
+
+        let control = CoreAudioHardwareControl(hal: hal)
+        _ = control.matchSampleRate(96000, deviceUID: "uid-usb-dac", exclusive: true)
+        XCTAssertEqual(control.managedRateDeviceIDs, [200])
+        XCTAssertEqual(control.managedHogDeviceIDs, [200])
+
+        let unavailExp = expectation(description: "unavailable device callback")
+        var observedMissingUID: String?
+        control.onTargetDeviceUnavailable = { uid in
+            observedMissingUID = uid
+            unavailExp.fulfill()
+        }
+
+        // Unplug USB DAC 200
+        hal.aliveDevices.remove(200)
+        hal.deviceIDs.removeAll { $0 == 200 }
+        hal.triggerDeviceListChange()
+
+        wait(for: [unavailExp], timeout: 2.0)
+        XCTAssertEqual(observedMissingUID, "uid-usb-dac")
+        XCTAssertTrue(control.managedRateDeviceIDs.isEmpty, "Dead device lease must be cleaned up")
+        XCTAssertTrue(control.managedHogDeviceIDs.isEmpty, "Dead device hog lease must be cleaned up")
+    }
 }
 
 private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
-    var defaultDeviceID: AudioDeviceID = 100
+    var defaultDeviceID: AudioDeviceID? = 100
+    var deviceIDs: [AudioDeviceID] = [100, 200]
+    var uids: [AudioDeviceID: String] = [100: "mock-uid-100", 200: "mock-uid-200"]
+    var names: [AudioDeviceID: String] = [:]
+    var outputChannels: [AudioDeviceID: Int] = [100: 2, 200: 2]
+    var transports: [AudioDeviceID: String] = [100: "built-in", 200: "usb"]
+    var aliveDevices: Set<AudioDeviceID> = [100, 200]
+    var latencies: [AudioDeviceID: Double] = [100: 0.004, 200: 0.010]
     var sampleRates: [AudioDeviceID: Double] = [100: 48000, 200: 44100]
     var supportedRanges: [ClosedRange<Double>] = [44100...44100, 48000...48000, 88200...88200, 96000...96000]
     var hogOwners: [AudioDeviceID: pid_t] = [100: -1, 200: -1]
@@ -895,7 +1026,10 @@ private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
     var nilReadbackAfterReleaseHogDevices: Set<AudioDeviceID> = []
     private var pendingNilHogReadback: Set<AudioDeviceID> = []
     private var listenerHandler: (@Sendable () -> Void)?
+    private var deviceListHandler: (@Sendable () -> Void)?
+    private var aliveHandlers: [AudioDeviceID: @Sendable () -> Void] = [:]
     private let token = NSObject()
+    private let listToken = NSObject()
 
     func rate(for deviceID: AudioDeviceID) -> Double { sampleRates[deviceID] ?? 48000 }
     func setRate(_ rate: Double, for deviceID: AudioDeviceID) { sampleRates[deviceID] = rate }
@@ -903,7 +1037,13 @@ private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
     func setHogOwner(_ pid: pid_t, for deviceID: AudioDeviceID) { hogOwners[deviceID] = pid }
 
     func defaultOutputDeviceID() -> AudioDeviceID? { defaultDeviceID }
-    func deviceName(for deviceID: AudioDeviceID) -> String? { "Mock DAC \(deviceID)" }
+    func allDeviceIDs() -> [AudioDeviceID] { deviceIDs }
+    func deviceUID(for deviceID: AudioDeviceID) -> String? { uids[deviceID] }
+    func deviceName(for deviceID: AudioDeviceID) -> String? { names[deviceID] ?? "Mock DAC \(deviceID)" }
+    func outputChannelCount(for deviceID: AudioDeviceID) -> Int { outputChannels[deviceID] ?? 2 }
+    func transportType(for deviceID: AudioDeviceID) -> String { transports[deviceID] ?? "other" }
+    func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool { aliveDevices.contains(deviceID) }
+    func outputLatencySeconds(for deviceID: AudioDeviceID) -> Double { latencies[deviceID] ?? 0 }
     func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
         failReadRateDevices.contains(deviceID) ? nil : rate(for: deviceID)
     }
@@ -944,7 +1084,27 @@ private final class MockCoreAudioHAL: CoreAudioHALBackend, @unchecked Sendable {
     func removeDefaultOutputDeviceListener(_ token: AnyObject) {
         listenerHandler = nil
     }
+    func addDeviceListListener(_ handler: @escaping @Sendable () -> Void) -> AnyObject? {
+        deviceListHandler = handler
+        return listToken
+    }
+    func removeDeviceListListener(_ token: AnyObject) {
+        deviceListHandler = nil
+    }
+    func addDeviceAliveListener(for deviceID: AudioDeviceID, handler: @escaping @Sendable () -> Void) -> AnyObject? {
+        aliveHandlers[deviceID] = handler
+        return NSNumber(value: deviceID)
+    }
+    func removeDeviceAliveListener(_ token: AnyObject, from deviceID: AudioDeviceID) {
+        aliveHandlers.removeValue(forKey: deviceID)
+    }
     func triggerDefaultDeviceChange() {
         listenerHandler?()
+    }
+    func triggerDeviceListChange() {
+        deviceListHandler?()
+    }
+    func triggerDeviceAliveChange(for deviceID: AudioDeviceID) {
+        aliveHandlers[deviceID]?()
     }
 }

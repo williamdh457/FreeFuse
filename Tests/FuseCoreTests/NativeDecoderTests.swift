@@ -1,4 +1,6 @@
+import CFFmpeg
 import CoreGraphics
+import CoreVideo
 import Foundation
 import XCTest
 @testable import FuseCore
@@ -119,5 +121,145 @@ final class NativeDecoderTests: XCTestCase {
             let pixels = try linearPixels(off.render(revisited, display: .init(headroom: 2), size: CGSize(width: 128, height: 72)))
             XCTAssertEqual(pixels, initial, "seek history changed \(path) pixels")
         }
+    }
+
+    private func adjacentRowLumaDiff(_ frame: VideoFrame) throws -> Double {
+        if let pb = frame.pixelBuffer {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let w = CVPixelBufferGetWidthOfPlane(pb, 0)
+            let h = CVPixelBufferGetHeightOfPlane(pb, 0)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(pb, 0)).assumingMemoryBound(to: UInt8.self)
+            var sum = 0.0
+            var count = 0
+            for y in (h / 4)..<(3 * h / 4 - 1) {
+                let row0 = base.advanced(by: y * stride)
+                let row1 = base.advanced(by: (y + 1) * stride)
+                for x in Swift.stride(from: w / 4, to: 3 * w / 4, by: 2) {
+                    sum += abs(Double(row0[x]) - Double(row1[x]))
+                    count += 1
+                }
+            }
+            return sum / Double(max(1, count))
+        }
+        let f = try XCTUnwrap(frame.frame)
+        let fp = f.ptr.pointee
+        let w = Int(fp.width), h = Int(fp.height)
+        let stride = Int(fp.linesize_at(0))
+        let base = try XCTUnwrap(fp.data_ptr(0))
+        var sum = 0.0
+        var count = 0
+        for y in (h / 4)..<(3 * h / 4 - 1) {
+            let row0 = base.advanced(by: y * stride)
+            let row1 = base.advanced(by: (y + 1) * stride)
+            for x in Swift.stride(from: w / 4, to: 3 * w / 4, by: 2) {
+                sum += abs(Double(row0[x]) - Double(row1[x]))
+                count += 1
+            }
+        }
+        return sum / Double(max(1, count))
+    }
+
+    private func synthesizeInterlaced1080i(codecArgs: [String], to url: URL) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        p.arguments = [
+            "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=50:d=0.6,geq=lum='if(lt(mod(X-T*240\\,240)\\,120)\\,235\\,16)':cb=128:cr=128",
+            "-vf", "tinterlace=interleave_top,setfield=tff"
+        ] + codecArgs + ["-pix_fmt", "yuv420p", url.path]
+        try p.run()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else {
+            throw XCTSkip("ffmpeg unavailable for interlaced fixture synthesis")
+        }
+    }
+
+    private func decodeAllFrames(url: URL, preference: DecoderPreference, deinterlace: DeinterlaceMode) throws -> (decoder: VideoDecoder, frames: [VideoFrame]) {
+        let demuxer = try Demuxer(url: url.path)
+        let vIdx = try XCTUnwrap(demuxer.info.videoStreams.first?.index)
+        XCTAssertTrue(demuxer.info.streams[vIdx].isInterlaced)
+        let decoder = try VideoDecoder(demuxer: demuxer, streamIndex: vIdx, preferHardware: true, preference: preference, deinterlaceMode: deinterlace)
+        decoder.start()
+        demuxer.start()
+        defer {
+            demuxer.stop()
+            decoder.stop()
+        }
+        var frames: [VideoFrame] = []
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if let failure = decoder.failure ?? demuxer.failure { throw failure }
+            guard let item = decoder.output.get(timeout: 0.1) else { continue }
+            switch item {
+            case .frame(let f): frames.append(f)
+            case .eof: return (decoder, frames)
+            }
+        }
+        XCTFail("Timed out decoding interlaced fixture")
+        return (decoder, frames)
+    }
+
+    func testNativeVTHEVC1080iDeinterlacesAndDoublesFieldRate() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ff-hevc-1080i-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try synthesizeInterlaced1080i(
+            codecArgs: ["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "interlace=tff:log-level=error"],
+            to: tmp
+        )
+
+        // Active deinterlacing (.bwdif -> yadif_videotoolbox send_field) on nativeVT hardware decode
+        let (decOn, framesOn) = try decodeAllFrames(url: tmp, preference: .nativeVT, deinterlace: .bwdif)
+        XCTAssertEqual(decOn.stats.decoderName, "native VideoToolbox")
+        XCTAssertTrue(decOn.stats.hardware)
+        XCTAssertTrue(decOn.stats.deinterlacing)
+        XCTAssertGreaterThanOrEqual(framesOn.count, 26, "25i -> 50p field-rate output expected ~28-30 frames")
+        let midOn = framesOn[framesOn.count / 2]
+        XCTAssertFalse(midOn.isInterlaced)
+        XCTAssertEqual(midOn.fieldOrder, .progressive)
+        XCTAssertEqual(midOn.duration, 0.02, accuracy: 0.005)
+        let diffOn = try adjacentRowLumaDiff(midOn)
+        XCTAssertLessThan(diffOn, 2.0, "Deinterlaced HEVC 1080i still has combing artifacts: \(diffOn)")
+
+        // Control group with deinterlacing disabled
+        let (decOff, framesOff) = try decodeAllFrames(url: tmp, preference: .nativeVT, deinterlace: .off)
+        XCTAssertFalse(decOff.stats.deinterlacing)
+        XCTAssertLessThanOrEqual(framesOff.count, 16)
+        let midOff = framesOff[framesOff.count / 2]
+        XCTAssertTrue(midOff.isInterlaced)
+        let diffOff = try adjacentRowLumaDiff(midOff)
+        XCTAssertGreaterThan(diffOff, 5.0, "Control frame expected interlaced combing > 5.0, got \(diffOff)")
+    }
+
+    func testH264MBAFF1080iDeinterlacesUnderAutomaticDecoder() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ff-h264-1080i-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try synthesizeInterlaced1080i(
+            codecArgs: ["-c:v", "libx264", "-preset", "ultrafast", "-flags", "+ilme+ildct", "-field_order", "tt"],
+            to: tmp
+        )
+
+        let engine = PlayerEngine()
+        defer { engine.close() }
+        var req = PlayerEngine.OpenRequest(url: tmp.path)
+        req.autoplay = false
+        req.decoderPreference = .automatic
+        try engine.open(req)
+        let deadline = Date().addingTimeInterval(5)
+        while engine.state != .paused, Date() < deadline {
+            if case .failed(let msg) = engine.state { XCTFail("Playback failed: \(msg)"); return }
+            usleep(5000)
+        }
+        XCTAssertEqual(engine.state, .paused)
+
+        let (dec, frames) = try decodeAllFrames(url: tmp, preference: .automatic, deinterlace: .bwdif)
+        XCTAssertTrue(dec.stats.deinterlacing)
+        XCTAssertGreaterThanOrEqual(frames.count, 26)
+        let mid = frames[frames.count / 2]
+        XCTAssertFalse(mid.isInterlaced)
+        XCTAssertEqual(mid.fieldOrder, .progressive)
+        let diff = try adjacentRowLumaDiff(mid)
+        XCTAssertLessThan(diff, 2.0, "Deinterlaced H.264 MBAFF still has combing artifacts: \(diff)")
     }
 }

@@ -5,6 +5,43 @@ import XCTest
 @testable import FuseCore
 
 final class DisplayPipelineTests: XCTestCase {
+    func testPrerollFrameQueueRejectsPacketsAndEOFOfPreviousSeek() {
+        let queue = FrameQueue<Int>(capacity: 4)
+        XCTAssertTrue(queue.put(1, serial: 0))
+        queue.putEOF(serial: 0)
+        let stale = queue.preroll(minimumSerial: 1)
+        XCTAssertNil(stale.frame)
+        XCTAssertEqual(stale.count, 0)
+        XCTAssertFalse(stale.eof)
+        XCTAssertEqual(queue.preroll(minimumSerial: 0).frame, 1)
+        _ = queue.pop()
+        XCTAssertTrue(queue.preroll(minimumSerial: 0).eof)
+        XCTAssertFalse(queue.preroll(minimumSerial: 1).eof)
+        queue.flush(serial: 1)
+        XCTAssertTrue(queue.put(2, serial: 1))
+        XCTAssertEqual(queue.preroll(minimumSerial: 1).frame, 2)
+        XCTAssertEqual(queue.preroll(minimumSerial: 1).count, 1)
+    }
+
+    func testAutoCropDetectsSymmetricBordersAndKeepsDarkScenesInconclusive() throws {
+        let crop = try XCTUnwrap(AutoCropDetector.detect(width: 400, height: 200) { x, y in
+            x < 20 || x >= 380 || y < 22 || y >= 178
+        })
+        XCTAssertEqual(crop, CGRect(x: 0.05, y: 0.11, width: 0.9, height: 0.78))
+        XCTAssertEqual(AutoCropDetector.detect(width: 400, height: 200) { _, y in y < 24 },
+                       AutoCropDetector.fullFrame)
+        XCTAssertNil(AutoCropDetector.detect(width: 400, height: 200) { _, _ in true })
+    }
+
+    func testDisplayRateMatchingPrefersFractionalCadenceAndKeepsCurrentCompatibleMode() {
+        let match = DisplayRefreshRateMatcher.matchingRefreshRate(forContentFPS:availableRefreshRates:currentRefreshRate:)
+        XCTAssertEqual(match(24_000.0 / 1001, [24, 48, 59.94, 23.976, 47.952], 60), 47.952)
+        XCTAssertEqual(match(24, [24, 120], 48), 48)
+        XCTAssertEqual(match(25, [60, 100], 60), 100)
+        XCTAssertNil(match(24, [50, 60, 0, .nan], 60))
+        XCTAssertNil(match(.nan, [24], nil))
+    }
+
     private func gray(_ code: UInt8) throws -> VideoFrame {
         let f = Frame()
         f.ptr.pointee.width = 64; f.ptr.pointee.height = 64
@@ -304,5 +341,25 @@ final class DisplayPipelineTests: XCTestCase {
         let step2 = presenter.stepForward()
         XCTAssertEqual(step2?.pts ?? -1, 0.08, accuracy: 1e-6)
         XCTAssertEqual(presenter.presented, 3)
+    }
+
+    func testMetalContextPrewarmCoversAllToneMappingsAndPostProcess() throws {
+        let ctx = MetalContext.shared
+        ctx.prewarmSync()
+
+        let start = CFAbsoluteTimeGetCurrent()
+        for tm in ToneMapping.allCases {
+            for mode: Int32 in [1, 2, 3, 4] {
+                _ = try ctx.videoPipeline(.init(planar: false, mode: mode, tonemap: tm.rawValue, ambient: false, format: .rgba16Float))
+                _ = try ctx.videoPipeline(.init(planar: true, mode: mode, tonemap: tm.rawValue, ambient: false, format: .rgba16Float))
+            }
+        }
+        _ = try ctx.videoPipeline(.init(planar: false, mode: 0, tonemap: ToneMapping.bt2390.rawValue, ambient: false, format: .bgra8Unorm))
+        for frag in ["debandFragment", "anime4kFastFragment", "anime4kRefineFragment", "casFragment", "postBlitFragment"] {
+            _ = try ctx.postPipeline(fragment: frag, format: .rgba16Float)
+            _ = try ctx.postPipeline(fragment: frag, format: .bgra8Unorm)
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        XCTAssertLessThan(elapsedMs, 2.0, "Prewarmed pipeline lookups should hit cache in <2ms, took \(elapsedMs)ms")
     }
 }

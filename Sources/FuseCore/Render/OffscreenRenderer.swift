@@ -25,7 +25,9 @@ public final class OffscreenRenderer {
         rp.colorAttachments[0].storeAction = .store
         let cb = ctx.queue.makeCommandBuffer()!
         let enc = cb.makeRenderCommandEncoder(descriptor: rp)!
-        let keep = try renderer.encode(frame, encoder: enc, target: cfg, display: display, rect: SIMD4(-1, -1, 1, 1))
+        let dx = Float(min(1, max(-1, renderer.settings.panOffset.x.isFinite ? renderer.settings.panOffset.x : 0))) * 0.5
+        let dy = Float(min(1, max(-1, renderer.settings.panOffset.y.isFinite ? renderer.settings.panOffset.y : 0))) * 0.5
+        let keep = try renderer.encode(frame, encoder: enc, target: cfg, display: display, rect: SIMD4(-1 + dx, -1 + dy, 1 + dx, 1 + dy))
         overlay?(enc, cfg)
         enc.endEncoding()
         cb.commit(); cb.waitUntilCompleted()

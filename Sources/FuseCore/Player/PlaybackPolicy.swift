@@ -76,6 +76,7 @@ public enum PlaybackPolicy {
         if needsComposition { return .init(path: .metal, reason: "custom-composition-required") }
         if preference == .metal { return .init(path: .metal, reason: "metal-requested") }
         if !hdrEnabled && color.isHDR { return .init(path: .metal, reason: "hdr-to-sdr-requested") }
+        if color.matrix == .bt2020c { return .init(path: .metal, reason: "bt2020-cl-metal") }
         if let dv = color.dolbyVision {
             guard [5, 8].contains(dv.profile), dv.blPresent, !dv.elPresent else {
                 return .init(path: .metal, reason: "unsupported-native-dv-profile")
@@ -109,14 +110,34 @@ public enum PlaybackPolicy {
     }
 
     public static func compressedAudio(codec: String, enabled: Bool, rate: Float, requiresPCM: Bool,
-                                       rejected: Bool, capabilities: AudioOutputCapabilities) -> String? {
+                                       rejected: Bool, capabilities: AudioOutputCapabilities,
+                                       isAtmos: Bool = false, dolbyAtmosEnabled: Bool = true) -> String? {
         guard enabled else { return "compressed-audio-disabled" }
+        if isAtmos && !dolbyAtmosEnabled { return "dolby-atmos-disabled" }
         guard rate == 1 else { return "rate-change-requires-pcm" }
         guard !requiresPCM else { return "audio-processing-requires-pcm" }
         guard !rejected else { return "system-compressed-audio-rejected" }
         guard codec == "ac3" || codec == "eac3" else { return "codec-requires-pcm" }
         guard capabilities.systemDecoders.contains(codec) else { return "system-audio-decoder-unavailable" }
         return nil
+    }
+
+    public static func targetPCMChannels(
+        sourceChannels: Int,
+        maxChannels: Int,
+        outputMode: AudioOutputMode,
+        spatialAudioMode: SpatialAudioMode,
+        headphoneSurround: HeadphoneSurroundMode,
+        channelMixMode: AudioChannelMixMode
+    ) -> Int {
+        let safeSource = max(1, sourceChannels)
+        if outputMode == .stereoPCM || headphoneSurround != .off || (channelMixMode != .normal && safeSource > 2) {
+            return min(2, max(1, maxChannels))
+        }
+        if outputMode == .automatic && spatialAudioMode != .off {
+            return max(maxChannels, min(12, safeSource))
+        }
+        return maxChannels
     }
 }
 
@@ -134,22 +155,22 @@ public struct AudioOutputCapabilities: Sendable, Equatable {
         self.sampleRate = sampleRate; self.transport = transport; self.systemDecoders = systemDecoders
     }
 
-    public static func current() -> Self {
+    public static func current(deviceUID: String? = nil) -> Self {
         var result = Self()
-        var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var device = AudioDeviceID(0); var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property, 0, nil, &size, &device) == noErr, device != 0 {
+        let normalizedUID = (deviceUID?.isEmpty == true) ? nil : deviceUID
+        let device = resolveAudioDeviceID(forUID: normalizedUID)
+        if device != 0 {
             func string(_ selector: AudioObjectPropertySelector) -> String? {
                 var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-                var value: CFString?; var bytes = UInt32(MemoryLayout<CFString?>.size)
+                var value: Unmanaged<CFString>?; var bytes = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
                 guard AudioObjectGetPropertyData(device, &address, 0, nil, &bytes, &value) == noErr else { return nil }
-                return value as String?
+                return value?.takeRetainedValue() as String?
             }
+            var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var size = UInt32(MemoryLayout<Double>.size)
             result.deviceUID = string(kAudioDevicePropertyDeviceUID)
             result.deviceName = string(kAudioObjectPropertyName) ?? "Unknown"
-            property.mSelector = kAudioDevicePropertyNominalSampleRate
-            size = UInt32(MemoryLayout<Double>.size)
             _ = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &result.sampleRate)
             property.mSelector = kAudioDevicePropertyTransportType
             var transport = UInt32(0); size = UInt32(MemoryLayout<UInt32>.size)
@@ -178,5 +199,53 @@ public struct AudioOutputCapabilities: Sendable, Equatable {
             }
         }
         return result
+    }
+
+    private static func resolveAudioDeviceID(forUID uid: String?) -> AudioDeviceID {
+        if let uid {
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var size: UInt32 = 0
+            let sysObj = AudioObjectID(kAudioObjectSystemObject)
+            if AudioObjectGetPropertyDataSize(sysObj, &addr, 0, nil, &size) == noErr, size > 0 {
+                let count = Int(size) / MemoryLayout<AudioDeviceID>.stride
+                var devices = [AudioDeviceID](repeating: AudioDeviceID(0), count: count)
+                if AudioObjectGetPropertyData(sysObj, &addr, 0, nil, &size, &devices) == noErr {
+                    for id in devices where id != 0 {
+                        var uidAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                        var value: Unmanaged<CFString>?; var bytes = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+                        guard AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &bytes, &value) == noErr,
+                              let devUID = value?.takeRetainedValue() as String?, devUID == uid else { continue }
+                        var aliveAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
+                            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                        if AudioObjectHasProperty(id, &aliveAddr) {
+                            var alive: UInt32 = 0; var aliveBytes = UInt32(MemoryLayout<UInt32>.size)
+                            guard AudioObjectGetPropertyData(id, &aliveAddr, 0, nil, &aliveBytes, &alive) == noErr, alive != 0 else {
+                                continue
+                            }
+                        }
+                        var streamAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                            mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+                        var streamSize: UInt32 = 0
+                        if AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize) == noErr,
+                           streamSize >= MemoryLayout<AudioBufferList>.size {
+                            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(streamSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+                            defer { raw.deallocate() }
+                            if AudioObjectGetPropertyData(id, &streamAddr, 0, nil, &streamSize, raw) == noErr {
+                                let channels = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+                                    .reduce(0) { $0 + Int($1.mNumberChannels) }
+                                if channels > 0 { return id }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var device = AudioDeviceID(0); var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property, 0, nil, &size, &device)
+        return device
     }
 }

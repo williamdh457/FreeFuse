@@ -4,20 +4,23 @@
 using namespace metal;
 
 constant bool  kPlanar   [[function_constant(0)]];   // 3 textures (Y,U,V) vs 2 (Y, UV)
-constant int   kMode     [[function_constant(1)]];   // 0 SDR passthrough, 1 PQ, 2 HLG, 3 SDR->linear, 4 DoVi (IPTPQc2)
-constant int   kTonemap  [[function_constant(2)]];   // 0 clip, 1 BT.2390, 2 Hable, 3 Reinhard
+constant int   kMode     [[function_constant(1)]];   // 0 SDR passthrough/gamut, 1 PQ, 2 HLG, 3 SDR->linear, 4 DoVi (IPTPQc2)
+constant int   kTonemap  [[function_constant(2)]];   // 0 clip, 1 BT.2390, 2 Hable, 3 Reinhard, 4 Spline (libplacebo)
 constant bool  kAmbient  [[function_constant(3)]];
 
 struct Uniforms {
-    float4x4 yuv;     // rgb' = yuv * float4(texel * texScale, 1)
+    float4x4 yuv;     // rgb' = yuv * float4(texel * texScale, 1)  (or normalized Yc',Cbc',Crc' for BT.2020 CL)
     float4x4 gamut;   // linear source primaries -> output primaries
     float4   p0;      // texScale, srcPeak, srcMin, dstPeak   (nits)
     float4   p1;      // dstMin, sdrWhite, hlgLw, outScale(1.0 output = outScale nits)
-    float4   p2;      // scaling and reserved
-    float4 hdrKnee;
-    float4 hdrAnchors[4];
-    float4 eq0;       // brightness, contrast, saturation, gamma
-    float4 eq1;       // cosHue, sinHue, active (0/1), reserved
+    float4   p2;      // ditherScale (0 or 1/255), lanczos (0/1), sceneAvgPQ (0=unknown), hdr10pTargetDisplayNits (0=unspecified)
+    float4   hdrKnee;
+    float4   hdrAnchors[4];
+    float4   eq0;     // brightness, contrast, saturation, gamma
+    float4   eq1;     // cosHue, sinHue, active (0/1), sdrGamutConvert (0/1)
+    float4   chroma;  // chromaOffset.x, chromaOffset.y, chromaScale.x, chromaScale.y
+    float4   srcLuma; // srcLuma.r, srcLuma.g, srcLuma.b, decodeFlags (bit0=BT.2020 CL, bit1=srcIsBT2020)
+    float4   outLuma; // outLuma.r, outLuma.g, outLuma.b, srcTransferCode (0=sRGB/709, 1=linear, 2=SMPTE428/DCI2.6)
 };
 
 struct DoviHDR10ExtUniforms {
@@ -58,6 +61,7 @@ struct VideoVertexParams {
     int flipH;
     int flipV;
     int pad2;
+    float4 sourceUV; // xy offset, zw scale in source sampling coordinates
 };
 
 vertex VSOut videoVertex(uint vid [[vertex_id]], constant VideoVertexParams &vp [[buffer(0)]]) {
@@ -71,6 +75,7 @@ vertex VSOut videoVertex(uint vid [[vertex_id]], constant VideoVertexParams &vp 
     else if (vp.rotation == 180) o.uv = float2(1.0 - s.x, 1.0 - s.y);
     else if (vp.rotation == 270) o.uv = float2(1.0 - s.y, s.x);
     else                         o.uv = s;
+    o.uv = vp.sourceUV.xy + o.uv * vp.sourceUV.zw;
     return o;
 }
 
@@ -94,6 +99,20 @@ inline float pq_eotf1(float e) {
     return 10000.0 * pow(max(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
 }
 
+inline float3 srgb_to_linear(float3 c) {
+    float3 x = saturate(c);
+    float3 lo = x / 12.92;
+    float3 hi = pow((x + 0.055) / 1.055, 2.4);
+    return select(hi, lo, x <= 0.04045);
+}
+
+inline float3 linear_to_srgb(float3 l) {
+    float3 x = max(l, 0.0);
+    float3 lo = x * 12.92;
+    float3 hi = 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+    return select(hi, lo, x <= 0.0031308);
+}
+
 constant float HLG_A = 0.17883277;
 constant float HLG_B = 0.28466892;
 constant float HLG_C = 0.55991073;
@@ -104,34 +123,117 @@ inline float3 hlg_inv_oetf(float3 e) {  // -> scene linear [0,1]
     return select(hi, lo, e <= 0.5);
 }
 
-inline float3 hlg_ootf(float3 s, float lw) {  // scene linear -> display nits (BT.2100, bt2020 luma)
-    float gamma = 1.2 + 0.42 * log10(lw / 1000.0);
-    float ys = dot(s, float3(0.2627, 0.6780, 0.0593));
-    return lw * pow(max(ys, 1e-6), gamma - 1.0) * s;
+inline float3 hlg_ootf(float3 s, float lw, float3 srcLuma) {  // scene linear -> display nits (BT.2100)
+    float gamma = 1.2 + 0.42 * log10(max(lw, 1.0) / 1000.0);
+    float ys = dot(s, srcLuma);
+    float scale = ys > 0.0 ? lw * pow(ys, gamma - 1.0) : 0.0;
+    return scale * s;
 }
 
-// ---------- tone mapping (luminance-preserving on maxRGB) ----------
+// ---------- tone mapping ----------
 inline float bt2390(float nits, float srcPeak, float srcMin, float dstPeak, float dstMin) {
+    if (srcPeak <= dstPeak) return min(nits, dstPeak);
     float lb = pq_oetf1(srcMin), lw = pq_oetf1(srcPeak);
     float lmin = pq_oetf1(dstMin), lmax = pq_oetf1(dstPeak);
     float e = (pq_oetf1(nits) - lb) / max(lw - lb, 1e-6);
     float minL = (lmin - lb) / max(lw - lb, 1e-6);
     float maxL = (lmax - lb) / max(lw - lb, 1e-6);
-    // BT.2390 uses ks = 1.5*maxL - 0.5, i.e. start slope / rise = 3 — the Fritsch–Carlson monotonicity limit — which
-    // forces a zero end slope: the last ~5% of the source range (e.g. 780–1000 nit on a 203-nit target) all lands within
-    // one output code. Start the knee a hair earlier and spend the freed budget on a small end slope (β = 0.25 of the
-    // rise; α² + β² = 9 keeps it monotonic), so highlights next to the mastering peak keep their gradation. Larger β
-    // darkens the mid-tones on SDR targets (β = 1: 197 -> 143 nit vs 157); 0.25 costs ~1% there.
+    // Start knee slightly earlier so end slope beta = 0.25 preserves highlight gradation near mastering peak
+    // while keeping Fritsch–Carlson monotonicity (alpha^2 + beta^2 = 9).
     const float beta = 0.25, alpha = 2.9895652;   // sqrt(9 - beta^2)
     float ks = (alpha * maxL - 1.0) / (alpha - 1.0);
     float e2 = e;
     if (e > ks) {
-        float t = min((e - ks) / max(1.0 - ks, 1e-6), 1.0);   // above the mastering peak: hold at the display peak
+        float t = min((e - ks) / max(1.0 - ks, 1e-6), 1.0);
         float t2 = t * t, t3 = t2 * t;
         e2 = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL + (t3 - t2) * beta * (maxL - ks);
     }
     e2 = e2 + minL * pow(max(1.0 - e2, 0.0), 4.0);
     return pq_eotf1(e2 * (lw - lb) + lb);
+}
+
+inline float inv_bt2020_oetf(float e) {
+    const float a = 1.09929682680944;
+    const float b = 0.018053968510807;
+    float x = max(e, 0.0);
+    return x < 4.5 * b ? x / 4.5 : pow((x + a - 1.0) / a, 1.0 / 0.45);
+}
+
+inline float bt2020_oetf(float l) {
+    const float a = 1.09929682680944;
+    const float b = 0.018053968510807;
+    float x = max(l, 0.0);
+    return x < b ? 4.5 * x : a * pow(x, 0.45) - (a - 1.0);
+}
+
+// ITU-R BT.2020 / BT.2380 Constant Luminance (CL) decoding: reconstructs R', B' with asymmetric
+// chroma scale factors, solves linear G from Yc, and re-encodes G' via BT.2020 OETF.
+inline float3 bt2020_cl_to_rgbp(float3 ycc) {
+    float yc = clamp(ycc.x, 0.0, 1.0);
+    float cbc = ycc.y, crc = ycc.z;
+    float bp = clamp(yc + (cbc <= 0.0 ? cbc * 1.9404 : cbc * 1.5816), 0.0, 1.0);
+    float rp = clamp(yc + (crc <= 0.0 ? crc * 1.7184 : crc * 0.9936), 0.0, 1.0);
+    float yLin = inv_bt2020_oetf(yc);
+    float rLin = inv_bt2020_oetf(rp);
+    float bLin = inv_bt2020_oetf(bp);
+    float gLin = max((yLin - 0.2627 * rLin - 0.0593 * bLin) / 0.6780, 0.0);
+    return float3(rp, bt2020_oetf(gLin), bp);
+}
+
+// Single-pivot C^1-continuous monotonic cubic Hermite spline in PQ space.
+// Converges smoothly to exact identity as dstPeak -> srcPeak (zero jump across S=D), adapts its knee
+// to scene average PQ brightness, and jointly clamps the shared pivot tangent via Fritsch-Carlson.
+inline float tonemap_spline(float nits, float srcPeak, float srcMin, float dstPeak, float dstMin, float sceneAvgPQ) {
+    if (srcPeak <= dstPeak) return min(nits, dstPeak);
+    float lb = pq_oetf1(srcMin), lw = pq_oetf1(srcPeak);
+    float lmin = pq_oetf1(dstMin), lmax = pq_oetf1(dstPeak);
+    float spanIn = max(lw - lb, 1e-6);
+    float spanOut = max(lmax - lmin, 1e-6);
+    float comp = clamp(1.0 - spanOut / spanIn, 0.0, 1.0);
+    if (comp <= 1e-5) return min(nits, dstPeak);
+    float x = clamp(pq_oetf1(nits), lb, lw);
+
+    float avgPQ = (sceneAvgPQ > lb + 1e-4 && sceneAvgPQ < lw - 1e-4) ? sceneAvgPQ : mix(lb, lw, 0.4);
+    float srcPivot = clamp(avgPQ, mix(lb, lw, 0.15), mix(lb, lw, 0.75));
+    float pFrac = (srcPivot - lb) / spanIn;
+    float desiredMid = min(srcPivot - lb, spanOut * (1.0 - 0.22 * comp));
+    float linearMid = pFrac * spanOut;
+    float dstPivot = lmin + mix(linearMid, desiredMid, smoothstep(0.0, 0.15, comp));
+    dstPivot = clamp(dstPivot, mix(lmin, lmax, 0.05), mix(lmin, lmax, 0.92));
+
+    float dx0 = max(srcPivot - lb, 1e-6), dy0 = max(dstPivot - lmin, 0.0);
+    float dx1 = max(lw - srcPivot, 1e-6), dy1 = max(lmax - dstPivot, 0.0);
+    float sec0 = dy0 / dx0;
+    float sec1 = dy1 / dx1;
+
+    float blend = smoothstep(0.0, 0.20, comp);
+    float mStart = mix(sec0, min(1.0, 1.15 * sec0), blend);
+    float mPivot = mix(0.5 * (sec0 + sec1), min(sec0, sec1), blend);
+    float mEnd   = mix(sec1, 0.25 * sec1, blend);
+
+    // Joint Fritsch-Carlson circle clamping on both segments sharing mPivot: guarantees C^1 continuity and monotonicity.
+    if (sec0 > 1e-6) {
+        float r0 = length(float2(mStart / sec0, mPivot / sec0));
+        if (r0 > 2.98) { float k0 = 2.98 / r0; mStart *= k0; mPivot *= k0; }
+    } else { mStart = 0.0; mPivot = 0.0; }
+    if (sec1 > 1e-6) {
+        float r1 = length(float2(mPivot / sec1, mEnd / sec1));
+        if (r1 > 2.98) { float k1 = 2.98 / r1; mPivot *= k1; mEnd *= k1; }
+    } else { mPivot = 0.0; mEnd = 0.0; }
+
+    float y;
+    if (x <= srcPivot) {
+        float t = clamp((x - lb) / dx0, 0.0, 1.0);
+        float t2 = t * t, t3 = t2 * t;
+        y = (2.0 * t3 - 3.0 * t2 + 1.0) * lmin + (t3 - 2.0 * t2 + t) * dx0 * mStart
+          + (-2.0 * t3 + 3.0 * t2) * dstPivot + (t3 - t2) * dx0 * mPivot;
+    } else {
+        float t = clamp((x - srcPivot) / dx1, 0.0, 1.0);
+        float t2 = t * t, t3 = t2 * t;
+        y = (2.0 * t3 - 3.0 * t2 + 1.0) * dstPivot + (t3 - 2.0 * t2 + t) * dx1 * mPivot
+          + (-2.0 * t3 + 3.0 * t2) * lmax + (t3 - t2) * dx1 * mEnd;
+    }
+    return min(pq_eotf1(y), dstPeak);
 }
 
 inline float hable_f(float x) {
@@ -149,6 +251,32 @@ inline float tonemap_bezier(float nits, float srcPeak, float dstPeak, float4 kne
     p[n + 1] = 1.0;
     for (int count = n + 1; count > 0; count--) for (int i = 0; i < count; i++) p[i] = mix(p[i], p[i + 1], t);
     return dstPeak * (ky + (1.0 - ky) * p[0]);
+}
+
+// Continuous SMPTE ST 2094-40 / ATSC A/341 target-display adaptation:
+// reaches exact dstPeak at nits == srcPeak (no peak dip or flat-top) and converges smoothly to identity as dstPeak -> srcPeak.
+inline float tonemap_bezier_adapted(float nits, float srcPeak, float dstPeak, float targetDisplayNits,
+                                    float4 knee, constant float4 *anchors) {
+    if (targetDisplayNits <= 0.0) {
+        return tonemap_bezier(nits, srcPeak, dstPeak, knee, anchors);
+    }
+    if (dstPeak >= srcPeak) {
+        return min(nits, dstPeak);
+    }
+    float bezNorm = tonemap_bezier(nits, srcPeak, 1.0, knee, anchors);
+    float refNorm = bt2390(nits, srcPeak, 0.0, dstPeak, 0.0) / max(dstPeak, 1e-6);
+    if (dstPeak >= targetDisplayNits) {
+        float pqSrc = pq_oetf1(srcPeak);
+        float pqTgt = pq_oetf1(targetDisplayNits);
+        float pqDst = pq_oetf1(dstPeak);
+        float w = clamp((pqDst - pqTgt) / max(pqSrc - pqTgt, 1e-6), 0.0, 1.0);
+        return min(dstPeak * mix(bezNorm, refNorm, w), dstPeak);
+    }
+    float pqTgt = pq_oetf1(targetDisplayNits);
+    float pqDst = pq_oetf1(dstPeak);
+    float pqFloor = pq_oetf1(100.0);
+    float wDown = clamp((pqTgt - pqDst) / max(pqTgt - pqFloor, 1e-6), 0.0, 1.0);
+    return min(dstPeak * mix(bezNorm, refNorm, wDown * 0.5), dstPeak);
 }
 
 inline float window_blend(float2 uv, float4 b, float4 ellipse, float4 ellipseRot, float aspect) {
@@ -176,78 +304,14 @@ inline float window_blend(float2 uv, float4 b, float4 ellipse, float4 ellipseRot
     return rectW;
 }
 
-inline float tonemap1(float nits, constant Uniforms &u) {
+inline float tonemap1_base(float nits, constant Uniforms &u) {
     float srcPeak = u.p0.y, srcMin = u.p0.z, dstPeak = u.p0.w, dstMin = u.p1.x;
-    if (u.hdrKnee.w > 0.5 && kTonemap != 0) {
-        return tonemap_bezier(nits, srcPeak, dstPeak, u.hdrKnee, u.hdrAnchors);
-    }
     if (srcPeak <= dstPeak || kTonemap == 0) return min(nits, dstPeak);
     if (kTonemap == 1) return bt2390(nits, srcPeak, srcMin, dstPeak, dstMin);
+    if (kTonemap == 4) return tonemap_spline(nits, srcPeak, srcMin, dstPeak, dstMin, u.p2.z);
     float x = nits / dstPeak, peak = srcPeak / dstPeak;
     if (kTonemap == 2) return dstPeak * hable_f(x * 2.0) / hable_f(peak * 2.0);
     return dstPeak * x * (1.0 + x / (peak * peak)) / (1.0 + x);   // extended Reinhard
-}
-
-inline float2 tonemap1_ext_sat(float nits, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {
-    float p0 = (u.hdrKnee.w > 0.5 && ext.hdr10pWinPeaks.x > 0.0) ? ext.hdr10pWinPeaks.x : u.p0.y;
-    float m0 = (u.hdrKnee.w > 0.5 && kTonemap != 0)
-        ? tonemap_bezier(nits, p0, u.p0.w, u.hdrKnee, u.hdrAnchors)
-        : tonemap1(nits, u);
-    float sat0 = (u.hdrKnee.w > 0.5 && ext.hdr10pMeta.w > 0.0) ? ext.hdr10pMeta.w : 1.0;
-
-    float mapped = m0;
-    float satWeight = sat0;
-    float blendDenom = 1.0;
-    float blendMapped = m0;
-    float blendSat = sat0;
-
-    if (kTonemap != 0) {
-        float frameAspect = ext.hdr10pWinPeaks.w > 1e-4 ? ext.hdr10pWinPeaks.w : 1.0;
-        if (ext.hdr10pWin1Knee.x > 0.0) {
-            float w1 = window_blend(uv, ext.hdr10pWin1Bounds, ext.hdr10pWin1Ellipse, ext.hdr10pWin1EllipseRot, frameAspect);
-            if (w1 > 0.0) {
-                float p1 = ext.hdr10pWinPeaks.y > 0.0 ? ext.hdr10pWinPeaks.y : u.p0.y;
-                float m1 = tonemap_bezier(nits, p1, u.p0.w, ext.hdr10pWin1Knee, ext.hdr10pWin1Anchors);
-                float s1 = ext.hdr10pWin1Knee.w > 0.0 ? ext.hdr10pWin1Knee.w : 1.0;
-                if (ext.hdr10pMeta.y > 0.5) {
-                    mapped = mix(mapped, m1, w1);
-                    satWeight = mix(satWeight, s1, w1);
-                    blendDenom = 1.0;
-                    blendMapped = mapped;
-                    blendSat = satWeight;
-                } else {
-                    blendMapped += m1 * w1;
-                    blendSat += s1 * w1;
-                    blendDenom += w1;
-                    mapped = blendMapped / blendDenom;
-                    satWeight = blendSat / blendDenom;
-                }
-            }
-        }
-        if (ext.hdr10pWin2Knee.x > 0.0) {
-            float w2 = window_blend(uv, ext.hdr10pWin2Bounds, ext.hdr10pWin2Ellipse, ext.hdr10pWin2EllipseRot, frameAspect);
-            if (w2 > 0.0) {
-                float p2 = ext.hdr10pWinPeaks.z > 0.0 ? ext.hdr10pWinPeaks.z : u.p0.y;
-                float m2 = tonemap_bezier(nits, p2, u.p0.w, ext.hdr10pWin2Knee, ext.hdr10pWin2Anchors);
-                float s2 = ext.hdr10pWin2Knee.w > 0.0 ? ext.hdr10pWin2Knee.w : 1.0;
-                if (ext.hdr10pMeta.z > 0.5) {
-                    mapped = mix(mapped, m2, w2);
-                    satWeight = mix(satWeight, s2, w2);
-                } else {
-                    blendMapped += m2 * w2;
-                    blendSat += s2 * w2;
-                    blendDenom += w2;
-                    mapped = blendMapped / blendDenom;
-                    satWeight = blendSat / blendDenom;
-                }
-            }
-        }
-    }
-    return float2(mapped, satWeight);
-}
-
-inline float tonemap1_ext(float nits, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {
-    return tonemap1_ext_sat(nits, u, ext, uv).x;
 }
 
 // BT.2100 ICtCp: tone-map intensity only, scale chroma (BT.2390 §5.4) — avoids the hue/saturation shifts of maxRGB.
@@ -256,21 +320,91 @@ constant float3x3 RGB2020_FROM_LMS = float3x3(float3(3.4366066943, -0.7913295556
 
 inline float3 pq_oetf3(float3 nits) { return float3(pq_oetf1(nits.x), pq_oetf1(nits.y), pq_oetf1(nits.z)); }
 
-inline float3 tonemap(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float2 uv) {   // rgb: linear BT.2020 nits
-    bool hasHDR10Plus = (u.hdrKnee.w > 0.5) || (ext.hdr10pWin1Knee.x > 0.0) || (ext.hdr10pWin2Knee.x > 0.0);
-    if ((u.p0.y <= u.p0.w && !hasHDR10Plus) || kTonemap == 0) return min(rgb, u.p0.w);
+inline float3 tonemap_base_rgb(float3 rgb, constant Uniforms &u, float3 srcLuma, bool srcIsBT2020) {
+    if (u.p0.y <= u.p0.w || kTonemap == 0) return min(rgb, u.p0.w);
+    if (!srcIsBT2020) {
+        // Non-BT.2020 HDR (e.g. Display P3 PQ/HLG): map luminance using exact source primary weights.
+        float y = max(dot(rgb, srcLuma), 0.0);
+        if (y <= 1e-6) return float3(0.0);
+        float y2 = tonemap1_base(y, u);
+        return max(rgb * (y2 / y), 0.0);
+    }
     float3 lmsP = pq_oetf3(max(LMS_FROM_2020 * rgb, 0.0));
     float I = 0.5 * (lmsP.x + lmsP.y);
     float ct = dot(lmsP, float3(6610.0, -13613.0, 7003.0)) / 4096.0;
     float cp = dot(lmsP, float3(17933.0, -17390.0, -543.0)) / 4096.0;
-    float2 tm = tonemap1_ext_sat(pq_eotf1(I), u, ext, uv);
-    float I2 = pq_oetf1(tm.x);
-    float sat = (I > 1e-6 && I2 > 1e-6 ? min(I / I2, I2 / I) : 1.0) * tm.y;
+    float I2 = pq_oetf1(tonemap1_base(pq_eotf1(I), u));
+    float sat = (I > 1e-6 && I2 > 1e-6 ? min(I / I2, I2 / I) : 1.0);
     ct *= sat; cp *= sat;
     float3 lmsP2 = float3(I2 + 0.008609037 * ct + 0.111029625 * cp,
                           I2 - 0.008609037 * ct - 0.111029625 * cp,
                           I2 + 0.560031336 * ct - 0.320627175 * cp);
-    return RGB2020_FROM_LMS * pq_eotf(lmsP2);
+    return max(RGB2020_FROM_LMS * pq_eotf(lmsP2), 0.0);
+}
+
+// Per SMPTE ST 2094-40 Annex B, HDR10+ Bezier tone mapping operates on linear maxRGB per window.
+inline float3 apply_hdr10p_window(float3 rgb, float srcPeak, float dstPeak, float targetDisplayNits,
+                                  float4 knee, constant float4 *anchors, float satWeight, float3 srcLuma) {
+    float m = max(max(rgb.r, rgb.g), rgb.b);
+    if (m <= 1e-6) return float3(0.0);
+    float mapped = tonemap_bezier_adapted(m, srcPeak, dstPeak, targetDisplayNits, knee, anchors);
+    float3 scaled = max(rgb * (mapped / m), 0.0);
+    if (abs(satWeight - 1.0) > 1e-4) {
+        float y = dot(scaled, srcLuma);
+        scaled = max(float3(y) + (scaled - float3(y)) * clamp(satWeight, 0.0, 2.0), 0.0);
+    }
+    return scaled;
+}
+
+inline float3 tonemap(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext,
+                      float2 uv, float3 srcLuma, bool srcIsBT2020) {
+    bool hasHDR10Plus = (u.hdrKnee.w > 0.5) || (ext.hdr10pWin1Knee.x > 0.0) || (ext.hdr10pWin2Knee.x > 0.0);
+    if (kTonemap == 0) return min(rgb, u.p0.w);
+    if (!hasHDR10Plus) {
+        return tonemap_base_rgb(rgb, u, srcLuma, srcIsBT2020);
+    }
+    float3 rgb0;
+    if (u.hdrKnee.w > 0.5) {
+        float p0 = ext.hdr10pWinPeaks.x > 0.0 ? ext.hdr10pWinPeaks.x : u.p0.y;
+        float sat0 = ext.hdr10pMeta.w > 0.0 ? ext.hdr10pMeta.w : 1.0;
+        rgb0 = apply_hdr10p_window(rgb, p0, u.p0.w, u.p2.w, u.hdrKnee, u.hdrAnchors, sat0, srcLuma);
+    } else {
+        rgb0 = tonemap_base_rgb(rgb, u, srcLuma, srcIsBT2020);
+    }
+
+    float frameAspect = ext.hdr10pWinPeaks.w > 1e-4 ? ext.hdr10pWinPeaks.w : 1.0;
+    float w1 = (ext.hdr10pWin1Knee.x > 0.0) ? window_blend(uv, ext.hdr10pWin1Bounds, ext.hdr10pWin1Ellipse, ext.hdr10pWin1EllipseRot, frameAspect) : 0.0;
+    float w2 = (ext.hdr10pWin2Knee.x > 0.0) ? window_blend(uv, ext.hdr10pWin2Bounds, ext.hdr10pWin2Ellipse, ext.hdr10pWin2EllipseRot, frameAspect) : 0.0;
+    if (w1 <= 0.0 && w2 <= 0.0) return rgb0;
+
+    float3 rgb1 = rgb0;
+    if (w1 > 0.0) {
+        float p1 = ext.hdr10pWinPeaks.y > 0.0 ? ext.hdr10pWinPeaks.y : u.p0.y;
+        float s1 = ext.hdr10pWin1Knee.w > 0.0 ? ext.hdr10pWin1Knee.w : 1.0;
+        rgb1 = apply_hdr10p_window(rgb, p1, u.p0.w, u.p2.w, ext.hdr10pWin1Knee, ext.hdr10pWin1Anchors, s1, srcLuma);
+    }
+    float3 rgb2 = rgb0;
+    if (w2 > 0.0) {
+        float p2 = ext.hdr10pWinPeaks.z > 0.0 ? ext.hdr10pWinPeaks.z : u.p0.y;
+        float s2 = ext.hdr10pWin2Knee.w > 0.0 ? ext.hdr10pWin2Knee.w : 1.0;
+        rgb2 = apply_hdr10p_window(rgb, p2, u.p0.w, u.p2.w, ext.hdr10pWin2Knee, ext.hdr10pWin2Anchors, s2, srcLuma);
+    }
+
+    // SMPTE ST 2094-40 §B.6.4: layer mode overwrites sequentially; weighted-average mode gives local
+    // windows full weight at w == 1 (no 50% global contamination) and smoothly cross-fades across borders.
+    bool layer1 = ext.hdr10pMeta.y > 0.5;
+    bool layer2 = ext.hdr10pMeta.z > 0.5;
+    if (layer1 || layer2) {
+        float3 outRGB = rgb0;
+        if (w1 > 0.0) outRGB = mix(outRGB, rgb1, w1);
+        if (w2 > 0.0) outRGB = layer2 ? mix(outRGB, rgb2, w2) : ((w1 + w2 >= 1.0) ? ((rgb1 * w1 + rgb2 * w2) / (w1 + w2)) : (rgb0 * (1.0 - w1 - w2) + rgb1 * w1 + rgb2 * w2));
+        return outRGB;
+    }
+    float wSum = w1 + w2;
+    if (wSum >= 1.0) {
+        return (rgb1 * w1 + rgb2 * w2) / wSum;
+    }
+    return rgb0 * (1.0 - wSum) + rgb1 * w1 + rgb2 * w2;
 }
 
 inline float pivoted_scurve(float v, float pivot) {
@@ -295,7 +429,10 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
     float pivot = (l1AvgPQ > l1MinPQ + 1e-3 && l1AvgPQ < l1MaxPQ)
         ? clamp((l1AvgPQ - l1MinPQ) / max(l1MaxPQ - l1MinPQ, 1e-4), 0.15, 0.85)
         : 0.5;
-    float I2 = pow(saturate(l1MinPQ + max(I - l1MinPQ, 0.0) * gain + lift), gamma);
+    // Fade the black-level floor smoothly to 0 as trim magnitude approaches neutral (no black step at the anchor).
+    float trimStrength = max(max(abs(ext.trim0.y), abs(ext.trim0.z)), max(abs(ext.trim0.w), max(abs(ext.trim1.w), abs(ext.trim1.z))));
+    float effMinPQ = l1MinPQ * clamp(trimStrength * 10.0, 0.0, 1.0);
+    float I2 = pow(saturate(effMinPQ + max(I - effMinPQ, 0.0) * gain + lift), gamma);
     if (abs(ext.trim1.w) > 1e-4) {
         float s = pivoted_scurve(I2, pivot);
         I2 = saturate(mix(I2, s, clamp(ext.trim1.w, -0.5, 0.5)));
@@ -310,7 +447,7 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
     if (abs(msWeight) > 1e-4) {
         float3 rgbPQ = pq_oetf3(max(rgb, 0.0));
         float maxC = max(max(rgbPQ.r, rgbPQ.g), rgbPQ.b);
-        float maxC2 = pow(saturate(l1MinPQ + max(maxC - l1MinPQ, 0.0) * gain + lift), gamma);
+        float maxC2 = pow(saturate(effMinPQ + max(maxC - effMinPQ, 0.0) * gain + lift), gamma);
         if (abs(ext.trim1.w) > 1e-4) {
             float s = pivoted_scurve(maxC2, pivot);
             maxC2 = saturate(mix(maxC2, s, clamp(ext.trim1.w, -0.5, 0.5)));
@@ -319,27 +456,33 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
         float3 msRGB = rgb * ratio;
         outRGB = max(mix(outRGB, msRGB, msWeight), 0.0);
     }
-    float clipCeiling = dstPeak * clamp(1.0 + ext.trim2.x * 0.5, 0.25, 2.0);
+    float clipCeiling = min(dstPeak, dstPeak * clamp(1.0 + ext.trim2.x * 0.5, 0.25, 2.0));
     return clamp(outRGB, 0.0, clipCeiling);
 }
 
-// Perceptual-ish gamut compression: desaturate toward luminance until all channels are >= 0, then soft-limit.
-inline float3 gamut_compress(float3 rgb, float peak) {
-    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-    if (y <= 0) return max(rgb, 0.0);
+// Target-gamut-aware perceptual gamut compression: uses exact output-primary CIE Y luminance weights
+// to desaturate out-of-gamut negative channels toward true luminance and smoothly soft-limit highlights
+// with C^0 continuity at mx == peak (zero discontinuity for in-gamut boundary colors).
+inline float3 gamut_compress(float3 rgb, float peak, float3 outLuma) {
+    float y = dot(rgb, outLuma);
+    if (y <= 0.0) return max(rgb, 0.0);
     float mn = min(min(rgb.r, rgb.g), rgb.b);
-    if (mn < 0) rgb = y + (rgb - y) * (y / (y - mn));
+    if (mn < 0.0) {
+        rgb = y + (rgb - y) * (y / (y - mn));
+    }
     float mx = max(max(rgb.r, rgb.g), rgb.b);
     if (mx > peak) {
-        // mostly hue-preserving scale, with a little desaturation so saturated highlights don't go dull
+        // Hue-preserving peak scaling with C^0-continuous highlight desaturation proportional to overshoot
         float3 scaled = rgb * (peak / mx);
-        float ys = dot(scaled, float3(0.2126, 0.7152, 0.0722));
-        rgb = mix(scaled, float3(ys) + (scaled - ys) * 0.85, 0.5);
+        float ys = dot(scaled, outLuma);
+        float overshoot = saturate((mx - peak) / max(mx, 1e-6));
+        float desatAmt = 0.35 * overshoot;
+        rgb = mix(scaled, float3(ys), desatAmt);
     }
     return clamp(rgb, 0.0, peak);
 }
 
-// ---------- Dolby Vision (single-layer P5 / P8.x) RPU reconstruction ----------
+// ---------- Dolby Vision (single-layer P5 / P7 FEL / P8.x) RPU reconstruction ----------
 struct DoviComp {
     float4 pivots[3];
     float4 header;         // x = number of pieces
@@ -380,11 +523,12 @@ inline float dovi_reshape(float s, float3 ycc, constant DoviComp &c) {
     return clamp(v, 0.0, 1.0);
 }
 
-inline float3 dovi_to_nits(float3 ycc, float2 uv, constant DoviParams &d, constant DoviHDR10ExtUniforms &ext,
+inline float3 dovi_to_nits(float3 ycc, float2 uv, float4 chromaXform, constant DoviParams &d, constant DoviHDR10ExtUniforms &ext,
                              texture2d<float> el0, texture2d<float> el1, sampler s) {
     float3 r = float3(dovi_reshape(ycc.x, ycc, d.comp[0]), dovi_reshape(ycc.y, ycc, d.comp[1]), dovi_reshape(ycc.z, ycc, d.comp[2]));
     if (ext.elParams.x > 0.5) {
-        float3 el = float3(el0.sample(s, uv).r, el1.sample(s, uv).rg) * ext.elParams.y;
+        float2 elChromaUV = clamp(uv * chromaXform.zw + chromaXform.xy, float2(0.0), float2(1.0));
+        float3 el = float3(el0.sample(s, uv).r, el1.sample(s, elChromaUV).rg) * ext.elParams.y;
         float elMax = max(ext.elParams.z, 255.0);
         float3 elCode = round(el * elMax);
         float3 dq = elCode - ext.nlqOffset.xyz;
@@ -397,7 +541,7 @@ inline float3 dovi_to_nits(float3 ycc, float2 uv, constant DoviParams &d, consta
     return max((d.lms2rgb * float4(lms, 0.0)).rgb, 0.0);             // linear BT.2020 nits
 }
 
-// ---------- sampling ----------
+// ---------- sampling (with exact AVChromaLocation chroma siting for both even & odd dimensions) ----------
 inline float lanczos3(float x) {
     x = abs(x);
     if (x < 1e-5) return 1.0;
@@ -415,17 +559,29 @@ inline float4 resample(texture2d<float> tex, float2 uv, sampler s, bool highQual
     }
     return value / max(weight, 1e-6);
 }
-inline float3 sampleYUV(float2 uv, texture2d<float> t0, texture2d<float> t1, texture2d<float> t2, sampler s, bool highQuality) {
+inline float3 sampleYUV(float2 uv, float4 chromaXform, texture2d<float> t0, texture2d<float> t1, texture2d<float> t2, sampler s, bool highQuality) {
     float y = resample(t0, uv, s, highQuality).r;
-    float2 c = kPlanar ? float2(resample(t1, uv, s, highQuality).r, resample(t2, uv, s, highQuality).r) : resample(t1, uv, s, highQuality).rg;
+    float2 cuv = clamp(uv * chromaXform.zw + chromaXform.xy, float2(0.0), float2(1.0));
+    float2 c = kPlanar ? float2(resample(t1, cuv, s, highQuality).r, resample(t2, cuv, s, highQuality).r) : resample(t1, cuv, s, highQuality).rg;
     return float3(y, c);
 }
 
-inline float3 apply_eq(float3 rgb, float4 eq0, float4 eq1) {
+// True zero-mean triangular-PDF (TPDF) dithering in [-1, +1] LSB using two uncorrelated hash channels.
+inline float tpdf_dither(float2 pos) {
+    float2 p1 = fract(pos * float2(0.1031, 0.1030));
+    p1 += dot(p1, p1.yx + 33.33);
+    float u1 = fract((p1.x + p1.y) * p1.x);
+    float2 p2 = fract((pos + float2(53.7, 97.1)) * float2(0.1031, 0.11369));
+    p2 += dot(p2, p2.yx + 19.19);
+    float u2 = fract((p2.x + p2.y) * p2.y);
+    return u1 - u2;
+}
+
+inline float3 apply_eq(float3 rgb, float4 eq0, float4 eq1, float3 lumaW) {
     if (eq1.z < 0.5) return rgb;
     float3 c = (rgb - 0.5) * eq0.y + 0.5 + eq0.x;
     c = pow(max(c, 0.0), 1.0 / max(eq0.w, 0.05));
-    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float y = dot(c, lumaW);
     float3 chroma = c - y;
     float3 k = float3(0.57735027);
     float3 rot = chroma * eq1.x + cross(k, chroma) * eq1.y + k * dot(k, chroma) * (1.0 - eq1.x);
@@ -442,30 +598,59 @@ fragment float4 videoFragment(VSOut in [[stage_in]],
                               constant DoviParams &dovi [[buffer(1)]],
                               constant DoviHDR10ExtUniforms &ext [[buffer(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float3 x = sampleYUV(in.uv, t0, t1, t2, s, u.p2.y > 0.5) * u.p0.x;
-    float3 rgbp = (u.yuv * float4(x, 1.0)).rgb;          // non-linear R'G'B'
+    float3 srcLuma = u.srcLuma.xyz;
+    float3 outLuma = u.outLuma.xyz;
+    int decodeFlags = int(u.srcLuma.w + 0.5);
+    bool isBT2020CL = (decodeFlags & 1) != 0;
+    bool srcIsBT2020 = (decodeFlags & 2) != 0;
+    int srcTransfer = int(u.outLuma.w + 0.5);
+    float3 x = sampleYUV(in.uv, u.chroma, t0, t1, t2, s, u.p2.y > 0.5) * u.p0.x;
+    float3 rgbp = (u.yuv * float4(x, 1.0)).rgb;          // non-linear R'G'B' (or normalized Yc',Cbc',Crc' for CL)
+    if (isBT2020CL) {
+        rgbp = bt2020_cl_to_rgbp(rgbp);
+    }
     if (kMode == 0) {
         float3 out0 = saturate(rgbp);
-        if (u.eq1.z > 0.5) out0 = saturate(apply_eq(out0, u.eq0, u.eq1));
-        return float4(out0, 1.0);                        // SDR passthrough: tag layer with source colorspace
+        if (u.eq1.w > 0.5 || srcTransfer != 0) {
+            // Decode source EOTF (linear, SMPTE 428 / DCI 2.6, or sRGB), apply Bradford/gamut matrix if needed, encode to sRGB.
+            float3 lin0;
+            if (srcTransfer == 1) lin0 = out0;
+            else if (srcTransfer == 2) lin0 = pow(out0, 2.6);
+            else lin0 = srgb_to_linear(out0);
+            if (u.eq1.w > 0.5) {
+                lin0 = (u.gamut * float4(lin0, 0.0)).rgb;
+                lin0 = gamut_compress(lin0, 1.0, outLuma);
+            }
+            out0 = saturate(linear_to_srgb(lin0));
+        }
+        if (u.eq1.z > 0.5) out0 = saturate(apply_eq(out0, u.eq0, u.eq1, outLuma));
+        if (u.p2.x > 0.0) out0 = saturate(out0 + tpdf_dither(in.pos.xy) * u.p2.x);
+        return float4(out0, 1.0);
     }
 
     float3 nits;
-    if (kMode == 4) nits = dovi_to_nits(x, in.uv, dovi, ext, el0, el1, s);
+    if (kMode == 4) nits = dovi_to_nits(x, in.uv, u.chroma, dovi, ext, el0, el1, s);
     else if (kMode == 1) nits = pq_eotf(saturate(rgbp));
-    else if (kMode == 2) nits = hlg_ootf(hlg_inv_oetf(saturate(rgbp)), u.p1.z);
+    else if (kMode == 2) nits = hlg_ootf(hlg_inv_oetf(saturate(rgbp)), u.p1.z, srcLuma);
+    else if (srcTransfer == 1) nits = saturate(rgbp) * u.p1.y;
+    else if (srcTransfer == 2) nits = pow(saturate(rgbp), 2.6) * u.p1.y;
     else nits = pow(saturate(rgbp), 2.4) * u.p1.y;       // SDR (BT.1886) -> nits at sdrWhite
 
-    if (kMode != 3) nits = tonemap(nits, u, ext, in.uv);
+    if (kMode != 3) nits = tonemap(nits, u, ext, in.uv, srcLuma, srcIsBT2020);
     if (kMode == 4) nits = apply_dovi_trim(nits, ext, u.p0.w);
-    float3 lin = (u.gamut * float4(nits, 0.0)).rgb;      // -> output primaries (709 for SDR displays, P3 for EDR)
-    lin = gamut_compress(lin, u.p0.w);
+    float3 lin = (u.gamut * float4(nits, 0.0)).rgb;      // -> output primaries (709 / P3 / 2020)
+    lin = gamut_compress(lin, u.p0.w, outLuma);
     float3 out = lin / u.p1.w;                           // extended linear: 1.0 = outScale nits
     if (u.eq1.z > 0.5) {
         float peak = max(max(out.r, max(out.g, out.b)), 1.0);
         float3 norm = pow(saturate(out / peak), 1.0 / 2.2);
-        norm = saturate(apply_eq(norm, u.eq0, u.eq1));
+        norm = saturate(apply_eq(norm, u.eq0, u.eq1, outLuma));
         out = pow(norm, 2.2) * peak;
+    }
+    if (u.p2.x > 0.0) {
+        // Output target is 8-bit sRGB (.bgra8Unorm_srgb): scale TPDF dither by sRGB slope in linear domain.
+        float3 dLdS = max(float3(1.0 / 12.92), 2.4 * pow(saturate(out), float3(1.4 / 2.4)) / 1.055);
+        out = max(out + tpdf_dither(in.pos.xy) * u.p2.x * dLdS, 0.0);
     }
     return float4(out, 1.0);
 }
@@ -480,7 +665,7 @@ fragment float4 overlayFragment(VSOut in [[stage_in]], texture2d<float> tex [[te
 
 // ---------- subtitles: instanced quads sampling an R8 alpha atlas (libass) or RGBA textures (bitmap subs) ----------
 struct SubQuad { float4 rect; float4 uv; float4 color; };   // rect: NDC x0,y0,x1,y1 ; uv: u0,v0(top),u1,v1(bottom)
-struct SubUniforms { float4x4 gamut; float4 p; };          // p.x = linear output (0/1), p.y = gain (output units)
+struct SubUniforms { float4x4 gamut; float4 p; };          // p.x = linear output (0/1), p.y = gain (output units), p.z = sdrGamutConvert (0/1)
 struct SubVSOut { float4 pos [[position]]; float2 uv; float4 color; };
 
 vertex SubVSOut subVertex(uint vid [[vertex_id]], uint iid [[instance_id]], const device SubQuad *quads [[buffer(0)]]) {
@@ -491,9 +676,16 @@ vertex SubVSOut subVertex(uint vid [[vertex_id]], uint iid [[instance_id]], cons
 }
 
 inline float3 subColor(float3 c, constant SubUniforms &u) {
-    if (u.p.x < 0.5) return c;
-    float3 lin = pow(c, 2.2);                       // sRGB-ish -> linear
-    return (u.gamut * float4(lin, 0)).rgb * u.p.y;  // to output primaries, scaled to subtitle brightness
+    if (u.p.x >= 0.5) {
+        float3 lin = srgb_to_linear(c);
+        return max((u.gamut * float4(lin, 0.0)).rgb, 0.0) * u.p.y;
+    }
+    if (u.p.z >= 0.5) {
+        float3 lin = srgb_to_linear(c);
+        float3 mapped = max((u.gamut * float4(lin, 0.0)).rgb, 0.0);
+        return saturate(linear_to_srgb(mapped));
+    }
+    return c;
 }
 
 fragment float4 subAlphaFragment(SubVSOut in [[stage_in]], texture2d<float> atlas [[texture(0)]], constant SubUniforms &u [[buffer(0)]]) {

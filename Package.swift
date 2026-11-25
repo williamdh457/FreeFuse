@@ -33,7 +33,7 @@ let package = Package(
                 .unsafeFlags(["-L\(doviLib)", "-L\(brewLib)", "-Xlinker", "-rpath", "-Xlinker", brewLib]),
                 .linkedFramework("Metal"), .linkedFramework("MetalFX"), .linkedFramework("CoreVideo"),
                 .linkedFramework("VideoToolbox"), .linkedFramework("CoreMedia"), .linkedFramework("AVFoundation"),
-                .linkedFramework("QuartzCore"), .linkedFramework("AppKit"),
+                .linkedFramework("QuartzCore"), .linkedFramework("AppKit"), .linkedFramework("MetalPerformanceShaders"),
             ]
         ),
         .executableTarget(

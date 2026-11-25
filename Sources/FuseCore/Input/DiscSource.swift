@@ -5,17 +5,39 @@ import Foundation
 /// Infuse: FCBlurayDemuxingStream / FCBlurayDemuxingIO. Menus are not supported (title playback only).
 public final class BluraySource: ByteSource, @unchecked Sendable {
     private var bd: OpaquePointer?
+    private let imageBlocks: OpticalImageBlocks?
     public let titles: [(index: UInt32, duration: Double, chapters: [Chapter])]
     private var selectedIndex = 0
     private var byteCount: Int64?
+    private var timeline: BlurayBranchTimeline?
     private var cancelled = false
     private let lock = NSLock()
     public var selected: Int { lock.lock(); defer { lock.unlock() }; return selectedIndex }
     public var size: Int64? { lock.lock(); defer { lock.unlock() }; return byteCount }
+    var branchTimeline: BlurayBranchTimeline? { lock.withLock { timeline } }
 
-    public init(path: String, title: Int? = nil) throws {
+    public convenience init(path: String, title: Int? = nil) throws {
         guard let bd = bd_open(path, nil) else { throw FFError(code: -1, context: "bd_open \(path)") }
+        try self.init(disc: bd, blocks: nil, title: title)
+    }
+
+    convenience init(image: OpticalImageBlocks) throws {
+        guard let disc = bd_init() else { throw FFError(code: -1, context: "Blu-ray image reader allocation failed") }
+        let opaque = Unmanaged.passUnretained(image).toOpaque()
+        guard bd_open_stream(disc, opaque, { context, buffer, lba, count in
+            guard let context, let buffer, lba >= 0, count >= 0 else { return -1 }
+            let reader = Unmanaged<OpticalImageBlocks>.fromOpaque(context).takeUnretainedValue()
+            return reader.copyBlocks(lba: UInt32(lba), count: UInt32(count), to: buffer)
+        }) != 0 else {
+            bd_close(disc)
+            throw FFError(code: -1, context: "No Blu-ray volume in remote image")
+        }
+        try self.init(disc: disc, blocks: image, title: nil)
+    }
+
+    private init(disc bd: OpaquePointer, blocks: OpticalImageBlocks?, title: Int?) throws {
         self.bd = bd
+        self.imageBlocks = blocks
         var n = bd_get_titles(bd, 0x03 /* TITLES_RELEVANT */, 60)
         if n == 0 { n = bd_get_titles(bd, 0x03, 0) }
         var list: [(UInt32, Double, [Chapter])] = []
@@ -24,7 +46,8 @@ public final class BluraySource: ByteSource, @unchecked Sendable {
             let t = ti.pointee
             var chapters: [Chapter] = []
             for c in 0..<Int(t.chapter_count) {
-                let ch = t.chapters[c]
+                guard let chapterTable = t.chapters else { break }
+                let ch = chapterTable[c]
                 let start = Double(ch.start) / 90000, dur = Double(ch.duration) / 90000
                 chapters.append(Chapter(id: c, start: start, end: start + dur, title: ch.chapter_name.map { String(cString: $0) } ?? "Chapter \(c + 1)"))
             }
@@ -46,6 +69,26 @@ public final class BluraySource: ByteSource, @unchecked Sendable {
         guard bd_select_title(bd, titles[i].index) != 0 else { throw FFError(code: -1, context: "bd_select_title") }
         selectedIndex = i
         byteCount = Int64(bd_get_title_size(bd))
+        timeline = nil
+        if let details = bd_get_title_info(bd, titles[i].index, bd_get_current_angle(bd)) {
+            defer { bd_free_title_info(details) }
+            let info = details.pointee
+            if (2...4096).contains(info.clip_count), let clips = info.clips {
+                timeline = BlurayBranchTimeline(items: (0..<Int(info.clip_count)).map { index in
+                    let clip = clips[index]
+                    return .init(packets: clip.pkt_count, start90k: clip.start_time, in90k: clip.in_time, out90k: clip.out_time)
+                }, titleSize: byteCount ?? 0)
+            }
+        }
+    }
+
+    func byteOffset(at seconds: Double) -> Int64? {
+        lock.withLock {
+            guard !cancelled, let timeline, seconds.isFinite else { return nil }
+            let tick = UInt64(min(max(0, seconds), max(0, timeline.duration - 0.001)) * 90_000)
+            let offset = bd_seek_time(bd, tick)
+            return offset >= 0 && offset < (byteCount ?? 0) ? offset : nil
+        }
     }
 
     public var mainChapters: [Chapter] { lock.lock(); defer { lock.unlock() }; return titles[selectedIndex].chapters }
@@ -64,7 +107,7 @@ public final class BluraySource: ByteSource, @unchecked Sendable {
         d.count = Int(n)
         return d
     }
-    public func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    public func cancel() { imageBlocks?.cancel(); lock.lock(); cancelled = true; lock.unlock() }
 }
 
 public enum DiscDetector {
@@ -197,7 +240,7 @@ public struct DVDProgramChain: Sendable {
 /// A missing IFO falls back to the complete VOB set. An existing invalid/unsupported IFO
 /// is reported instead of silently playing a different title or every camera angle.
 public final class DVDSource: ByteSource, @unchecked Sendable {
-    private let input: ConcatSource
+    private let input: any ByteSource
     private let ranges: [(logical: Int64, physical: Int64, length: Int64)]
     private let lock = NSLock()
     private var cancelled = false
@@ -206,17 +249,25 @@ public final class DVDSource: ByteSource, @unchecked Sendable {
     public let programChains: [DVDProgramChain]
     public let selectedProgramChain: Int?
 
-    public init(paths: [String], programChain: Int? = nil) throws {
+    public convenience init(paths: [String], programChain: Int? = nil) throws {
         guard let first = paths.first, !paths.isEmpty else { throw FFError(code: -1, context: "empty DVD title set") }
-        input = try ConcatSource(paths: paths)
+        let input = try ConcatSource(paths: paths)
         let directory = URL(fileURLWithPath: first).deletingLastPathComponent()
         let prefix = String(URL(fileURLWithPath: first).lastPathComponent.prefix(6))
         let ifo = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil))?
             .first { $0.lastPathComponent.caseInsensitiveCompare(prefix + "_0.IFO") == .orderedSame }
-        if let ifo {
-            let metadataSize = try ifo.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let metadata = try ifo.map { url in
+            let metadataSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard metadataSize <= 16 << 20 else { throw FFError(code: -1, context: "DVD IFO exceeds size limit") }
-            programChains = try DVDProgramChain.parse(Data(contentsOf: ifo))
+            return try Data(contentsOf: url)
+        }
+        try self.init(input: input, metadata: metadata, programChain: programChain)
+    }
+
+    init(input: any ByteSource, metadata: Data?, programChain: Int? = nil) throws {
+        self.input = input
+        if let metadata {
+            programChains = try DVDProgramChain.parse(metadata)
             let selected: DVDProgramChain
             if let programChain {
                 guard let requested = programChains.first(where: { $0.index == programChain }) else { throw FFError(code: -1, context: "invalid DVD program chain index") }
@@ -252,5 +303,5 @@ public final class DVDSource: ByteSource, @unchecked Sendable {
         }
         return result
     }
-    public func cancel() { lock.lock(); cancelled = true; input.cancel(); lock.unlock() }
+    public func cancel() { input.cancel(); lock.lock(); cancelled = true; lock.unlock() }
 }

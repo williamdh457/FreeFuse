@@ -114,6 +114,16 @@ final class PluginSandboxTests: XCTestCase {
         case "ok":
             let r = runSingle(urlString: "https://\\(host):\\(port)/ok")
             print(String(data: try encoder.encode(r), encoding: .utf8)!)
+        case "binary":
+            let sem = DispatchSemaphore(value: 0)
+            client.perform(method: "GET", urlString: "https://\\(host):\\(port)/binary", body: nil,
+                           headers: ["X-FreeFuse-Test": "binary-fixture"]) { response in
+                if response.ok && response.status == 200, let data = response.rawBody {
+                    print(data.base64EncodedString())
+                }
+                sem.signal()
+            }
+            guard sem.wait(timeout: .now() + 10) == .success else { exit(4) }
         case "redirect-private":
             let r = runSingle(urlString: "https://\\(host):\\(port)/redirect-private")
             print(String(data: try encoder.encode(r), encoding: .utf8)!)
@@ -412,6 +422,15 @@ final class PluginSandboxTests: XCTestCase {
         let succeeded = concRes.filter { $0.ok && $0.status == 200 }
         XCTAssertEqual(rejected.count, 2, "6 个并发请求中应有 2 个超过上限被立即拒绝，实际：\(concRes)")
         XCTAssertEqual(succeeded.count, 4, "前 4 个并发请求应正常完成，实际：\(concRes)")
+    }
+
+    func testCustomHTTPSHeaderAndBinaryResponse() throws {
+        let harnessURL = try ensureHTTPSHarnessBinary()
+        let server = try LocalTestTLSServer(hostname: "test-origin.freefuse.invalid")
+        defer { server.stop() }
+        let output = try runHarness(harnessURL, args: ["binary", server.certDERURL.path, "\(server.port)", server.hostname])
+        let base64 = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(Data(base64Encoded: base64), Data([0x00, 0xff, 0x89]))
     }
 
     // MARK: - 4. Single-Read Verified Script Bytes (Eliminates TOCTOU) & Independent Screenshot Permission
@@ -1647,6 +1666,14 @@ private final class LocalTestTLSServer {
                 if self.path.startswith("/ok"):
                     body = b'{"ok":true}'
                     self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/binary":
+                    allowed = self.headers.get("X-FreeFuse-Test") == "binary-fixture"
+                    body = bytes([0, 255, 137]) if allowed else b""
+                    self.send_response(200 if allowed else 400)
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Connection", "close")
                     self.end_headers()

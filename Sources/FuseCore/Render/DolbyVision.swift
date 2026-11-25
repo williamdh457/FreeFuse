@@ -51,23 +51,49 @@ public struct DoviTrimPass: Equatable, Sendable {
         }
     }
 
-    /// Default primaries for standard CMv4.0 L8 `target_display_index` values when L10 is absent.
-    static func defaultL8Primaries(forDisplayIndex index: Int) -> ColorPrimaries {
+    /// Official CMv4.0 L8 `target_display_index` presets verified against `quietvoid/dovi_tool` 2.3.4
+    /// (`level8.rs::trim_target_nits`, `level10.rs::PRESET_TARGET_DISPLAYS`, `cmv4_2_xml_510.xml`).
+    struct L8PresetTarget: Equatable, Sendable {
+        let peakNits: Double
+        let minNits: Double
+        let primaries: ColorPrimaries
+        let isCinema: Bool
+    }
+
+    static func presetTarget(forDisplayIndex index: Int) -> L8PresetTarget? {
         switch index {
-        case 0, 16: return .bt709
-        case 1, 2, 3, 4, 5, 6, 7, 18, 21, 27, 28: return .p3
-        case 37, 38, 42, 48, 49: return .bt2020
-        default: return .unknown
+        case 1:  return L8PresetTarget(peakNits: 100,  minNits: 0.005, primaries: .bt709,  isCinema: false)
+        case 16: return L8PresetTarget(peakNits: 48,   minNits: 0.005, primaries: .dciP3,  isCinema: true)
+        case 18: return L8PresetTarget(peakNits: 48,   minNits: 0.005, primaries: .p3,     isCinema: true)
+        case 21: return L8PresetTarget(peakNits: 48,   minNits: 0.005, primaries: .p3,     isCinema: true)
+        case 24: return L8PresetTarget(peakNits: 300,  minNits: 0,     primaries: .p3,     isCinema: false)
+        case 25: return L8PresetTarget(peakNits: 300,  minNits: 0,     primaries: .bt2020, isCinema: false)
+        case 27: return L8PresetTarget(peakNits: 600,  minNits: 0,     primaries: .p3,     isCinema: false)
+        case 28: return L8PresetTarget(peakNits: 600,  minNits: 0,     primaries: .bt2020, isCinema: false)
+        case 37: return L8PresetTarget(peakNits: 2000, minNits: 0,     primaries: .p3,     isCinema: false)
+        case 38: return L8PresetTarget(peakNits: 2000, minNits: 0,     primaries: .bt2020, isCinema: false)
+        case 42: return L8PresetTarget(peakNits: 108,  minNits: 0.005, primaries: .p3,     isCinema: true)
+        case 48: return L8PresetTarget(peakNits: 1000, minNits: 0,     primaries: .p3,     isCinema: false)
+        case 49: return L8PresetTarget(peakNits: 1000, minNits: 0,     primaries: .bt2020, isCinema: false)
+        default: return nil
         }
+    }
+
+    static func defaultL8Primaries(forDisplayIndex index: Int) -> ColorPrimaries {
+        presetTarget(forDisplayIndex: index)?.primaries ?? .unknown
     }
 
     /// PQ-domain linear interpolation across trim levels sorted by `targetPeakNits`.
     /// When multiple trims share the same target peak (within 0.5 nits), prefers:
     /// 1) matching `targetPrimaries` (when specified), 2) L8 over L2, 3) closest `targetMinNits`.
+    /// When `sourcePeakNits` (the mastering display peak) is supplied and exceeds the highest explicit
+    /// trim target, an implicit neutral anchor is inserted at `sourcePeakNits` per Dolby Vision CM v2.9/v4.0
+    /// so HDR displays do not inherit 100-nit SDR trims.
     /// Returns `nil` when the resolved trim is neutral.
     public static func interpolated(from trims: [DoviTrimPass], targetPeakNits: Double,
                                     targetPrimaries: ColorPrimaries = .unknown,
-                                    targetMinNits: Double = 0) -> DoviTrimPass? {
+                                    targetMinNits: Double = 0,
+                                    sourcePeakNits: Double? = nil) -> DoviTrimPass? {
         guard !trims.isEmpty else { return nil }
         func isBetterSamePeak(_ candidate: DoviTrimPass, than current: DoviTrimPass) -> Bool {
             if targetPrimaries != .unknown {
@@ -97,6 +123,10 @@ public struct DoviTrimPass: Equatable, Sendable {
             } else {
                 deduped.append(trim)
             }
+        }
+        if let masterPeak = sourcePeakNits, masterPeak.isFinite, masterPeak > 0,
+           let highest = deduped.last, masterPeak > highest.targetPeakNits + 1.0 {
+            deduped.append(DoviTrimPass(targetPeakNits: masterPeak, targetMinNits: targetMinNits, targetPrimaries: targetPrimaries, level: highest.level))
         }
         let result: DoviTrimPass
         if targetPeakNits <= deduped[0].targetPeakNits {
@@ -162,6 +192,8 @@ public struct DoviNLQParams: Equatable, Sendable {
 public struct DoviRenderMetadata: Sendable {
     public let shaderBytes: Data
     public let maximumNits: Double
+    /// Static mastering display maximum luminance from `source_max_pq` (used to anchor L2/L8 trim interpolation).
+    public let sourceMaxNits: Double
     public let minimumNits: Double
     public let l1MinNits: Double
     public let l1AvgNits: Double
@@ -170,10 +202,12 @@ public struct DoviRenderMetadata: Sendable {
     public let isFEL: Bool
 
     public init(shaderBytes: Data, maximumNits: Double, minimumNits: Double,
+                sourceMaxNits: Double? = nil,
                 l1MinNits: Double = 0, l1AvgNits: Double = 0,
                 trims: [DoviTrimPass] = [], nlq: DoviNLQParams? = nil, isFEL: Bool = false) {
         self.shaderBytes = shaderBytes
         self.maximumNits = maximumNits
+        self.sourceMaxNits = sourceMaxNits ?? maximumNits
         self.minimumNits = minimumNits
         self.l1MinNits = l1MinNits
         self.l1AvgNits = l1AvgNits
@@ -305,11 +339,6 @@ struct DoviParams {
 
         func norm12(_ v: UInt16) -> Float { Float((Double(v) - 2048.0) / 2048.0) }
         func normMS(_ v: Int16) -> Float { v < 0 ? 0 : Float((Double(v) - 2048.0) / 2048.0) }
-        // Standard Dolby Vision target_display_index -> peak nits mapping when L10 is absent
-        let l8DefaultNits: [UInt8: Double] = [
-            0: 100, 1: 600, 2: 1000, 3: 2000, 4: 4000, 5: 300, 6: 500, 7: 800,
-            16: 100, 18: 600, 21: 1000, 27: 2000, 28: 4000, 37: 100, 38: 600, 42: 1000, 48: 1000, 49: 600
-        ]
         struct L10Target {
             let maxNits: Double
             let minNits: Double
@@ -346,10 +375,16 @@ struct DoviParams {
                     ))
                 }
             } else if ext.level == 8 {
+                let idx = Int(ext.l8.target_display_index)
                 let l10 = l10Targets[ext.l8.target_display_index]
-                let targetNits = l10?.maxNits ?? l8DefaultNits[ext.l8.target_display_index] ?? 100.0
-                let targetMin = l10?.minNits ?? 0
-                let targetPrimaries = l10?.primaries ?? DoviTrimPass.defaultL8Primaries(forDisplayIndex: Int(ext.l8.target_display_index))
+                let preset = DoviTrimPass.presetTarget(forDisplayIndex: idx)
+                // Skip cinema-only presets (48/108-nit DCI theater) and unknown indices without L10 on consumer displays.
+                if l10 == nil {
+                    guard let preset, !preset.isCinema else { continue }
+                }
+                let targetNits = l10?.maxNits ?? preset!.peakNits
+                let targetMin = l10?.minNits ?? preset?.minNits ?? 0
+                let targetPrimaries = l10?.primaries ?? preset?.primaries ?? .unknown
                 trims.append(DoviTrimPass(
                     targetPeakNits: targetNits,
                     targetMinNits: targetMin,
@@ -388,6 +423,7 @@ struct DoviParams {
             shaderBytes: shaderBytes,
             maximumNits: l1Max.map { min($0, staticMax) } ?? staticMax,
             minimumNits: staticMin,
+            sourceMaxNits: staticMax,
             l1MinNits: l1Min,
             l1AvgNits: l1Avg,
             trims: trims,

@@ -14,6 +14,8 @@ public struct OpenOptions: Sendable {
     /// HLS manifests and segments use bounded, same-origin authenticated HTTP resources.
     public var nestedHTTP = false
     var nestedHTTPConfiguration: URLSessionConfiguration?
+    /// HTTP transport policy shared by primary input and any nested resources it opens.
+    public var httpConfiguration: URLSessionConfiguration?
     /// Custom byte source (Blu-ray, DVD concat, ...). Takes precedence over the URL.
     public var source: ByteSource?
     public var formatHint: String?
@@ -22,10 +24,16 @@ public struct OpenOptions: Sendable {
     /// Re-resolves expiring temporary links (cloud drives) on rejection or shortly before `linkExpires`.
     public var linkRefresher: HTTPLinkRefresher?
     public var linkExpires: Date?
-    /// Follow CDN redirects to other hosts (Authorization/Cookie are not forwarded there).
+    /// Follow CDN redirects to other hosts (Authorization/Cookie/X-Emby/X-Plex/X-ZSpace are not forwarded there).
     public var allowCrossOriginRedirects = false
+    /// Allow public multi-CDN playlists/segments/keys for HLS while stripping auth headers and blocking HTTPS downgrades.
+    public var allowCrossOriginHLS = true
+    /// Recovery policy forwarded to HTTPSource and NestedHTTPInput.
+    public var recoveryPolicy = HTTPRecoveryPolicy()
     /// Enable interactive Blu-ray / DVD menu mode when opening a disc.
     public var discInteractiveMenus = false
+    /// Source names can identify optical images even if the signed resource URL cannot.
+    public var remoteOpticalImage = false
     /// Bounded probe deadline (seconds) for interactive disc streams to prevent infinite still frames from hanging open.
     public var interactiveProbeTimeout: TimeInterval = 8.0
     public init() {}
@@ -57,11 +65,16 @@ public final class Demuxer: @unchecked Sendable {
         set { errorLock.lock(); storedFailure = newValue; errorLock.unlock() }
     }
     public var onSeekCompleted: ((Double) -> Void)?
+    var captionPrerollEnabled = false
+    var onSeekCaptionPreroll: ((_ captions: [(time: Double, data: Data)], _ serial: Int) -> Void)?
     public private(set) var bytesRead: Int64 = 0
     public private(set) var input: CachingInput?
     private var directInput: DirectSequentialInput?
     public private(set) var discMenu: DiscMenuController?
     private var nestedInput: NestedHTTPInput?
+    private var bluraySource: BluraySource?
+    private var blurayTimeline: BlurayBranchTimeline?
+    private var branchPositionByStream: [Int32: Int64] = [:]
 
     private lazy var needsSeekPreroll: Bool = {
         let n = info.formatName
@@ -100,6 +113,28 @@ public final class Demuxer: @unchecked Sendable {
             case nil: break
             }
         }
+        let remoteURL = URL(string: url)
+        let isRemote = url.contains("://") && remoteURL?.isFileURL == false
+        let remoteDisc = isRemote && !options.nestedHTTP && (options.remoteOpticalImage ||
+            ["iso", "img"].contains(remoteURL?.pathExtension.lowercased() ?? ""))
+        if remoteDisc {
+            let image: any ByteSource
+            if let supplied = options.source {
+                image = supplied
+            } else if let remoteURL, ["http", "https"].contains(remoteURL.scheme?.lowercased() ?? "") {
+                image = try HTTPSource(url: remoteURL, headers: options.headers,
+                    credential: options.credential.map { URLCredential(user: $0.user, password: $0.password, persistence: .none) },
+                    configuration: options.httpConfiguration, cancellationToken: options.cancellationToken,
+                    recoveryPolicy: options.recoveryPolicy, refresher: options.linkRefresher,
+                    expires: options.linkExpires, allowCrossOriginRedirects: options.allowCrossOriginRedirects)
+            } else {
+                throw FFError(code: -1, context: "Remote optical image requires a random access source")
+            }
+            let disc = try RemoteDiscImageSource(image: image, cancellation: options.cancellationToken)
+            options.source = disc
+            options.formatHint = disc.formatHint
+            discChapters = disc.chapters
+        }
         // Recognise an already-open interactive disc menu source passed via options.source
         // without re-opening the disc handle (used when rebuilding Demuxer on program switch).
         if self.discMenu == nil, let menu = options.source as? DiscMenuController {
@@ -109,6 +144,10 @@ public final class Demuxer: @unchecked Sendable {
                 else if menu is DVDMenuSource { options.formatHint = "mpeg" }
             }
         }
+        bluraySource = (options.source as? BluraySource)
+            ?? (options.source as? DiscImageSource)?.blurayReader
+            ?? (options.source as? RemoteDiscImageSource)?.blurayReader
+        blurayTimeline = bluraySource?.branchTimeline
         var fmt: UnsafeMutablePointer<AVFormatContext>? = avformat_alloc_context()
         var committed = false
         defer { if !committed { avformat_close_input(&fmt); input?.close(); directInput?.close(); nestedInput?.cancel() } }
@@ -138,18 +177,26 @@ public final class Demuxer: @unchecked Sendable {
         av_dict_set(&dict, "reconnect", "1", 0)
         av_dict_set(&dict, "reconnect_streamed", "1", 0)
         av_dict_set(&dict, "reconnect_delay_max", "5", 0)
-        if options.nestedHTTP {
+        if options.nestedHTTP || (options.httpConfiguration != nil && !remoteDisc) {
             guard let root = URL(string: url), ["http", "https"].contains(root.scheme?.lowercased() ?? "") else {
                 throw FFError(code: -1, context: "HLS requires an HTTP origin")
             }
-            nestedInput = NestedHTTPInput(url: root, headers: options.headers,
+            let hlsCache = options.streamingCache ?? StreamingCacheConfiguration(mode: .memoryOnly, memoryMB: options.cacheMB)
+            nestedInput = NestedHTTPInput(
+                url: root,
+                headers: options.headers,
                 credential: options.credential.map { URLCredential(user: $0.user, password: $0.password, persistence: .forSession) },
-                cancellation: options.cancellationToken ?? CancellationToken(), configuration: options.nestedHTTPConfiguration)
+                cancellation: options.cancellationToken ?? CancellationToken(),
+                configuration: options.httpConfiguration ?? options.nestedHTTPConfiguration,
+                allowCrossOrigin: options.allowCrossOriginHLS,
+                streamingCache: hlsCache,
+                recoveryPolicy: options.recoveryPolicy
+            )
             fmt!.pointee.opaque = Unmanaged.passUnretained(self).toOpaque()
-            fmt!.pointee.io_open = { context, output, url, flags, _ in
+            fmt!.pointee.io_open = { context, output, url, flags, options in
                 guard let context, let opaque = context.pointee.opaque, let url else { return ff_averror(EINVAL) }
                 let owner = Unmanaged<Demuxer>.fromOpaque(opaque).takeUnretainedValue()
-                return owner.nestedInput?.open(String(cString: url), output: output, flags: flags) ?? ff_averror(EIO)
+                return owner.nestedInput?.open(String(cString: url), output: output, flags: flags, options: options?.pointee) ?? ff_averror(EIO)
             }
             fmt!.pointee.io_close2 = { context, io in
                 guard let context, let opaque = context.pointee.opaque, let io else { return ff_averror(EINVAL) }
@@ -159,9 +206,12 @@ public final class Demuxer: @unchecked Sendable {
         }
         let path = url.hasPrefix("file://") ? (URL(string: url)?.path ?? url) : url
         var src = options.source
-        if src == nil, !options.nestedHTTP, options.useCachingInput, url.hasPrefix("http://") || url.hasPrefix("https://"), let u = URL(string: url) {
+        if src == nil, !options.nestedHTTP, options.useCachingInput || options.httpConfiguration != nil,
+           let u = URL(string: url), ["http", "https"].contains(u.scheme?.lowercased() ?? "") {
             src = try HTTPSource(url: u, headers: options.headers,
-                                 credential: options.credential.map { URLCredential(user: $0.user, password: $0.password, persistence: .forSession) }, cancellationToken: options.cancellationToken,
+                                 credential: options.credential.map { URLCredential(user: $0.user, password: $0.password, persistence: .forSession) },
+                                 configuration: options.httpConfiguration, cancellationToken: options.cancellationToken,
+                                 recoveryPolicy: options.recoveryPolicy,
                                  refresher: options.linkRefresher, expires: options.linkExpires, allowCrossOriginRedirects: options.allowCrossOriginRedirects)
         }
         if let src {
@@ -171,7 +221,8 @@ public final class Demuxer: @unchecked Sendable {
                 fmt!.pointee.pb = di.avio
                 fmt!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
             } else {
-                let ci = options.streamingCache.map { CachingInput(source: src, configuration: $0) } ?? CachingInput(source: src, cacheMB: options.cacheMB)
+                let ci = options.streamingCache.map { CachingInput(source: src, configuration: $0, cancellationToken: options.cancellationToken) }
+                    ?? CachingInput(source: src, cacheMB: options.cacheMB, cancellationToken: options.cancellationToken)
                 input = ci
                 fmt!.pointee.pb = ci.avio
                 fmt!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
@@ -248,6 +299,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         ctx = fmt
         info = Demuxer.buildInfo(fmt!, url: url)
+        if let blurayTimeline { info.duration = blurayTimeline.duration }
         if info.chapters.isEmpty, let discChapters { info.chapters = discChapters }
         committed = true
     }
@@ -335,14 +387,21 @@ public final class Demuxer: @unchecked Sendable {
 
             if let s = seekReq {
                 lastReadTime = -1; resyncStep = 0.5; lastPacketPosition = -1
-                let pending = performSeek(to: s.target, queues: qs, packet: pkt)
+                let (pending, captionPreroll) = performSeek(to: s.target, queues: qs, packet: pkt)
                 qs.values.forEach { $0.flush() }
+                if !captionPreroll.isEmpty {
+                    let streams = info.streams
+                    if let videoIndex = qs.keys.first(where: { streams.indices.contains($0) && streams[$0].type == .video }),
+                       let videoSerial = qs[videoIndex]?.serial {
+                        onSeekCaptionPreroll?(captionPreroll, videoSerial)
+                    }
+                }
                 for (index, packet) in pending { qs[index]?.put(packet) }
                 onSeekCompleted?(s.target)
                 continue
             }
 
-            let r = av_read_frame(ctx, pkt)
+            let r = readTimelinePacket(pkt)
             if r < 0 {
                 if let error = input?.lastError ?? directInput?.lastError { failure = error; return }
                 if resyncAfterCorruption() { continue }
@@ -367,6 +426,46 @@ public final class Demuxer: @unchecked Sendable {
 
     // MARK: - Corruption recovery
 
+    /// Apply clip offsets before downstream decoders and the seek pre-roll inspect timestamps.
+    func readTimelinePacket(_ packet: UnsafeMutablePointer<AVPacket>) -> Int32 {
+        let result = av_read_frame(ctx, packet)
+        guard result >= 0, let blurayTimeline, let ctx else { return result }
+        let index = packet.pointee.stream_index
+        guard index >= 0, index < ctx.pointee.nb_streams else { return result }
+        let position: Int64
+        if packet.pointee.pos >= 0 {
+            position = packet.pointee.pos
+            branchPositionByStream[index] = position
+        } else if let last = branchPositionByStream[index] {
+            position = last
+        } else {
+            return result
+        }
+        let clock90k = AVRational(num: 1, den: 90_000)
+        let avClock = AVRational(num: 1, den: AV_TIME_BASE)
+        let timeBase = stream(Int(index)).pointee.time_base
+        guard timeBase.num > 0, timeBase.den > 0 else { return result }
+        let start = ctx.pointee.start_time == AV_NOPTS ? 0 : av_rescale_q(ctx.pointee.start_time, avClock, timeBase)
+        func normalize(_ raw: Int64) -> Int64 {
+            guard raw != AV_NOPTS,
+                  let normalized = blurayTimeline.titleTimestamp90k(av_rescale_q(raw, timeBase, clock90k), at: position) else { return raw }
+            let (absolute, overflow) = av_rescale_q(normalized, clock90k, timeBase).addingReportingOverflow(start)
+            return overflow ? raw : absolute
+        }
+        packet.pointee.pts = normalize(packet.pointee.pts)
+        packet.pointee.dts = normalize(packet.pointee.dts)
+        return result
+    }
+
+    /// libavformat's timestamp index follows the unstitched PTS. Let libbluray choose the
+    /// title-relative access point and reseek FFmpeg's parser by byte offset.
+    private func seekBluray(at time: Double) -> Bool? {
+        guard blurayTimeline != nil else { return nil }
+        branchPositionByStream.removeAll(keepingCapacity: true)
+        guard let offset = bluraySource?.byteOffset(at: time), let ctx else { return false }
+        return av_seek_frame(ctx, -1, offset, AVSEEK_FLAG_BYTE) >= 0
+    }
+
     /// Latest audio/video timestamp read (seconds on the media timeline) and resync bookkeeping.
     private var lastReadTime: Double = -1
     private var resyncAttempts = 0
@@ -379,6 +478,7 @@ public final class Demuxer: @unchecked Sendable {
         guard currentCount != info.streams.count else { return }
         let existingChapters = info.chapters
         var updated = Demuxer.buildInfo(ctx, url: url)
+        if let blurayTimeline { updated.duration = blurayTimeline.duration }
         if updated.chapters.isEmpty && !existingChapters.isEmpty {
             updated.chapters = existingChapters
         }
@@ -417,6 +517,7 @@ public final class Demuxer: @unchecked Sendable {
         let target = lastReadTime + resyncStep
         resyncStep = min(resyncStep * 2, 30)
         guard target < info.duration - 0.5 else { return false }
+        if let sought = seekBluray(at: target) { return sought }
         let start = ctx!.pointee.start_time == AV_NOPTS ? 0 : ctx!.pointee.start_time
         let ts = Int64(target * Double(AV_TIME_BASE)) + start
         // Forward seek: land on the first keyframe at or after the damage.
@@ -431,7 +532,7 @@ public final class Demuxer: @unchecked Sendable {
     /// target, back off further (preroll grows ×3) until it is not, finally falling back to the start of the file.
     /// With a subtitle stream active, packets from up to 5 s earlier are scanned (not decoded) so a cue that began
     /// before the keyframe still shows. Returns packets already read so nothing is lost.
-    private func performSeek(to target: Double, queues qs: [Int: PacketQueue], packet pkt: UnsafeMutablePointer<AVPacket>) -> [(Int, Packet)] {
+    private func performSeek(to target: Double, queues qs: [Int: PacketQueue], packet pkt: UnsafeMutablePointer<AVPacket>) -> (pending: [(Int, Packet)], captionPreroll: [(time: Double, data: Data)]) {
         let startTime = ctx!.pointee.start_time == AV_NOPTS ? 0 : ctx!.pointee.start_time
         let startSeconds = Double(startTime) / Double(AV_TIME_BASE)
         func seconds(_ value: Int64, _ index: Int) -> Double? {
@@ -442,13 +543,14 @@ public final class Demuxer: @unchecked Sendable {
         // 50 ms margin: the container rescales `ts` into its own time base with round-to-nearest, which can otherwise
         // land one frame late on intra-only streams (e.g. MJPEG AVI at 25 fps).
         func seek(_ value: Double) {
+            if seekBluray(at: value) == true { return }
             let ts = Int64(max(0, value) * Double(AV_TIME_BASE)) + startTime
             if avformat_seek_file(ctx, -1, Int64.min, ts, ts, 0) < 0 { av_seek_frame(ctx, -1, ts, AVSEEK_FLAG_BACKWARD) }
         }
         let streams = info.streams
         let video = qs.keys.first { streams.indices.contains($0) && streams[$0].type == .video }
         let subtitles = Set(qs.keys.filter { streams.indices.contains($0) && streams[$0].type == .subtitle })
-        guard let video else { seek(target - 0.05); return [] }
+        guard let video else { seek(target - 0.05); return ([], []) }
 
         /// Reads until the first video packet (keyframe only when `requireKey`); earlier non-video packets are kept.
         var landedKeyPTS = AV_NOPTS
@@ -456,7 +558,7 @@ public final class Demuxer: @unchecked Sendable {
             var pending: [(Int, Packet)] = []
             var reads = 0
             while reads < 4_000, !stopFlag {
-                guard av_read_frame(ctx, pkt) >= 0 else { break }
+                guard readTimelinePacket(pkt) >= 0 else { break }
                 reads += 1
                 let index = Int(pkt.pointee.stream_index)
                 guard qs[index] != nil else { av_packet_unref(pkt); continue }
@@ -479,40 +581,62 @@ public final class Demuxer: @unchecked Sendable {
             var atFileStart = false
             landed = ([], nil, nil, false)
             for _ in 0..<7 {
-                if atFileStart { avformat_seek_file(ctx, -1, Int64.min, 0, 0, AVSEEK_FLAG_BYTE) } else { seek(target - preroll) }
+                if atFileStart {
+                    if seekBluray(at: 0) != true { avformat_seek_file(ctx, -1, Int64.min, 0, 0, AVSEEK_FLAG_BYTE) }
+                } else { seek(target - preroll) }
                 landed = readToVideo(requireKey: true)
                 // No flagged keyframe nearby (e.g. broadcast H.264 with recovery-point I-frames only): plain seek.
-                guard let key = landed.pts else { seek(target - 1.5); return [] }
+                guard let key = landed.pts else { seek(target - 1.5); return ([], []) }
                 // Accept when the keyframe is not after the target, or nothing earlier can exist.
                 if key <= target + 0.001 || atFileStart { break }
                 if target - preroll <= 0 { atFileStart = true } else { preroll = preroll * 3 + 2 }
             }
         } else {
             seek(target - 0.05)
-            if subtitles.isEmpty { return [] }
+            if subtitles.isEmpty && !captionPrerollEnabled { return ([], []) }
             landed = readToVideo(requireKey: false)
         }
-        guard !subtitles.isEmpty, let keyPTS = landed.pts, let keyDTS = landed.dts, keyPTS > 0.05 else { return landed.pending }
+        guard (!subtitles.isEmpty || captionPrerollEnabled), let keyPTS = landed.pts, let keyDTS = landed.dts, keyPTS > 0.05 else {
+            return (landed.pending, [])
+        }
 
-        // Subtitle preroll: rescan from (keyframe − 5 s) up to the keyframe, keeping only subtitle packets that are
-        // still on screen at `target` (and audio close to the keyframe). Video is not decoded twice.
+        // Subtitle & closed-caption preroll: rescan from (keyframe − 5 s) up to the keyframe, keeping subtitle packets
+        // still on screen at `target` and extracting A/53 CEA-608/708 triplets without decoding preroll video pixels.
+        let vpar = stream(video).pointee.codecpar.pointee
+        let videoCodec = vpar.codec_id
+        let isHEVC = videoCodec == AV_CODEC_ID_HEVC
+        let isH26x = videoCodec == AV_CODEC_ID_H264 || isHEVC
+        let extradata = (vpar.extradata != nil && vpar.extradata_size > 0)
+            ? Data(bytes: vpar.extradata!, count: Int(vpar.extradata_size))
+            : Data()
+        let (isAnnexB, nalLengthSize) = CompressedVideoFormat.nalUnitLengthSize(codec: videoCodec, configuration: extradata)
         seek(min(keyPTS, target) - 5)
         var out: [(Int, Packet)] = []
+        var captionPreroll: [(time: Double, data: Data)] = []
         var reads = 0
         while reads < 20_000, !stopFlag {
-            guard av_read_frame(ctx, pkt) >= 0 else { break }
+            guard readTimelinePacket(pkt) >= 0 else { break }
             reads += 1
             let index = Int(pkt.pointee.stream_index)
             guard qs[index] != nil else { av_packet_unref(pkt); continue }
             if index == video {
-                // Recognise the landing keyframe by its pts: some demuxers only fill in dts when reading sequentially,
-                // so a dts captured at the landing point is not comparable.
                 let pts = pkt.pointee.pts != AV_NOPTS ? pkt.pointee.pts : pkt.pointee.dts
                 let reached = landedKeyPTS != AV_NOPTS ? (pts != AV_NOPTS && pts >= landedKeyPTS && (pkt.pointee.flags & AV_PKT_FLAG_KEY != 0 || pts == landedKeyPTS))
                                                        : (pkt.pointee.dts != AV_NOPTS && pkt.pointee.dts >= keyDTS)
                 if reached {
                     out.append((index, Packet(moving: pkt)))
-                    return out   // back at the keyframe: normal reading continues from here
+                    captionPreroll.sort { $0.time < $1.time }
+                    return (out, captionPreroll)   // back at the keyframe: normal reading continues from here
+                }
+                if captionPrerollEnabled, let pktTime = seconds(pts, index) {
+                    var ccSize: Int = 0
+                    if let rawSide = av_packet_get_side_data(pkt, AV_PKT_DATA_A53_CC, &ccSize), (3...192).contains(ccSize) {
+                        captionPreroll.append((pktTime, Data(bytes: rawSide, count: ccSize)))
+                    } else if isH26x, pkt.pointee.size > 0, let rawData = pkt.pointee.data,
+                              let units = try? VideoBitstream.nalUnits(Data(bytes: rawData, count: Int(pkt.pointee.size)), lengthSize: nalLengthSize, annexB: isAnnexB),
+                              let triplets = CaptionUserData.triplets(in: units, hevc: isHEVC) {
+                        captionPreroll.append((pktTime, triplets))
+                    }
                 }
                 av_packet_unref(pkt); continue
             }
@@ -527,7 +651,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         // Could not get back to the keyframe (read limit / EOF): fall back to the plain landing.
         seek(target - 0.05)
-        return []
+        return ([], [])
     }
 
     // MARK: - Info
@@ -576,6 +700,12 @@ public final class Demuxer: @unchecked Sendable {
                     s.rotation = sd.pointee.data.withMemoryRebound(to: Int32.self, capacity: 9) { av_display_rotation_get($0) }
                     if s.rotation.isNaN { s.rotation = 0 }
                 }
+                let stereoSD = av_packet_side_data_get(par.coded_side_data, par.nb_coded_side_data, AV_PKT_DATA_STEREO3D)
+                let stereoBuf = stereoSD.flatMap { sd in
+                    sd.pointee.data.map { UnsafeRawBufferPointer(start: UnsafeRawPointer($0), count: Int(sd.pointee.size)) }
+                }
+                s.stereo3D = Stereo3DMode.detect(sideDataBytes: stereoBuf, filename: url)
+                s.stereo3DPacking = Stereo3DMode.detectPacking(filename: url)
             } else if type == .audio {
                 s.sampleRate = Int(par.sample_rate)
                 s.channels = Int(par.ch_layout.nb_channels)
@@ -607,23 +737,42 @@ public final class Demuxer: @unchecked Sendable {
     }
 }
 
+extension ChromaLocation {
+    static func from(_ loc: AVChromaLocation) -> ChromaLocation {
+        switch loc {
+        case AVCHROMA_LOC_LEFT: return .left
+        case AVCHROMA_LOC_CENTER: return .center
+        case AVCHROMA_LOC_TOPLEFT: return .topleft
+        case AVCHROMA_LOC_TOP: return .top
+        case AVCHROMA_LOC_BOTTOMLEFT: return .bottomleft
+        case AVCHROMA_LOC_BOTTOM: return .bottom
+        default: return .unspecified
+        }
+    }
+}
+
 extension ColorInfo {
     static func from(par p: UnsafeMutablePointer<AVCodecParameters>, bitDepth: Int) -> ColorInfo {
         let par = p.pointee
         var c = ColorInfo()
         c.bitDepth = bitDepth
+        c.rangeExplicit = (par.color_range == AVCOL_RANGE_JPEG || par.color_range == AVCOL_RANGE_MPEG)
         c.fullRange = par.color_range == AVCOL_RANGE_JPEG
+        c.chromaLocation = ChromaLocation.from(par.chroma_location)
         switch par.color_primaries {
-        case AVCOL_PRI_BT2020: c.primaries = .bt2020
-        case AVCOL_PRI_BT709: c.primaries = .bt709
-        case AVCOL_PRI_SMPTE170M, AVCOL_PRI_BT470BG, AVCOL_PRI_SMPTE240M: c.primaries = .bt601
-        case AVCOL_PRI_SMPTE432, AVCOL_PRI_SMPTE431: c.primaries = .p3
-        default: c.primaries = .unknown
+        case AVCOL_PRI_BT2020: c.primaries = .bt2020; c.primariesExplicit = true
+        case AVCOL_PRI_BT709: c.primaries = .bt709; c.primariesExplicit = true
+        case AVCOL_PRI_SMPTE170M, AVCOL_PRI_SMPTE240M: c.primaries = .bt601; c.primariesExplicit = true
+        case AVCOL_PRI_BT470BG: c.primaries = .bt601PAL; c.primariesExplicit = true
+        case AVCOL_PRI_SMPTE432: c.primaries = .p3; c.primariesExplicit = true
+        case AVCOL_PRI_SMPTE431: c.primaries = .dciP3; c.primariesExplicit = true
+        default: c.primaries = .unknown; c.primariesExplicit = false
         }
         switch par.color_trc {
         case AVCOL_TRC_SMPTE2084: c.transfer = .pq
         case AVCOL_TRC_ARIB_STD_B67: c.transfer = .hlg
         case AVCOL_TRC_LINEAR: c.transfer = .linear
+        case AVCOL_TRC_SMPTE428: c.transfer = .smpte428
         default: c.transfer = .sdr
         }
         switch par.color_space {
@@ -631,9 +780,11 @@ extension ColorInfo {
         case AVCOL_SPC_BT2020_CL: c.matrix = .bt2020c
         case AVCOL_SPC_BT709: c.matrix = .bt709
         case AVCOL_SPC_SMPTE170M, AVCOL_SPC_BT470BG: c.matrix = .bt601
+        case AVCOL_SPC_SMPTE240M: c.matrix = .smpte240m
         case AVCOL_SPC_RGB: c.matrix = .rgb
         default: c.matrix = .unknown
         }
+        if c.matrix == .rgb && !c.rangeExplicit { c.fullRange = true }
         let sd = par.coded_side_data, n = par.nb_coded_side_data
         if let m = av_packet_side_data_get(sd, n, AV_PKT_DATA_MASTERING_DISPLAY_METADATA) {
             let md = UnsafeRawPointer(m.pointee.data).assumingMemoryBound(to: AVMasteringDisplayMetadata.self).pointee

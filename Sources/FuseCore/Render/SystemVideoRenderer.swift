@@ -39,6 +39,10 @@ public final class SystemVideoRenderer: @unchecked Sendable {
     public var enqueuedUntil: Double { lock.lock(); defer { lock.unlock() }; return endTime }
     public var bufferedAhead: Double { max(0, enqueuedUntil - clock.time) }
     public var inputSerial: Int { input.serial }
+    func readyForPreroll(minimumSerial: Int, time: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return serial >= minimumSerial && (eof || endTime > time + 0.05)
+    }
 
     init(demuxer: Demuxer, streamIndex: Int, clock: MasterClock) throws {
         self.clock = clock

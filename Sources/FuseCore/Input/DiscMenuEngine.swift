@@ -117,14 +117,6 @@ public extension ByteSource {
 
 /// Thread-safe RGBA8888 canvas overlay that composites interactive disc menus onto the video frame via Metal.
 public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
-    private struct OverlayVideoVertexParams {
-        var rect: SIMD4<Float>
-        var rotation: Int32
-        var flipH: Int32
-        var flipV: Int32
-        var pad2: Int32 = 0
-    }
-
     private let lock = NSLock()
     private var width: Int = 0
     private var height: Int = 0
@@ -377,14 +369,14 @@ public final class DiscMenuOverlay: VideoOverlayRenderer, @unchecked Sendable {
                 vertex: "videoVertex",
                 fragment: "overlayFragment"
             ) else { return }
-            var params = OverlayVideoVertexParams(
+            var params = VideoRenderer.VideoVertexParams(
                 rect: ndcRect,
                 rotation: Int32(activeTransform.normalizedRotation),
                 flipH: activeTransform.flipH ? 1 : 0,
                 flipV: activeTransform.flipV ? 1 : 0
             )
             encoder.setRenderPipelineState(pipe)
-            encoder.setVertexBytes(&params, length: MemoryLayout<OverlayVideoVertexParams>.stride, index: 0)
+            encoder.setVertexBytes(&params, length: MemoryLayout<VideoRenderer.VideoVertexParams>.stride, index: 0)
         }
         encoder.setFragmentTexture(tex, index: 0)
         encoder.setFragmentBytes(&gain, length: MemoryLayout<Float>.stride, index: 0)

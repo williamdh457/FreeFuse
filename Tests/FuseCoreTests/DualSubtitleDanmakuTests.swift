@@ -35,6 +35,56 @@ final class DualSubtitleDanmakuTests: XCTestCase {
         XCTAssertTrue(ass.contains("Hello ｛World｝"))
     }
 
+    func testDanmakuAvoidanceReservesBottomBandAndDropsOverloadedLane() throws {
+        let items = (0..<120).map {
+            DanmakuItem(time: 0, mode: 4, fontSize: 25, colorRGB: 0xFFFFFF, text: "内容 \($0)")
+        }
+        let normal = DanmakuSettings(screenArea: 1, maxDensity: 200, avoidSubtitles: false)
+        let reserved = DanmakuSettings(screenArea: 1, maxDensity: 200)
+        let unrestricted = String(decoding: DanmakuParser.generateASS(items: items, settings: normal), as: UTF8.self)
+        let protected = String(decoding: DanmakuParser.generateASS(items: items, settings: reserved), as: UTF8.self)
+        XCTAssertTrue(unrestricted.contains("\\pos(960,1056)"))
+        XCTAssertTrue(protected.contains("\\pos(960,818)"))
+        XCTAssertFalse(protected.contains("\\pos(960,1056)"))
+        XCTAssertLessThan(protected.components(separatedBy: "Dialogue:").count, 25)
+    }
+
+    func testBitmapStyleFiltersForcedRectsAndPreservesCanvasGeometry() throws {
+        let image = BitmapSubtitle.Rect(x: 150, y: 390, w: 100, h: 40, rgba: Data(), forced: true)
+        let normal = BitmapSubtitle.Rect(x: 100, y: 440, w: 50, h: 40, rgba: Data())
+        let cue = BitmapSubtitle(id: 1, start: 0, end: 1, rects: [image, normal], canvasW: 800, canvasH: 500)
+        let viewport = CGRect(x: 10, y: 20, width: 400, height: 250)
+        var style = SubtitleStyle()
+        XCTAssertEqual(cue.positionedRects(in: viewport, style: style).map(\.position),
+                       [CGRect(x: 85, y: 55, width: 50, height: 20), CGRect(x: 60, y: 30, width: 25, height: 20)])
+        style.forcedBitmapsOnly = true
+        style.bitmapScale = 1.5
+        style.bitmapVerticalOffset = 0.2
+        let frame = try XCTUnwrap(cue.positionedRects(in: viewport, style: style).first)
+        XCTAssertEqual(cue.positionedRects(in: viewport, style: style).count, 1)
+        XCTAssertEqual(frame.position, CGRect(x: 72.5, y: 105, width: 75, height: 30))
+    }
+
+    func testManualSubtitleCodecsAreStrictAndFontsStayLocal() throws {
+        for (encoding, sample) in [(SubtitleTextEncoding.gb18030, "中文字幕"), (.big5, "繁體字幕"), (.shiftJIS, "仮名のテスト")] {
+            let encoded = try XCTUnwrap(sample.data(using: encoding.foundationEncoding))
+            XCTAssertEqual(try SubtitleTrack.decodeText(encoded, encoding: encoding), sample)
+        }
+        XCTAssertThrowsError(try SubtitleTrack.decodeText(Data([0xFF, 0xFE, 0xFD]), encoding: .utf8))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let fonts = folder.appendingPathComponent("Fonts", isDirectory: true)
+        let font = fonts.appendingPathComponent("show.otf")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: fonts, withIntermediateDirectories: true)
+        try Data([1]).write(to: font)
+        try Data([2]).write(to: fonts.appendingPathComponent("other.txt"))
+        try FileManager.default.createSymbolicLink(at: fonts.appendingPathComponent("linked.otf"), withDestinationURL: font)
+        let found = SubtitleTrack.sidecarFonts(near: [folder.appendingPathComponent("episode.mkv").path,
+                                                      folder.appendingPathComponent("episode.ass").absoluteString,
+                                                      "https://example.invalid/movie.mkv"])
+        XCTAssertEqual(found.map { $0.resolvingSymlinksInPath() }, [font.resolvingSymlinksInPath()])
+    }
+
     func testDanmakuOverlayRendersVisiblePixelsOnOffscreenFrame() throws {
         let xml = """
         <i>
