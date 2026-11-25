@@ -97,6 +97,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // (NSApplicationLaunchIsDefaultLaunchKey is unreliable: it is also false after `open -a` and when the
             // system restores saved state, so rely on whether a document open event arrived first.)
             if !self.openedFilesAtLaunch && !QuickPlayback.shared.hasOpened { MainWindow.show() }
+            if CommandLine.arguments.contains("--tv-demo") {
+                TVMode.shared.showDemo()
+                return
+            }
             #if DEBUG
             // Test hook: open TV mode straight into the target tab for screenshots / remote-free checks.
             if ProcessInfo.processInfo.environment["FREEFUSE_TV"] == "1" {
@@ -165,6 +169,7 @@ struct FreeFuseCommands: Commands {
         CommandGroup(after: .appSettings) {
             Button("添加文件…") { MainWindow.show(); AppModel.shared.showAddShare = true }.keyboardShortcut("n", modifiers: [.command, .shift])
             Button("TV 模式（遥控器）") { TVMode.shared.toggle() }.keyboardShortcut("t", modifiers: [.command, .control])
+            Button("TV 模式演示") { TVMode.shared.showDemo() }
         }
         CommandGroup(replacing: .newItem) {
             Button("打开文件…") { openFilePanel() }.keyboardShortcut("o")

@@ -14,6 +14,7 @@ struct TVRootView: View {
                 TVBackground(source: tv.header?.backdrop ?? tv.infoItem?.backdrop,
                              wash: tv.header?.wash ?? tv.infoItem?.wash,
                              ambient: tv.isGridTab || tv.isCoverFlowScreen)
+                    .id(tv.isDemo)
                 if tv.isCoverFlowScreen {
                     TVCoverFlowScreen(scale: s)
                 } else if tv.isGridTab {
@@ -91,7 +92,7 @@ private struct TVTabBar: View {
     let scale: CGFloat
     var body: some View {
         HStack(spacing: 10 * scale) {
-            ForEach(TVTab.allCases) { t in
+            ForEach(tv.visibleTabs) { t in
                 let current = tv.tab == t
                 let focused = tv.focusRow == -1 && current && !tv.desktopButtonFocused
                 HStack(spacing: 8 * scale) {
@@ -235,7 +236,12 @@ private struct TVCoverFlowScreen: View {
                 .padding(.top, 34 * scale)
                 .padding(.bottom, 10 * scale)
 
-            if let sourceRow, let sourceIndex {
+            if tv.isDemo {
+                Link("\(countLabel(items.count)) · TVmaze", destination: TVDemoCatalog.creditURL)
+                    .font(.system(size: 16 * scale, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .padding(.vertical, 8 * scale)
+            } else if let sourceRow, let sourceIndex {
                 TVSourceBar(row: sourceRow, rowIndex: sourceIndex,
                             countText: countLabel(items.count),
                             scale: scale)
@@ -264,13 +270,12 @@ private struct TVCoverFlowScreen: View {
                                    endRadius: 560 * scale)
                         .allowsHitTesting(false)
 
-                    TVCoverFlow3DView(flow: tv.coverFlow, items: items, shape: tv.coverShape) { idx in
+                    TVCoverFlow3DView(flow: tv.coverFlow, items: items, shape: tv.isDemo ? .poster : tv.coverShape) { idx in
                         tv.openCover(at: idx)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Classic centered info plate + scrubber rail
                 VStack(spacing: 8 * scale) {
                     if let item = centered {
                         Text(item.title)
@@ -293,10 +298,7 @@ private struct TVCoverFlowScreen: View {
                         }
                     }
 
-                    TVCoverFlowRail(flow: tv.coverFlow, count: items.count, focused: tv.focusRow == coverIndex, scale: scale)
-                        .padding(.top, 10 * scale)
-
-                    Text("OK 打开 · 左右旋转 · 触控板滑动")
+                    Text(tv.isDemo ? "左右旋转 · 触控板滑动" : "OK 打开 · 左右旋转 · 触控板滑动")
                         .font(.system(size: 16 * scale, weight: .medium))
                         .foregroundStyle(.white.opacity(0.38))
                 }
@@ -313,33 +315,6 @@ private struct TVCoverFlowScreen: View {
         case .shows: "\(count) 部剧集"
         default: "\(count) 项"
         }
-    }
-}
-
-private struct TVCoverFlowRail: View {
-    @ObservedObject var flow: TVCoverFlowController
-    let count: Int
-    let focused: Bool
-    let scale: CGFloat
-
-    var body: some View {
-        let width = 440 * scale
-        let progress = count > 1 ? flow.normalizedProgress : 0.5
-        ZStack(alignment: .leading) {
-            Capsule().fill(.white.opacity(0.14)).frame(width: width, height: 4)
-            Capsule().fill(.white.opacity(0.78)).frame(width: 22 * scale, height: 8)
-                .offset(x: (width - 22 * scale) * CGFloat(min(max(progress, 0), 1)))
-        }
-        .frame(width: width, height: 18)
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { v in
-                flow.scrub(to: Double(v.location.x / max(width, 1)))
-            }
-            .onEnded { _ in
-                flow.endScroll()
-            })
-        .opacity(focused ? 0.95 : 0.45)
     }
 }
 

@@ -21,6 +21,7 @@ final class TVMode: ObservableObject {
     /// Tab-bar focus is on the top-right "desktop mode" button instead of a tab.
     @Published var desktopButtonFocused = false
     @Published private(set) var isActive = false
+    @Published private(set) var isDemo = false
     @Published var loading = false
     @Published var gridColumns: Int = 6
     @Published var sortOrder: LibrarySortOrder = AppModel.shared.prefs.sortOrder
@@ -54,6 +55,7 @@ final class TVMode: ObservableObject {
     private var modelObservers: Set<AnyCancellable> = []
 
     var screen: TVScreen { stack.last ?? .tab(.home) }
+    var visibleTabs: [TVTab] { isDemo ? [.shows] : TVTab.allCases }
     var isTabScreen: Bool { if case .tab = screen { true } else { false } }
     var coverFlowRowIndex: Int? { rows.firstIndex { $0.style == .coverflow } }
     var isCoverFlowScreen: Bool { (screen == .tab(.movies) || screen == .tab(.shows)) && coverFlowRowIndex != nil }
@@ -94,6 +96,14 @@ final class TVMode: ObservableObject {
     // MARK: Window
 
     func toggle() { isActive ? hide() : show() }
+
+    func showDemo() {
+        if !isDemo {
+            isDemo = true
+            resetNavigation(to: .shows)
+        }
+        show()
+    }
 
     func show() {
         observeModel()
@@ -169,6 +179,7 @@ final class TVMode: ObservableObject {
     }
 
     func startVoice() {
+        guard !isDemo else { return }
         if !isSearch { select(tab: .search, immediate: true) }
         VoiceDictation.shared.toggle(onPartial: { [weak self] t in self?.setQuery(t) },
                                      onFinish: { [weak self] t in if !t.isEmpty { self?.setQuery(t) } })
@@ -187,12 +198,42 @@ final class TVMode: ObservableObject {
         tabReloadWork = nil
         window?.orderOut(nil)
         NSApp.presentationOptions = []
+        if isDemo {
+            isDemo = false
+            resetNavigation(to: .home)
+        }
+    }
+
+    private func resetNavigation(to tab: TVTab) {
+        loadToken += 1
+        tabReloadWork?.cancel()
+        tabReloadWork = nil
+        searchWork?.cancel()
+        stack = [.tab(tab)]
+        self.tab = tab
+        rows = []
+        header = nil
+        lastInfoItem = nil
+        loading = false
+        desktopButtonFocused = false
+        focusRow = 0
+        focusCol = 0
+        columnMemory.removeAll()
+        columnHints.removeAll()
+        savedFocus.removeAll()
+        pendingCoverIndex = nil
+        coverFlow.stop()
     }
 
     // MARK: Remote
 
     func handle(_ cmd: RemoteCommand) {
         if cmd == .home {
+            if isActive, isDemo {
+                desktopButtonFocused = false
+                focusRow = 0
+                return
+            }
             if let p = model.player { p.close() }
             if !isActive { show() }
             lastInfoItem = nil
@@ -253,7 +294,7 @@ final class TVMode: ObservableObject {
         } else if focusRow >= 0 {
             desktopButtonFocused = false
             focusRow = -1
-        } else if focusRow == -1 && tab != .home {
+        } else if focusRow == -1 && tab != .home && !isDemo {
             select(tab: .home, immediate: true)
         } else {
             hide()
@@ -261,6 +302,7 @@ final class TVMode: ObservableObject {
     }
 
     func select(tab: TVTab, immediate: Bool = false) {
+        guard !isDemo else { return }
         self.tab = tab
         stack = [.tab(tab)]
         columnMemory = [:]
@@ -356,7 +398,7 @@ final class TVMode: ObservableObject {
             .removeDuplicates()
             .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, self.isActive,
+                guard let self, self.isActive, !self.isDemo,
                       self.screen == .tab(.movies) || self.screen == .tab(.shows) else { return }
                 Task { await self.reload(restoreFocus: true) }
             }
@@ -365,7 +407,7 @@ final class TVMode: ObservableObject {
             .removeDuplicates()
             .debounce(for: .milliseconds(120), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, self.isActive else { return }
+                guard let self, self.isActive, !self.isDemo else { return }
                 Task { await self.reload(restoreFocus: true) }
             }
             .store(in: &modelObservers)
@@ -373,7 +415,7 @@ final class TVMode: ObservableObject {
             .removeDuplicates()
             .debounce(for: .milliseconds(500), scheduler: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, self.isActive else { return }
+                guard let self, self.isActive, !self.isDemo else { return }
                 Task { await self.reload(restoreFocus: true) }
             }
             .store(in: &modelObservers)
@@ -426,7 +468,9 @@ final class TVMode: ObservableObject {
         loadToken += 1
         let token = loadToken
         loading = true
-        let built = await TVContent.build(screen, seasonOverride: seasonOverride, query: query)
+        let built = if isDemo { TVDemoCatalog.build() } else {
+            await TVContent.build(screen, seasonOverride: seasonOverride, query: query)
+        }
         guard token == loadToken else { return }
         rows = built.rows
         header = built.header
@@ -451,6 +495,9 @@ final class TVMode: ObservableObject {
             lastInfoItem = rows.first(where: { $0.id != "sources" && $0.style != .pills && $0.style != .keys && $0.style != .setting })?.items.first
         }
         configureCoverFlow(reset: keepTabFocus)
+        if isDemo {
+            LaunchMetrics.mark("tv-demo-ready", detail: "shows=\(rows.first?.items.count ?? 0) centered=\(coverFlow.centeredIndex)")
+        }
     }
 
     func openCover(at index: Int) {
@@ -476,10 +523,13 @@ final class TVMode: ObservableObject {
     }
 
     private func coverFlowCentered(rowID: String, index: Int) {
-        guard let r = rows.firstIndex(where: { $0.id == rowID }) else { return }
+        guard let r = rows.firstIndex(where: { $0.id == rowID }),
+              let centered = rows[r].items[safe: index] else { return }
         columnMemory[rowID] = index
         if focusRow == r, focusCol != index {
-            focusCol = min(index, rows[r].items.count - 1)
+            focusCol = index
+        } else if lastInfoItem != centered {
+            lastInfoItem = centered
         }
     }
 

@@ -112,12 +112,12 @@ extension TVMode {
                 focusCol = rows[0].items.isEmpty ? 0 : min(memory(0), rows[0].items.count - 1)
             } else if desktopButtonFocused {
                 if dCol < 0 { desktopButtonFocused = false }
-            } else if dCol != 0, let i = TVTab.allCases.firstIndex(of: tab) {
+            } else if dCol != 0, let i = visibleTabs.firstIndex(of: tab) {
                 let n = i + dCol
-                if n >= TVTab.allCases.count {
+                if n >= visibleTabs.count {
                     desktopButtonFocused = true
                 } else if n >= 0 {
-                    select(tab: TVTab.allCases[n])
+                    select(tab: visibleTabs[n])
                 }
             }
             return

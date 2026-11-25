@@ -45,12 +45,10 @@ enum TVCoverShape: String, CaseIterable, Identifiable {
 // MARK: - Physics & State Controller
 
 /// Drives continuous position/velocity for the 3D SceneKit Cover Flow at 60/120fps without
-/// flooding SwiftUI with per-frame view updates. SwiftUI only observes discrete `centeredIndex`
-/// and throttled `normalizedProgress`.
+/// flooding SwiftUI with per-frame updates. SwiftUI only observes the discrete `centeredIndex`.
 @MainActor
 final class TVCoverFlowController: ObservableObject {
     @Published private(set) var centeredIndex = 0
-    @Published private(set) var normalizedProgress: Double = 0
 
     private(set) var count = 0
     var onCenter: ((Int) -> Void)?
@@ -66,7 +64,6 @@ final class TVCoverFlowController: ObservableObject {
     private var lastPressTime: CFTimeInterval = 0
     private var lastDirection = 0
     private var rapidCount = 0
-    private var lastProgressPublish: CFTimeInterval = 0
 
     private enum MotionMode {
         case idle
@@ -94,7 +91,6 @@ final class TVCoverFlowController: ObservableObject {
             targetIndex = 0
             mode = .idle
             setCentered(0, force: true)
-            normalizedProgress = 0
             return
         }
         let clamped = min(max(0, start), count - 1)
@@ -106,7 +102,6 @@ final class TVCoverFlowController: ObservableObject {
             mode = .idle
         }
         setCentered(Int(position.rounded()), force: true)
-        publishProgress(force: true)
     }
 
     func jump(to index: Int) {
@@ -117,7 +112,6 @@ final class TVCoverFlowController: ObservableObject {
         velocity = 0
         mode = .idle
         setCentered(clamped, force: true)
-        publishProgress(force: true)
     }
 
     func jumpAnimated(to index: Int) {
@@ -168,7 +162,7 @@ final class TVCoverFlowController: ObservableObject {
         onNeedsStep?()
     }
 
-    // MARK: Trackpad / Mouse Wheel & Scrubber
+    // MARK: Trackpad / Mouse Wheel
 
     func scroll(delta: Double) {
         guard count > 1 else { return }
@@ -183,7 +177,6 @@ final class TVCoverFlowController: ObservableObject {
         }
         position = next
         setCentered(Int(position.rounded()))
-        publishProgress(force: false)
         onNeedsStep?()
     }
 
@@ -191,17 +184,6 @@ final class TVCoverFlowController: ObservableObject {
         guard count > 0 else { return }
         targetIndex = min(max(0, Int(position.rounded())), count - 1)
         mode = .spring
-        onNeedsStep?()
-    }
-
-    func scrub(to fraction: Double) {
-        guard count > 1 else { return }
-        mode = .scrub
-        velocity = 0
-        let f = min(max(0, fraction), 1)
-        position = f * Double(count - 1)
-        setCentered(Int(position.rounded()))
-        publishProgress(force: true)
         onNeedsStep?()
     }
 
@@ -226,7 +208,6 @@ final class TVCoverFlowController: ObservableObject {
                 velocity *= exp(-18.0 * dt)
             }
             setCentered(Int(position.rounded()))
-            publishProgress(force: false)
 
             if now - lastPressTime > idleSnapDelay && abs(velocity) < 3.0 {
                 targetIndex = min(max(0, Int((position + velocity * 0.08).rounded())), count - 1)
@@ -239,14 +220,12 @@ final class TVCoverFlowController: ObservableObject {
             velocity += accel * dt
             position += velocity * dt
             setCentered(Int(position.rounded()))
-            publishProgress(force: false)
 
             if abs(position - target) < 0.0012 && abs(velocity) < 0.015 {
                 position = target
                 velocity = 0
                 mode = .idle
                 setCentered(targetIndex, force: true)
-                publishProgress(force: true)
             }
         }
     }
@@ -260,20 +239,6 @@ final class TVCoverFlowController: ObservableObject {
             onCenter?(c)
         } else if force {
             onCenter?(c)
-        }
-    }
-
-    private func publishProgress(force: Bool) {
-        guard count > 1 else {
-            if normalizedProgress != 0 { normalizedProgress = 0 }
-            return
-        }
-        let now = CACurrentMediaTime()
-        guard force || now - lastProgressPublish > (1.0 / 30.0) else { return }
-        lastProgressPublish = now
-        let p = min(max(position / Double(count - 1), 0), 1)
-        if abs(p - normalizedProgress) > 0.0005 || force {
-            normalizedProgress = p
         }
     }
 
