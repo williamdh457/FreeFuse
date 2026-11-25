@@ -1,6 +1,8 @@
 import AppKit
 import FreeFuseBackend
 import FuseCore
+import MediaLibrary
+import MediaSources
 import SwiftUI
 
 /// Settings window mirroring Infuse 8 macOS tabs:
@@ -16,7 +18,10 @@ struct SettingsView: View {
             } else {
                 TabView {
                     GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }
+                    ProfileSettings().tabItem { Label("用户", systemImage: "person.2") }
                     LibrarySettings().tabItem { Label("资料库", systemImage: "books.vertical") }
+                    StorageAndCacheSettings().tabItem { Label("存储与缓存", systemImage: "internaldrive") }
+                    DownloadSettings().tabItem { Label("下载", systemImage: "arrow.down.circle") }
                     SyncSettings().tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }
                     MetadataSettingsPane().tabItem { Label("元数据与插图", systemImage: "photo.on.rectangle") }
                     CollectionSettings().tabItem { Label("合集与分组", systemImage: "square.stack") }
@@ -27,10 +32,77 @@ struct SettingsView: View {
                     PluginSettings().tabItem { Label("插件", systemImage: "puzzlepiece.extension") }
                     ParentalSettings().tabItem { Label("家长控制", systemImage: "lock.shield") }
                 }
-                .frame(width: 660, height: 560)
+                .frame(width: 740, height: 600)
             }
         }
         .environmentObject(model)
+    }
+}
+
+private struct ProfileSettings: View {
+    @EnvironmentObject var model: AppModel
+    @State private var name = ""
+    @State private var edit: LibraryProfile?
+    @State private var showEditor = false
+    @State private var delete: LibraryProfile?
+    @State private var showDelete = false
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        Form {
+            Section("当前用户") {
+                Picker("使用", selection: Binding(get: { model.activeProfileID }, set: { id in
+                    perform { try await model.selectProfile(id) }
+                })) {
+                    ForEach(model.profiles) { profile in
+                        if let id = profile.id { Text(profile.name).tag(id) }
+                    }
+                }
+            }
+            Section("管理用户") {
+                ForEach(model.profiles) { profile in
+                    HStack {
+                        Text(profile.name)
+                        Spacer()
+                        Button("重命名") { edit = profile; name = profile.name; showEditor = true }
+                        if !profile.isDefault {
+                            Button("删除…", role: .destructive) { delete = profile; showDelete = true }
+                        }
+                    }
+                }
+                Button("新建用户…") { edit = nil; name = ""; showEditor = true }
+            }
+            if let error { Text(error).foregroundStyle(.red) }
+        }
+        .formStyle(.grouped)
+        .disabled(model.changingProfile || busy)
+        .alert(edit == nil ? "新建用户" : "重命名用户", isPresented: $showEditor) {
+            TextField("名称", text: $name)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let value = name
+                if let id = edit?.id { perform { try await model.renameProfile(id, name: value) } }
+                else { perform { try await model.createProfile(value) } }
+            }
+        }
+        .confirmationDialog("删除“\(delete?.name ?? "")”？", isPresented: $showDelete, titleVisibility: .visible) {
+            Button("删除用户及其个人数据", role: .destructive) {
+                if let id = delete?.id { perform { try await model.deleteProfile(id) } }
+            }
+        } message: {
+            Text("该用户的观看记录、收藏和播放列表将被删除。")
+        }
+    }
+
+    private func perform(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            defer { busy = false }
+            do { try await operation() } catch { self.error = AppModel.describe(error) }
+        }
     }
 }
 
@@ -60,6 +132,14 @@ private struct GeneralSettings: View {
                 OpenSubtitlesAccount()
                 Text("下载的字幕若不是与文件完全匹配的版本，会自动按音轨对齐时间轴。API Key 可在 opensubtitles.com › 个人资料 › API consumers 免费申请；登录账号可提高每日下载次数。凭据只保存在钥匙串。")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("其他在线字幕源") {
+                ForEach(SubtitleSearchProvider.allCases, id: \.self) { provider in
+                    SubtitleProviderAccount(provider: provider)
+                }
+            }
+            Section("在线字幕代理") {
+                SubtitleProxySettings()
             }
         }
         .formStyle(.grouped)
@@ -93,8 +173,11 @@ private struct LibrarySettings: View {
     var body: some View {
         Form {
             Section {
+                Toggle("在 Spotlight 中搜索资料库", isOn: $model.spotlightEnabled)
+                    .help("将电影和剧集的标题、简介与年份加入本机 Spotlight 索引。")
                 Toggle("在侧边栏显示资料库", isOn: $model.prefs.showLibrary)
             }
+            PlaybackWebhookSettingsView()
             Section("来源") {
                 if model.sources.isEmpty { Text("尚未添加来源").foregroundStyle(.secondary) }
                 ForEach(model.sources, id: \.id) { s in
@@ -123,8 +206,65 @@ private struct LibrarySettings: View {
                     Button("刷新元数据") { model.refreshMetadata() }
                 }
             }
+            Section("外接硬盘护盘") {
+                let localSources = model.sources.filter { $0.kind == .local }
+                if localSources.isEmpty {
+                    Text("添加本地或外接硬盘文件夹后，可在此查看物理介质类型并控制护盘策略。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(localSources, id: \.id) { s in
+                        let profile = model.backend.diskProfile(for: s) ?? .internalSSD
+                        let protected = model.backend.isDiskProtected(s)
+                        HStack(spacing: 10) {
+                            Image(systemName: diskSymbol(profile))
+                                .foregroundStyle(profile.isProtectedByDefault ? Theme.accent : .secondary)
+                                .frame(width: 20)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(s.displayName).fontWeight(.medium)
+                                    Text(profile.displayName)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background((profile.isProtectedByDefault ? Theme.accent : Color.secondary).opacity(0.14), in: Capsule())
+                                        .foregroundStyle(profile.isProtectedByDefault ? Theme.accent : .secondary)
+                                }
+                                Text(s.url?.path ?? "")
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }
+                            Spacer()
+                            Toggle("护盘", isOn: Binding(
+                                get: { protected },
+                                set: { enabled in
+                                    Task {
+                                        var opts = s.indexing ?? SourceIndexingOptions()
+                                        opts.diskProtection = enabled
+                                        if opts.preCacheDetailsExplicit != true {
+                                            opts.preCacheDetails = !enabled
+                                        }
+                                        try? await model.backend.setIndexing(connectionID: s.id, options: opts)
+                                        await model.reloadSources()
+                                    }
+                                }
+                            ))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                        }
+                    }
+                    Text("外接 SSD 与机械硬盘 HDD 默认开启护盘：扫盘不打开视频文件、停用 60 秒轮询并跳过中段抽帧与后台自动扫盘，技术参数将在起播或打开详情页时按需补全。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
         .formStyle(.grouped)
+    }
+
+    private func diskSymbol(_ profile: DiskProfile) -> String {
+        switch profile {
+        case .internalSSD: "internaldrive"
+        case .externalSSD: "externaldrive.fill"
+        case .rotationalHDD: "opticaldisc"
+        case .networkMount: "externaldrive.connected.to.line.below"
+        }
     }
 }
 
@@ -228,9 +368,11 @@ private struct PlaybackSettings: View {
                 Picker("后退", selection: $model.prefs.backwardSkip) { ForEach([5.0, 10, 15, 30, 45, 60], id: \.self) { Text("\(Int($0)) 秒").tag($0) } }
                 Toggle("连续播放", isOn: $model.prefs.continuousPlay)
                 Picker("继续播放", selection: $model.prefs.resumeMode) { ForEach(ResumeMode.allCases, id: \.self) { Text($0.title).tag($0) } }
-                Picker("流媒体缓存（重开播放生效）", selection: $model.prefs.streamingCache) {
+                Picker("流媒体缓存", selection: $model.prefs.streamingCache) {
                     Text("自动").tag("automatic"); Text("有限").tag("limited"); Text("仅内存").tag("memoryOnly"); Text("旧版").tag("legacy")
                 }
+                Text("切换流媒体缓存模式实时生效，下次播放即启用新策略。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("默认速度", selection: $model.prefs.defaultSpeed) { ForEach([0.75, 1, 1.25, 1.5, 2], id: \.self) { Text(String(format: "%.2g×", $0)).tag($0) } }
                 Picker("跳过片头", selection: $model.prefs.skipIntros) { ForEach(AutoSkipMode.allCases, id: \.self) { Text($0.title).tag($0) } }
                 Picker("跳过片尾", selection: $model.prefs.skipCredits) { ForEach(AutoSkipMode.allCases, id: \.self) { Text($0.title).tag($0) } }
@@ -243,10 +385,23 @@ private struct PlaybackSettings: View {
                 Toggle("杜比视界 P7 FEL 12-bit 完整重建", isOn: $model.prefs.dolbyVisionFEL)
                 Toggle("杜比视界 L2/L8 目标显示微调", isOn: $model.prefs.dolbyVisionTrims)
                 Picker("HDR 色调映射", selection: $model.prefs.toneMapping) {
-                    Text("BT.2390（推荐）").tag("bt2390"); Text("Hable").tag("hable"); Text("Reinhard").tag("reinhard"); Text("裁切").tag("clip")
+                    Text("BT.2390（推荐）").tag("bt2390")
+                    Text("Spline（自适应曲线）").tag("spline")
+                    Text("Hable").tag("hable")
+                    Text("Reinhard").tag("reinhard")
+                    Text("裁切").tag("clip")
                 }
+                Toggle("动态峰值检测（无动态元数据 HDR）", isOn: $model.prefs.dynamicPeakDetection)
+                Toggle("自动适配参考模式白点（100 / 203 nit）", isOn: $model.prefs.autoReferenceWhite)
+                Toggle("8-bit 输出抖动降噪（消除色带）", isOn: $model.prefs.dithering)
                 Picker("二次元画质增强", selection: $model.prefs.animeMode) {
                     ForEach(AnimeEnhancementMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                }
+                Picker("轻量降噪", selection: $model.prefs.denoiseLevel) {
+                    ForEach(DenoiseLevel.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                }
+                Picker("3D 转 2D", selection: $model.prefs.stereo3DMode) {
+                    ForEach(Stereo3DMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
                 }
                 Toggle("蓝光 / DVD 交互式光盘菜单", isOn: $model.prefs.discInteractiveMenus)
                 Picker("AI 超分", selection: $model.prefs.upscale) { Text("关").tag("off"); Text("自动").tag("auto"); Text("开").tag("on") }
@@ -289,27 +444,98 @@ private struct SubtitleStyleEditor: View {
 
 private struct AudioSettings: View {
     @EnvironmentObject var model: AppModel
+    @State private var outputDevices: [AudioOutputDeviceInfo] = []
+    @State private var hardwareWatcher: CoreAudioHardwareControl?
+
     var body: some View {
         Form {
+            Section("输出设备") {
+                Picker("音频输出设备", selection: $model.prefs.audioOutputDeviceUID) {
+                    Text("跟随系统默认").tag(nil as String?)
+                    ForEach(outputDevices) { dev in
+                        Text("\(dev.name)（\(dev.outputChannels)ch）").tag(Optional(dev.uid))
+                    }
+                    if let currentUID = model.prefs.audioOutputDeviceUID,
+                       !outputDevices.contains(where: { $0.uid == currentUID }) {
+                        Text("已保存设备（当前未连接）").tag(Optional(currentUID))
+                    }
+                }
+                Text("可指定独立 DAC 或外接声卡，在设备断开时自动安全回退至系统默认输出。").font(.caption).foregroundStyle(.secondary)
+            }
             Picker("声音输出", selection: $model.prefs.audioOutputMode) {
                 ForEach(AudioOutputMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
             }
             Text("自动保留系统支持的多声道与空间音频。耳机无声时可尝试立体声 PCM；多声道 PCM 不保留 Atmos 对象元数据。").font(.caption).foregroundStyle(.secondary)
+            Section("空间音频与耳机环绕") {
+                let spatialMode = SpatialAudioMode(rawValue: model.prefs.spatialAudioMode) ?? .automatic
+                let surroundMode = HeadphoneSurroundMode(rawValue: model.prefs.headphoneSurround) ?? .off
+                let caps = SpatialAudioDeviceCapabilities.current(deviceUID: model.prefs.audioOutputDeviceUID)
+                Picker("空间音频模式", selection: $model.prefs.spatialAudioMode) {
+                    ForEach(SpatialAudioMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                }
+                Text("当前设备路由：\(caps.routeSummary)\(caps.supportsHeadTracking ? " · 支持头部追踪" : "")（\(caps.routeDiagnosticLabel(mode: spatialMode, headphoneSurround: surroundMode))）")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("耳机虚拟环绕", selection: $model.prefs.headphoneSurround) {
+                    ForEach(HeadphoneSurroundMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                }
+                Text("为有线或普通立体声耳机提供自然交叉馈送与影院双耳环绕；开启后将自动暂停系统空间音频。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("声道模式", selection: $model.prefs.channelMixMode) {
+                    ForEach(AudioChannelMixMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                }
+            }
             Picker("音量增强", selection: $model.prefs.volumeBoost) { ForEach([1.0, 1.5, 2, 2.5, 3], id: \.self) { Text("最高 \(Int($0 * 100))%").tag($0) } }
-            Picker("缩混音量", selection: $model.prefs.downmixVolume) { Text("原始").tag("original"); Text("标准化").tag("normalized") }
+            Picker("缩混音量", selection: $model.prefs.downmixVolume) { Text("原始").tag("original"); Text("标准化（防削波）").tag("normalized") }
+            Text("多声道缩混至立体声时，“标准化”按矩阵峰值归一化防止爆音；“原始”保留原声道电平并在峰值超限时自动柔限幅。").font(.caption).foregroundStyle(.secondary)
             Toggle("缩混时包含 LFE", isOn: $model.prefs.lfeInDownmix)
+            Toggle("响度标准化（−16 LUFS）", isOn: $model.prefs.loudnessNormalize)
+            Picker("回放增益（ReplayGain）", selection: $model.prefs.replayGainMode) {
+                ForEach(ReplayGainMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+            }
             Toggle("夜间模式（压缩动态范围，降低爆炸声并突出对白）", isOn: $model.prefs.nightMode)
             Toggle("杜比全景声（Atmos）", isOn: $model.prefs.dolbyAtmos)
             Toggle("音频直通（AC3/E-AC3 至支持的设备）", isOn: $model.prefs.audioPassthrough)
             Text("直通取决于当前输出设备的格式能力；不可用时自动解码为 PCM。").font(.caption).foregroundStyle(.secondary)
+            Toggle("HDMI TrueHD / DTS-HD 直通（试验）", isOn: $model.prefs.hdmiTrueHDPassthrough)
+                .disabled(model.prefs.videoHifiAutoSampleRate)
+            Text("macOS 仅与输出设备协商 HDMI 载波格式（Dolby MAT / IEC-60958 HBR / non-mixable LPCM），无法验证功放接收端实际是否支持解码。若出现无声或异响，请关闭此项以自动回退无损 PCM；在部分直通模式下请在功放端调节音量。")
+                .font(.caption).foregroundStyle(.secondary)
             Section("音乐播放（Hi-Fi）") {
                 Toggle("自动匹配 DAC 硬件采样率（44.1k – 192kHz）", isOn: $model.prefs.hifiAutoSampleRate)
                 Toggle("尝试独占硬件模式（Hog Mode）", isOn: $model.prefs.hifiExclusiveMode)
                     .disabled(!model.prefs.hifiAutoSampleRate)
-                Text("在纯音乐窗口播放无损音频时，自动切换系统默认音频输出设备至源文件采样率，关闭窗口后自动恢复。").font(.caption).foregroundStyle(.secondary)
+                Text("在纯音乐窗口播放无损音频时，自动切换目标音频输出设备至源文件采样率，关闭窗口后自动恢复。").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("视频播放（Hi-Fi）") {
+                Toggle("自动匹配 DAC 硬件采样率（44.1k – 192kHz）", isOn: $model.prefs.videoHifiAutoSampleRate)
+                Toggle("尝试独占硬件模式（Hog Mode）", isOn: $model.prefs.videoHifiExclusiveMode)
+                    .disabled(!model.prefs.videoHifiAutoSampleRate)
+                Text("在视频窗口播放本地或远程音轨时匹配指定输出设备采样率；关闭播放窗或开启 AirPlay/画中画时自动恢复。").font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            let watcher = hardwareWatcher ?? CoreAudioHardwareControl()
+            watcher.onOutputDevicesChange = { [weak watcher] in
+                Task { @MainActor [weak watcher] in
+                    guard let watcher else { return }
+                    outputDevices = watcher.outputDevices()
+                }
+            }
+            watcher.onDefaultOutputDeviceChange = { [weak watcher] in
+                Task { @MainActor [weak watcher] in
+                    guard let watcher else { return }
+                    outputDevices = watcher.outputDevices()
+                }
+            }
+            hardwareWatcher = watcher
+            outputDevices = watcher.outputDevices()
+        }
+        .onDisappear {
+            hardwareWatcher?.onOutputDevicesChange = nil
+            hardwareWatcher?.onDefaultOutputDeviceChange = nil
+            hardwareWatcher = nil
+        }
     }
 }
 
@@ -382,6 +608,9 @@ private struct HotkeySettings: View {
 private struct PluginSettings: View {
     @ObservedObject var manager = PluginManager.shared
     @State private var statusText: String?
+    @State private var pluginSource: PluginExtensionHandle?
+    @State private var lanPlugin: PluginManager.LoadedPlugin?
+    @State private var lanText = ""
 
     var body: some View {
         Form {
@@ -451,6 +680,19 @@ private struct PluginSettings: View {
                             if let err = item.error {
                                 Text("加载错误：\(err)").font(.caption2).foregroundStyle(.red)
                             }
+                            if item.approved, item.manifest.hasPermission("network.lan") {
+                                Button("局域网地址…") {
+                                    lanText = manager.lanEndpoints(for: item).joined(separator: ", ")
+                                    lanPlugin = item
+                                }
+                            }
+                            ForEach(manager.extensions.filter { $0.runtime.manifest.id == item.id }) { plugin in
+                                if plugin.descriptor.kind == .source {
+                                    Button("浏览\(plugin.title)") { pluginSource = plugin }
+                                } else if plugin.descriptor.kind == .panel {
+                                    DisclosureGroup(plugin.title) { PluginPanelFields(plugin: plugin) }
+                                }
+                            }
                         }
                         .padding(.vertical, 2)
                     }
@@ -480,6 +722,23 @@ private struct PluginSettings: View {
                     .frame(height: 140)
                 }
             }
+        }
+        .sheet(item: $pluginSource) { PluginSourceBrowser(source: $0) }
+        .sheet(item: $lanPlugin) { plugin in
+            Form {
+                TextField("IPv4 地址和端口，逗号分隔", text: $lanText, prompt: Text("127.0.0.1:8080"))
+                if let statusText { Text(statusText).foregroundStyle(.secondary) }
+                HStack {
+                    Button("取消") { lanPlugin = nil }
+                    Button("保存") {
+                        let values = lanText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                        if manager.setLANEndpoints(values, for: plugin.id) { lanPlugin = nil; statusText = "已更新局域网授权" }
+                        else { statusText = "请输入有效的私有 IPv4 地址和明确端口，最多 16 个" }
+                    }
+                }
+            }
+            .padding(18)
+            .frame(width: 460)
         }
         .formStyle(.grouped)
     }
@@ -576,6 +835,104 @@ private struct OpenSubtitlesAccount: View {
     }
 }
 
+private struct SubtitleProxySettings: View {
+    private typealias Proxy = MediaSources.ProxyConfiguration
+    @State private var kind: Proxy.Kind?
+    @State private var host = ""
+    @State private var port = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var status: String?
+    @State private var error: String?
+
+    var body: some View {
+        Picker("连接方式", selection: $kind) {
+            Text("跟随系统设置").tag(nil as Proxy.Kind?)
+            Text("HTTP CONNECT").tag(Optional(Proxy.Kind.http))
+            Text("SOCKS5").tag(Optional(Proxy.Kind.socks5))
+        }
+        if let kind {
+            TextField("代理主机", text: $host, prompt: Text("127.0.0.1"))
+            TextField("代理端口", text: $port, prompt: Text(kind == .http ? "8080" : "1080"))
+            TextField("代理用户名（可选）", text: $username)
+            if !username.isEmpty { SecureField("代理密码", text: $password) }
+        }
+        Button("保存字幕代理", action: save)
+            .onAppear(perform: load)
+        if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+        if let error { Text(error).font(.caption).foregroundStyle(.red) }
+    }
+
+    private func load() {
+        do {
+            let configuration = try BackendSecrets().subtitleProxyConfiguration()
+            kind = configuration?.kind
+            host = configuration?.host ?? ""
+            port = configuration.map { String($0.port) } ?? ""
+            username = configuration?.username ?? ""
+            status = configuration == nil ? nil : "在线字幕代理已启用"
+        } catch {
+            self.error = "无法读取已保存的字幕代理"
+        }
+    }
+
+    private func save() {
+        do {
+            if let kind {
+                guard let port = Int(port), (1...65535).contains(port) else {
+                    throw FormError("请填写有效的代理端口")
+                }
+                let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard user.isEmpty || !password.isEmpty else { throw FormError("请填写代理密码") }
+                let configuration = Proxy(kind: kind, host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          port: port, username: user.isEmpty ? nil : user)
+                try BackendSecrets().setSubtitleProxy(configuration, password: password)
+                status = "在线字幕代理已启用"
+            } else {
+                try BackendSecrets().setSubtitleProxy(nil)
+                status = "在线字幕跟随系统设置"
+            }
+            password = ""
+            error = nil
+        } catch {
+            self.error = AppModel.describe(error)
+        }
+    }
+}
+
+private struct SubtitleProviderAccount: View {
+    let provider: SubtitleSearchProvider
+    @State private var key = ""
+    @State private var configured = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent(provider.title, value: configured ? "已配置" : "未配置")
+            if configured {
+                Button("移除 \(provider.title) 凭据", role: .destructive) { save(nil) }
+            } else {
+                SecureField("\(provider.title) API Key", text: $key)
+                Button("保存到钥匙串") { save(key) }
+                    .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.red) }
+        }
+        .onAppear { configured = BackendSecrets().subtitleAPIKey(for: provider) != nil }
+    }
+
+    private func save(_ value: String?) {
+        do {
+            try BackendSecrets().setSubtitleAPIKey(value, for: provider)
+            configured = value != nil
+            key = ""
+            error = nil
+        } catch {
+            self.error = "\(provider.title) 凭据无法写入钥匙串"
+        }
+    }
+}
+
 /// 图片缓存占用与清除：只动 App 的远程图片缓存，不删资料库里已下载的海报。
 private struct ArtworkCacheRow: View {
     @State private var bytes: Int64?
@@ -604,6 +961,7 @@ private struct ArtworkCacheRow: View {
     }
     private func clear() async {
         await Task.detached(priority: .userInitiated) { ArtworkDiskCache.shared.removeAll() }.value
+        try? await AppModel.shared.backend.clearCache(.l1Thumbs)
         ArtworkLoader.shared.clearMemory()
         await refresh()
     }
@@ -612,5 +970,234 @@ private struct ArtworkCacheRow: View {
         formatter.countStyle = .memory
         formatter.allowsNonnumericFormatting = false
         return formatter.string(fromByteCount: value)
+    }
+}
+
+private struct StorageAndCacheSettings: View {
+    @EnvironmentObject var model: AppModel
+    @State private var report: CacheUsageReport?
+    @State private var busy = false
+    @State private var clearNotice: String?
+
+    var body: some View {
+        Form {
+            Section("L1 持久展示缓存（海报与元数据 · 不随重启丢失）") {
+                Picker("L1 配额上限", selection: $model.prefs.l1CacheQuotaMB) {
+                    Text("256 MB").tag(256)
+                    Text("512 MB").tag(512)
+                    Text("1 GB（默认）").tag(1024)
+                    Text("2 GB").tag(2048)
+                    Text("4 GB").tag(4096)
+                }
+                if let report {
+                    LabeledContent("总占用", value: "\(fmt(report.l1.usedBytes)) / \(fmt(report.l1.maxBytes))（\(report.l1.fileCount) 项）")
+                    LabeledContent("分项明细", value: "缩略图 \(fmt(report.l1.subcategories["thumbs"] ?? 0)) · 海报 \(fmt(report.l1.subcategories["artwork"] ?? 0)) · 抽帧 \(fmt(report.l1.subcategories["generated"] ?? 0))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("清理缩略图") { clear(.l1Thumbs) }
+                    Button("清理抽帧图") { clear(.l1Generated) }
+                    Button("清理全部 L1", role: .destructive) { clear(.l1All) }
+                }
+                .disabled(busy)
+            }
+
+            Section("L2 热播与预览缓存（≤ 磁盘可用空间 10%）") {
+                Picker("L2 配额上限", selection: $model.prefs.l2CacheQuotaMB) {
+                    Text("128 MB").tag(128)
+                    Text("256 MB").tag(256)
+                    Text("512 MB（默认）").tag(512)
+                    Text("1 GB").tag(1024)
+                    Text("2 GB").tag(2048)
+                }
+                if let report {
+                    LabeledContent("总占用（有效上限）", value: "\(fmt(report.l2.usedBytes)) / \(fmt(report.l2.maxBytes))（\(report.l2.fileCount) 项）")
+                    LabeledContent("分项明细", value: "流媒体 \(fmt(report.l2.subcategories["streaming"] ?? 0)) · 时间轴预览 \(fmt(report.l2.subcategories["timelinePreview"] ?? 0))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("清理流媒体缓存") { clear(.l2Streaming) }
+                    Button("清理时间轴预览") { clear(.l2TimelinePreview) }
+                    Button("清理全部 L2", role: .destructive) { clear(.l2All) }
+                }
+                .disabled(busy)
+                if let clearNotice {
+                    Text(clearNotice)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Section("L3 临时辅助缓存（128 MB 上限 · 30 天 TTL）") {
+                if let report {
+                    LabeledContent("总占用", value: "\(fmt(report.l3.usedBytes)) / \(fmt(report.l3.maxBytes))（\(report.l3.fileCount) 项）")
+                    LabeledContent("分项明细", value: "旁挂文件 \(fmt(report.l3.subcategories["sidecars"] ?? 0)) · 在线字幕 \(fmt(report.l3.subcategories["subtitles"] ?? 0))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button("清理旁挂缓存") { clear(.l3Sidecars) }
+                    Button("清理在线字幕") { clear(.l3Subtitles) }
+                    Button("清理全部 L3", role: .destructive) { clear(.l3All) }
+                }
+                .disabled(busy)
+            }
+
+            Section("总览与离线下载") {
+                if let report {
+                    LabeledContent("三层缓存合计", value: fmt(report.totalCacheBytes))
+                    LabeledContent("离线下载已占用", value: fmt(report.downloadsBytes))
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                HStack {
+                    Button("刷新统计") { Task { await refresh() } }
+                    Button("清理全部三层缓存（保留离线下载）", role: .destructive) { clear(.all) }
+                }
+                .disabled(busy)
+            }
+        }
+        .formStyle(.grouped)
+        .task { await refresh() }
+        .onChange(of: model.prefs.l1CacheQuotaMB) { _, _ in Task { try? await Task.sleep(for: .milliseconds(150)); await refresh() } }
+        .onChange(of: model.prefs.l2CacheQuotaMB) { _, _ in Task { try? await Task.sleep(for: .milliseconds(150)); await refresh() } }
+    }
+
+    private func refresh() async {
+        report = await model.backend.cacheUsageReport()
+    }
+
+    private func clear(_ category: CacheCategory) {
+        busy = true
+        clearNotice = nil
+        Task {
+            defer { busy = false }
+            do {
+                let result = try await model.backend.clearCache(category)
+                if result.skippedActiveStreamingSessions > 0 {
+                    clearNotice = "已跳过 \(result.skippedActiveStreamingSessions) 个正在播放的流媒体会话缓存（受租约保护），当前 L2 剩余占用 \(fmt(result.remainingBytes))。"
+                }
+            } catch {
+                clearNotice = "清理失败：\(AppModel.describe(error))"
+            }
+            if category == .l1All || category == .l1Thumbs || category == .all {
+                await Task.detached(priority: .userInitiated) { ArtworkDiskCache.shared.removeAll() }.value
+                ArtworkLoader.shared.clearMemory()
+            }
+            await refresh()
+        }
+    }
+
+    private func fmt(_ value: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+}
+
+private struct DownloadSettings: View {
+    @EnvironmentObject var model: AppModel
+    @State private var currentDirectory: URL = DownloadManager.defaultDirectory
+    @State private var switchingDirectory = false
+    @State private var directoryError: String?
+    @State private var directoryAlertError: String?
+
+    private static let speedOptions: [(Double, String)] = [
+        (0, "不限速"),
+        (2, "2 MB/s"),
+        (5, "5 MB/s"),
+        (10, "10 MB/s"),
+        (25, "25 MB/s"),
+        (50, "50 MB/s"),
+        (100, "100 MB/s"),
+    ]
+
+    var body: some View {
+        Form {
+            Section("传输与限速") {
+                Picker("下载限速", selection: $model.prefs.downloadSpeedLimitMBps) {
+                    ForEach(Self.speedOptions, id: \.0) { item in
+                        Text(item.1).tag(item.0)
+                    }
+                }
+                Stepper("最大并发下载数：\(model.prefs.downloadMaxConcurrent)", value: $model.prefs.downloadMaxConcurrent, in: 1...4)
+            }
+
+            Section("存储目录与离线播放") {
+                LabeledContent("当前下载目录", value: currentDirectory.path)
+                HStack {
+                    Button("更改目录…") { pickDirectory() }
+                        .disabled(switchingDirectory)
+                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([currentDirectory]) }
+                    if model.prefs.downloadDirectoryPath != nil {
+                        Button("恢复默认") { switchDirectory(to: model.backend.configuration.dataDirectory.appendingPathComponent("Downloads", isDirectory: true), resetPref: true) }
+                            .disabled(switchingDirectory)
+                    }
+                }
+                if let directoryError {
+                    Text(directoryError).font(.caption).foregroundStyle(.red)
+                }
+                Toggle("优先播放已下载的离线副本", isOn: $model.prefs.preferOfflinePlayback)
+                Text("开启后，存在已完成离线下载的影片或剧集将直接播放本机副本，观看进度与已看状态仍自动同步回原条目与媒体服务器。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("智能下载（剧集连续观看）") {
+                Toggle("自动预下载后续未观看剧集", isOn: $model.prefs.smartDownloadsEnabled)
+                Stepper("预下载后续集数：\(model.prefs.smartDownloadsNextEpisodes) 集", value: $model.prefs.smartDownloadsNextEpisodes, in: 1...10)
+                    .disabled(!model.prefs.smartDownloadsEnabled)
+                Toggle("看完后自动清理本集离线副本", isOn: $model.prefs.smartDownloadsDeleteWatched)
+                Text("当非本地剧集播放完成或标记为已观看时，按设定自动预缓存后续未看剧集，并可选自动释放已看剧集的本地空间。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .task {
+            currentDirectory = model.downloads.directory
+        }
+        .alert("下载目录切换失败", isPresented: Binding(get: { directoryAlertError != nil }, set: { if !$0 { directoryAlertError = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(directoryAlertError ?? "")
+        }
+    }
+
+    private func pickDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = currentDirectory
+        panel.prompt = "选择下载目录"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        switchDirectory(to: url, resetPref: false)
+    }
+
+    private func switchDirectory(to url: URL, resetPref: Bool) {
+        let hasCompleted = model.downloadItems.contains { $0.state == .completed }
+        var moveExisting = false
+        if hasCompleted {
+            let alert = NSAlert()
+            alert.messageText = "迁移已完成下载？"
+            alert.informativeText = "是否将当前下载目录中已完成的离线视频和旁挂字幕一并移动到新目录？"
+            alert.addButton(withTitle: "移动文件")
+            alert.addButton(withTitle: "仅更换目录")
+            alert.addButton(withTitle: "取消")
+            let resp = alert.runModal()
+            if resp == .alertThirdButtonReturn { return }
+            moveExisting = (resp == .alertFirstButtonReturn)
+        }
+        switchingDirectory = true
+        directoryError = nil
+        Task {
+            defer { switchingDirectory = false }
+            do {
+                try await model.setDownloadDirectory(url, moveCompletedFiles: moveExisting, resetPreferenceToDefault: resetPref)
+                currentDirectory = model.downloads.directory
+            } catch {
+                currentDirectory = model.downloads.directory
+                let msg = "切换目录失败：\(AppModel.describe(error))"
+                directoryError = msg
+                directoryAlertError = msg
+            }
+        }
     }
 }

@@ -11,6 +11,9 @@ final class PlayerInteractionView: NSView {
 
     private var trackingArea: NSTrackingArea?
     private var pendingClickWork: DispatchWorkItem?
+    private var holdWork: DispatchWorkItem?
+    private var holdToken: UUID?
+    private var consumedHold = false
     private var mouseDownPoint: NSPoint = .zero
     private var didDragWindow = false
     private var scrollSeekAccumulator: Double = 0
@@ -63,21 +66,60 @@ final class PlayerInteractionView: NSView {
 
     // MARK: - Click / Double-Click / Window Drag
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        }
+        cancelHold()
+        pendingClickWork?.cancel()
+        if let newWindow {
+            NotificationCenter.default.addObserver(self, selector: #selector(windowLostFocus),
+                                                   name: NSWindow.didResignKeyNotification, object: newWindow)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    @objc private func windowLostFocus() {
+        cancelHold()
+        pendingClickWork?.cancel()
+    }
+
+    private func cancelHold() {
+        holdWork?.cancel()
+        holdWork = nil
+        if let holdToken { player?.endHoldSpeed(holdToken) }
+        holdToken = nil
+    }
+
     override func mouseDown(with event: NSEvent) {
+        cancelHold()
+        consumedHold = false
         mouseDownPoint = event.locationInWindow
         didDragWindow = false
         if event.clickCount >= 2 {
             pendingClickWork?.cancel()
             pendingClickWork = nil
             player?.toggleFullScreen()
+        } else if let player, player.isPlaying, !player.isInDiscMenu, player.sidebar == .none {
+            let epoch = player.playbackEpoch
+            let work = DispatchWorkItem { [weak self, weak player] in
+                guard let self, let player, player.playbackEpoch == epoch,
+                      let token = player.beginHoldSpeed() else { return }
+                self.holdToken = token
+                self.consumedHold = true
+            }
+            holdWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let player, !player.isFullScreen, !didDragWindow else { return }
+        guard let player, !didDragWindow, !consumedHold else { return }
         let dx = event.locationInWindow.x - mouseDownPoint.x
         let dy = event.locationInWindow.y - mouseDownPoint.y
         if hypot(dx, dy) > 4 {
+            cancelHold()
+            guard !player.isFullScreen else { return }
             didDragWindow = true
             pendingClickWork?.cancel()
             pendingClickWork = nil
@@ -86,7 +128,8 @@ final class PlayerInteractionView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard !didDragWindow, event.clickCount < 2 else { return }
+        cancelHold()
+        guard !consumedHold, !didDragWindow, event.clickCount < 2 else { return }
         if let player, player.isInDiscMenu, let pt = normalizedVideoPoint(for: event) {
             pendingClickWork?.cancel()
             pendingClickWork = nil
@@ -225,7 +268,7 @@ final class PlayerInteractionView: NSView {
         menu.addItem(subItem)
 
         // Secondary Subtitle
-        let secSubItem = NSMenuItem(title: "第二字幕（顶部）", action: nil, keyEquivalent: "")
+        let secSubItem = NSMenuItem(title: "第二字幕", action: nil, keyEquivalent: "")
         let secSubMenu = NSMenu(title: "第二字幕")
         secSubMenu.addItem(makeItem("关", checked: player.selectedSecondarySubtitle == nil) { player.selectSecondarySubtitle(nil) })
         for t in player.subtitleOptions where t.source != player.selectedSubtitle {

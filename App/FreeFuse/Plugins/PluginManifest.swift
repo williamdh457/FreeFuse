@@ -16,6 +16,12 @@ struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
         "playback.control",
         "screenshot",
         "network",
+        "network.lan",
+        "source.read",
+        "metadata.provide",
+        "subtitle.provide",
+        "danmaku.provide",
+        "ui.panel",
         "ui",
         "preferences"
     ]
@@ -48,6 +54,12 @@ struct PluginManifest: Codable, Equatable, Identifiable, Sendable {
         case "playback.control": return "播放控制"
         case "screenshot": return "画面截屏（独立权限）"
         case "network": return "HTTPS 网络访问"
+        case "network.lan": return "访问单独授权的局域网地址"
+        case "source.read": return "提供只读媒体来源"
+        case "metadata.provide": return "提供元数据"
+        case "subtitle.provide": return "提供字幕"
+        case "danmaku.provide": return "提供弹幕"
+        case "ui.panel": return "显示插件侧栏"
         case "ui": return "界面与菜单"
         case "preferences": return "偏好存储"
         default: return permission

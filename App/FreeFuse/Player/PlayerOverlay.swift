@@ -465,6 +465,8 @@ struct PlayerScrubber: View {
     @State private var dragging: Double?
     @State private var previewImage: CGImage?
     @State private var previewTime: Double = 0
+    @State private var previewTask: Task<Void, Never>?
+    @State private var previewGeneration = 0
     @State private var showRemaining = true
 
     var body: some View {
@@ -557,6 +559,7 @@ struct PlayerScrubber: View {
                         requestPreview(t)
                     case .ended:
                         hoverX = nil
+                        if dragging == nil { cancelPreview() }
                     }
                 }
                 .gesture(
@@ -570,10 +573,12 @@ struct PlayerScrubber: View {
                         .onEnded { _ in
                             if let t = dragging { player.seek(to: t) }
                             dragging = nil
+                            if hoverX == nil { cancelPreview() }
                         }
                 )
             }
             .frame(height: 16)
+            .onDisappear { cancelPreview() }
 
             Button { showRemaining.toggle() } label: {
                 let text = showRemaining
@@ -593,14 +598,47 @@ struct PlayerScrubber: View {
         player.chapters.last(where: { $0.start <= t })?.title
     }
 
-    private func requestPreview(_ t: Double) {
-        previewTime = t
-        guard let gen = player.preview else { return }
-        if let img = gen.cached(at: t) { previewImage = img; return }
-        gen.request(at: t) { img, at in
-            Task { @MainActor in if abs(at - previewTime) < 6 { previewImage = img } }
+    private func requestPreview(_ time: Double) {
+        previewTime = time
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        previewTask?.cancel()
+        guard let remote = player.serverTimelinePreview else {
+            requestLocalPreview(time, generation: generation)
+            return
+        }
+        previewTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            let image = await remote.image(atSeconds: time)
+            guard !Task.isCancelled, previewGeneration == generation, remote === player.serverTimelinePreview else { return }
+            if let image { previewImage = image }
+            else { requestLocalPreview(time, generation: generation) }
         }
     }
+
+    private func requestLocalPreview(_ time: Double, generation: Int) {
+        guard let generator = player.preview else { return }
+        if let image = generator.cached(at: time) {
+            previewImage = image
+            return
+        }
+        generator.request(at: time) { image, at in
+            Task { @MainActor in
+                if generator === player.preview, (previewGeneration == generation || abs(at - previewTime) < 2),
+                   hoverX != nil || dragging != nil {
+                    previewImage = image
+                }
+            }
+        }
+    }
+
+    private func cancelPreview() {
+        previewTask?.cancel()
+        previewTask = nil
+        previewImage = nil
+        previewGeneration &+= 1
+    }
+
 }
 
 private struct PreviewBubble: View {
@@ -788,6 +826,7 @@ private struct HUDView: View {
             row("输出", "\(s.audioDevice) · Atmos \(s.atmosStatus)")
             if let a = s.audioOutput {
                 row("音频供数", "\(a.mode) · \(a.channels) 声道 · \(a.sampleRate) Hz · \(a.buffersEnqueued) 帧")
+                row("空间音频", "\(a.spatialAudioMode) · \(a.spatialAudioRoute)")
                 row("音频状态", String(format: "峰值 %.3f · RMS %.3f · 自动清空 %d 次", a.lastPeak, a.lastRMS, a.automaticFlushes))
                 if let error = a.error { row("音频错误", error) }
             }

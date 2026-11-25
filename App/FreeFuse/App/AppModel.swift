@@ -17,6 +17,7 @@ enum Route: Hashable {
 enum Page: Hashable {
     case movie(Int64)
     case series(Int64)
+    case seriesSeason(Int64, Int)
     case episode(Int64)
     case collection(Int64, String)
     case playlist(Int64, String)
@@ -31,10 +32,12 @@ enum Page: Hashable {
 
 /// One playable thing in the player queue.
 enum QueueItem: Hashable {
-    case library(MediaItemRef, fileID: Int64?)
+    case library(MediaItemRef, fileID: Int64?, preferredSourceID: Int64? = nil)
     case server(UUID, ServerItem)
     case entry(UUID, SourceEntry)
-    case url(URL)
+    case plugin(PluginExtensionHandle, PluginExtensionHandle.Entry)
+    case url(URL, subtitle: URL? = nil)
+    case download(DownloadItem)
 }
 
 @MainActor
@@ -46,7 +49,11 @@ final class AppModel: ObservableObject {
 
     let backend: FreeFuseBackend
     let downloads: DownloadManager
-    @Published var prefs = Preferences.load() { didSet { if prefs != oldValue { prefs.save(); applyPrefs(oldValue) } } }
+    @Published var prefs = Preferences.load() { didSet { if prefs != oldValue { ProfilePreferences.save(prefs, id: activeProfileID); applyPrefs(oldValue) } } }
+    @Published private(set) var activeProfileID = LibraryProfile.defaultID
+    @Published private(set) var profiles: [LibraryProfile] = []
+    @Published private(set) var changingProfile = false
+    private var profileGeneration = 0
     @Published var sources: [SourceConfiguration] = []
     @Published var route: Route? = .home
     @Published var path: [Page] = []
@@ -66,6 +73,7 @@ final class AppModel: ObservableObject {
     @Published var watchlistRefs: Set<MediaItemRef> = []
     @Published var collectionMembers: [Int64: Set<MediaItemRef>] = [:]
     @Published var rematchTarget: MediaItemRef?
+    @Published var nfoExportTarget: MediaItemRef?
     /// Personal ratings of items shown on screen (loaded lazily by detail pages).
     @Published var userRatings: [MediaItemRef: Double] = [:]
     @Published var counts: LibraryCounts?
@@ -81,21 +89,44 @@ final class AppModel: ObservableObject {
     @Published private(set) var scopeEntries: [LibraryScopeEntry] = []
     @Published private(set) var availability: [UUID: SourceAvailability] = [:]
 
+    @Published var spotlightEnabled = UserDefaults.standard.bool(forKey: "library.spotlightEnabled") {
+        didSet {
+            guard spotlightEnabled != oldValue else { return }
+            UserDefaults.standard.set(spotlightEnabled, forKey: "library.spotlightEnabled")
+            scheduleSpotlightRefresh()
+        }
+    }
+    private lazy var spotlightIndex = LibrarySpotlightIndex()
+    private var spotlightTask: Task<Void, Never>?
+    var linkNavigationTask: Task<Void, Never>?
+
     private(set) var player: PlayerController?
+    private var editingSourceProxy: UUID?
+    private var preparingSourceDownloads: [UUID: Int] = [:]
     let startupError: String?
 
     private init() {
         let env = ProcessInfo.processInfo.environment
         var config = BackendConfiguration()
+        let initialPrefs = Preferences.load()
+        let customDataDir = !(env["FREEFUSE_DATA_DIR"] ?? "").isEmpty
         if let dir = env["FREEFUSE_DATA_DIR"], !dir.isEmpty {
             let url = URL(fileURLWithPath: (dir as NSString).expandingTildeInPath)
             config.dataDirectory = url; config.cacheDirectory = url.appendingPathComponent("cache")
         }
         try? FileManager.default.createDirectory(at: config.dataDirectory, withIntermediateDirectories: true)
         config.onlineMetadata = env["FREEFUSE_OFFLINE"] == nil
-        config.metadataSettings = Preferences.load().metadataSettings
-        config.streamingCache.mode = StreamingCacheConfiguration.Mode(rawValue: Preferences.load().streamingCache) ?? .automatic
-        config.streamingCache.directory = config.cacheDirectory.appendingPathComponent("streaming")
+        config.metadataSettings = initialPrefs.metadataSettings
+        config.streamingCache.mode = StreamingCacheConfiguration.Mode(rawValue: initialPrefs.streamingCache) ?? .automatic
+        config.streamingCache.directory = config.cacheDirectory.appendingPathComponent("WarmCache/streaming")
+        let defaultDownloadsURL = config.dataDirectory.appendingPathComponent("Downloads")
+        let resolvedDownloadsURL: URL = {
+            if !customDataDir, let customPath = initialPrefs.downloadDirectoryPath, !customPath.isEmpty {
+                return URL(fileURLWithPath: customPath, isDirectory: true)
+            }
+            return defaultDownloadsURL
+        }()
+        config.downloadsDirectory = resolvedDownloadsURL
         var err: String?
         let backend: FreeFuseBackend
         do { backend = try FreeFuseBackend(configuration: config) }
@@ -103,13 +134,35 @@ final class AppModel: ObservableObject {
             err = "媒体库数据库无法打开：\(error)"
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("FreeFuse-fallback-\(UUID().uuidString)")
             config.dataDirectory = tmp; config.cacheDirectory = tmp.appendingPathComponent("cache")
+            config.downloadsDirectory = tmp.appendingPathComponent("Downloads")
             try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
             backend = try! FreeFuseBackend(configuration: config)
         }
         self.backend = backend
         LaunchMetrics.mark("backend-created")
         startupError = err
-        downloads = DownloadManager(directory: config.dataDirectory.appendingPathComponent("Downloads"))
+        let initialSpeedLimit: Int64? = initialPrefs.downloadSpeedLimitMBps > 0
+            ? Int64(initialPrefs.downloadSpeedLimitMBps * 1_048_576) : nil
+        downloads = backend.makeDownloadManager(
+            directory: backend.configuration.downloadsDirectory ?? defaultDownloadsURL,
+            maxConcurrent: initialPrefs.downloadMaxConcurrent,
+            speedLimitBytesPerSecond: initialSpeedLimit,
+            keychain: KeychainStore(service: "com.freefuse.downloads")
+        )
+        let profileID = (try? backend.store.activeProfileAtStartup()) ?? LibraryProfile.defaultID
+        activeProfileID = profileID
+        if err == nil { ProfilePreferences.select(profileID) }
+        let loadedPrefs = ProfilePreferences.load(profileID)
+        prefs = loadedPrefs
+        let backendRef = backend
+        ArtworkDiskCache.shared.configure(
+            directory: backend.cacheGovernance.l1ThumbsDirectory,
+            maximumBytes: max(32 << 20, Int64(loadedPrefs.l1CacheQuotaMB) << 19),
+            onWrite: { [weak backendRef] in
+                guard let backendRef else { return }
+                Task { await backendRef.recordL1ThumbnailWrite() }
+            }
+        )
         unlocked = !prefs.parentalEnabled || ParentalLock.passcode == nil
         Self.loaded = self
         Task { await bootstrap() }
@@ -118,12 +171,35 @@ final class AppModel: ObservableObject {
     var store: LibraryStore { backend.store }
 
     private func bootstrap() async {
+        await backend.setPreferOfflinePlayback(prefs.preferOfflinePlayback)
+        profiles = (try? await store.profiles()) ?? []
+        let smartPolicy = SmartDownloadsPolicy(
+            enabled: prefs.smartDownloadsEnabled,
+            prefetchNextEpisodes: prefs.smartDownloadsNextEpisodes,
+            deleteWatchedAfterCompletion: prefs.smartDownloadsDeleteWatched
+        )
+        await backend.attachDownloadManager(downloads, smartPolicy: smartPolicy)
+        await backend.setCacheQuotas(
+            l1MaxBytes: Int64(prefs.l1CacheQuotaMB) << 20,
+            l2MaxBytes: Int64(prefs.l2CacheQuotaMB) << 20
+        )
+        let l1ThumbsBudget = await backend.l1ThumbsBudgetBytes()
+        ArtworkDiskCache.shared.setMaximumBytes(l1ThumbsBudget)
+        await downloads.setMaxConcurrent(prefs.downloadMaxConcurrent)
+        let bps: Int64? = prefs.downloadSpeedLimitMBps > 0 ? Int64(prefs.downloadSpeedLimitMBps * 1_048_576) : nil
+        await downloads.setSpeedLimitBytesPerSecond(bps)
+        applyMetadataSettings()
         await reloadSources()
         await reloadGroups()
         await resolveScope()
+        scheduleSpotlightRefresh()
         Task { [weak self] in
             guard let self else { return }
             for await event in await self.backend.availabilityEvents() { self.availabilityChanged(event) }
+        }
+        if !AppLaunchPolicy.isBackgroundTestMode,
+           let saved = try? PlaybackWebhookSettings.storedEndpoint(), let endpoint = URL(string: saved) {
+            await backend.configureWebhook(endpoint)
         }
         try? await backend.start()
         Task { [weak self] in
@@ -177,20 +253,106 @@ final class AppModel: ObservableObject {
             || prefs.smartGroups != old.smartGroups || prefs.ratingSources != old.ratingSources || prefs.ratingScope != old.ratingScope { refreshToken += 1 }
         if prefs.hideSpoilers != old.hideSpoilers || prefs.watchedIndicators != old.watchedIndicators || prefs.picksOfTheDay != old.picksOfTheDay
             || prefs.sortOrder != old.sortOrder || prefs.showPosterTitles != old.showPosterTitles || prefs.showFilenames != old.showFilenames { refreshToken += 1 }
+        if prefs.streamingCache != old.streamingCache {
+            let mode = StreamingCacheConfiguration.Mode(rawValue: prefs.streamingCache) ?? .automatic
+            Task {
+                var cfg = await backend.currentStreamingCacheConfiguration()
+                cfg.mode = mode
+                await backend.updateStreamingCache(cfg)
+            }
+        }
+        if prefs.preferOfflinePlayback != old.preferOfflinePlayback {
+            let preferOffline = prefs.preferOfflinePlayback
+            Task { await backend.setPreferOfflinePlayback(preferOffline) }
+        }
+        if prefs.downloadMaxConcurrent != old.downloadMaxConcurrent {
+            let maxC = prefs.downloadMaxConcurrent
+            Task { await downloads.setMaxConcurrent(maxC) }
+        }
+        if prefs.downloadSpeedLimitMBps != old.downloadSpeedLimitMBps {
+            let bps: Int64? = prefs.downloadSpeedLimitMBps > 0 ? Int64(prefs.downloadSpeedLimitMBps * 1_048_576) : nil
+            Task { await downloads.setSpeedLimitBytesPerSecond(bps) }
+        }
+        if prefs.smartDownloadsEnabled != old.smartDownloadsEnabled
+            || prefs.smartDownloadsNextEpisodes != old.smartDownloadsNextEpisodes
+            || prefs.smartDownloadsDeleteWatched != old.smartDownloadsDeleteWatched {
+            let policy = SmartDownloadsPolicy(
+                enabled: prefs.smartDownloadsEnabled,
+                prefetchNextEpisodes: prefs.smartDownloadsNextEpisodes,
+                deleteWatchedAfterCompletion: prefs.smartDownloadsDeleteWatched
+            )
+            Task { await backend.smartDownloads?.updatePolicy(policy) }
+        }
+        if prefs.l1CacheQuotaMB != old.l1CacheQuotaMB || prefs.l2CacheQuotaMB != old.l2CacheQuotaMB {
+            let l1 = Int64(prefs.l1CacheQuotaMB) << 20
+            let l2 = Int64(prefs.l2CacheQuotaMB) << 20
+            Task {
+                await backend.setCacheQuotas(l1MaxBytes: l1, l2MaxBytes: l2)
+                let l1Budget = await backend.l1ThumbsBudgetBytes()
+                await MainActor.run { ArtworkDiskCache.shared.setMaximumBytes(l1Budget) }
+            }
+        }
     }
 
     // MARK: Personal rating
 
     func loadUserRating(_ ref: MediaItemRef) async {
-        userRatings[ref] = await backend.userRating(ref)
+        let owner = activeProfileID
+        let value = try? await store.userRating(ref, profileID: owner)
+        if activeProfileID == owner, !changingProfile { userRatings[ref] = value }
     }
 
     func setUserRating(_ ref: MediaItemRef, _ value: Double?) {
+        let owner = activeProfileID
         userRatings[ref] = value
         Task {
-            do { try await backend.setUserRating(ref, value) }
+            do { try await backend.setUserRating(ref, value, profileID: owner) }
             catch { lastError = "评分保存失败：" + Self.describe(error) }
         }
+    }
+
+    func createProfile(_ name: String) async throws {
+        _ = try await store.createProfile(name: name)
+        profiles = try await store.profiles()
+    }
+
+    func renameProfile(_ id: Int64, name: String) async throws {
+        try await store.renameProfile(id: id, name: name)
+        profiles = try await store.profiles()
+    }
+
+    func selectProfile(_ id: Int64) async throws {
+        guard !changingProfile, id != activeProfileID else { return }
+        changingProfile = true
+        defer { changingProfile = false }
+        try await store.switchProfile(id: id)
+        await profileDidChange(to: id)
+    }
+
+    func deleteProfile(_ id: Int64) async throws {
+        guard !changingProfile else { return }
+        changingProfile = true
+        defer { changingProfile = false }
+        try await store.deleteProfile(id: id)
+        ProfilePreferences.remove(id)
+        QuickProgressStore.shared.removeProfile(id)
+        PlaybackMemory.shared.removeProfile(id)
+        if activeProfileID == id { await profileDidChange(to: LibraryProfile.defaultID) }
+        profiles = try await store.profiles()
+    }
+
+    private func profileDidChange(to id: Int64) async {
+        profileGeneration += 1
+        activeProfileID = id
+        ProfilePreferences.select(id)
+        prefs = ProfilePreferences.load(id)
+        userRatings.removeAll()
+        watchlistRefs.removeAll()
+        playlists.removeAll()
+        path.removeAll()
+        route = .home
+        refreshToken += 1
+        await reloadGroups()
     }
 
     // MARK: File management (设置 › 通用 › 文件管理)
@@ -217,10 +379,27 @@ final class AppModel: ObservableObject {
         catch { lastError = "删除失败：" + Self.describe(error); return false }
     }
 
-    /// Library item → its (first playable) file on a share. Server items have no file operations.
-    func manageLibraryFile(_ ref: MediaItemRef, delete: Bool) async {
-        let versions = (try? await store.versions(of: ref)) ?? []
-        for v in versions where v.isPlayable {
+    /// Whether a specific version sits on a currently online, file-manageable share (never media servers / UPnP / cloud).
+    func canManageFile(for version: MediaVersion?) -> Bool {
+        guard let version, version.isPlayable else { return false }
+        guard let entry = scopeEntries.first(where: { $0.sourceID == version.file.sourceID }),
+              let config = source(entry.connectionID) else { return false }
+        return !config.kind.isMediaServer && config.kind != .upnp && config.kind != .cloud && availability[config.id]?.isOffline != true
+    }
+
+    /// Library item → its file on a share. When `fileID` is given, only that exact copy is eligible
+    /// (never falling back to a copy on another source). Server items have no file operations.
+    func manageLibraryFile(_ ref: MediaItemRef, fileID: Int64? = nil, delete: Bool) async {
+        let versions = (try? await store.versions(of: ref, prefer: resolvedScope.preferredSourceIDs)) ?? []
+        let candidates: [MediaVersion]
+        if let fileID {
+            candidates = versions.filter { $0.file.id == fileID && $0.isPlayable }
+        } else if let scopedIDs = resolvedScope.sourceIDs {
+            candidates = versions.filter { $0.isPlayable && scopedIDs.contains($0.file.sourceID) }
+        } else {
+            candidates = versions.filter(\.isPlayable)
+        }
+        for v in candidates {
             guard let id = v.file.id, let loc = try? await backend.fileLocation(fileID: id),
                   await backend.fileCapabilities(connectionID: loc.connectionID) != nil else { continue }
             if delete { _ = await deleteEntry(loc.connectionID, loc.entry) } else { _ = await renameEntry(loc.connectionID, loc.entry) }
@@ -233,7 +412,8 @@ final class AppModel: ObservableObject {
     func applyMetadataSettings() {
         var settings = prefs.metadataSettings
         if ProcessInfo.processInfo.environment["FREEFUSE_OFFLINE"] != nil { settings.onlineMetadata = false }
-        Task { await backend.apply(metadataSettings: settings) }
+        let providers = PluginManager.shared.extensions.filter { $0.descriptor.kind == .metadata }.map(PluginMetadataProvider.init)
+        Task { await backend.apply(metadataSettings: settings, additionalProviders: providers) }
     }
 
     func applyTheme() { Self.applyTheme(prefs.theme) }
@@ -247,7 +427,30 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func bump() { refreshToken += 1; Task { await reloadGroups() } }
+    func bump() {
+        refreshToken += 1
+        Task { await reloadGroups() }
+        if spotlightEnabled { scheduleSpotlightRefresh() }
+    }
+
+    private func scheduleSpotlightRefresh() {
+        guard !AppLaunchPolicy.isBackgroundTestMode else { return }
+        let previous = spotlightTask
+        previous?.cancel()
+        spotlightTask = Task { [weak self] in
+            do {
+                await previous?.value
+                try Task.checkCancellation()
+                try await Task.sleep(for: .milliseconds(450))
+                try Task.checkCancellation()
+                guard let self else { return }
+                try await self.spotlightIndex.update(store: self.store, enabled: self.spotlightEnabled)
+            } catch is CancellationError {
+            } catch {
+                NSLog("FreeFuse Spotlight update failed")
+            }
+        }
+    }
 
     /// Collections the settings allow to show (自动合集 / 自定义合集 switches).
     var visibleCollections: [MediaLibrary.Collection] {
@@ -259,11 +462,18 @@ final class AppModel: ObservableObject {
     }
 
     func reloadGroups() async {
-        collections = (try? await store.collections()) ?? []
-        playlists = (try? await store.playlists()) ?? []
-        watchlistRefs = (try? await store.watchlistRefs()) ?? []
-        collectionMembers = (try? await store.collectionMemberships()) ?? [:]
-        counts = try? await store.counts()
+        let generation = profileGeneration
+        let newCollections = (try? await store.collections()) ?? []
+        let newPlaylists = (try? await store.playlists()) ?? []
+        let newWatchlist = (try? await store.watchlistRefs()) ?? []
+        let newMembers = (try? await store.collectionMemberships()) ?? [:]
+        let newCounts = try? await store.counts()
+        guard profileGeneration == generation else { return }
+        collections = newCollections
+        playlists = newPlaylists
+        watchlistRefs = newWatchlist
+        collectionMembers = newMembers
+        counts = newCounts
     }
 
     func promptNewCollection(adding ref: MediaItemRef? = nil) {
@@ -300,11 +510,66 @@ final class AppModel: ObservableObject {
 
     private func availabilityChanged(_ event: SourceAvailabilityEvent) {
         let old = availability[event.connectionID]
+        let wasSelectedOffline = isSelectedScopeOffline
         availability[event.connectionID] = event.availability
-        // Only a real flip re-renders the library (gray ↔ normal); the first check of each source is silent.
-        if let old, old != .unknown, old.isOnline != event.availability.isOnline {
+        let nowSelectedOffline = isSelectedScopeOffline
+        syncOfflineArtworkHosts()
+        // Re-render when reachability flips OR when the first check reveals a persisted selected scope is offline
+        // (so Home switches from `hideOffline: true` to showing the explicitly selected offline source).
+        let onlineFlipped = old != nil && old != .unknown && old?.isOnline != event.availability.isOnline
+        if onlineFlipped || wasSelectedOffline != nowSelectedOffline {
             refreshToken += 1
-            Task { await reloadSources() } // a relocated disk may have a new root
+            if onlineFlipped { Task { await reloadSources() } } // a relocated disk may have a new root
+        }
+    }
+
+    /// Feeds only URL prefixes where EVERY configured source under that prefix is offline and no online/unknown
+    /// source shares a subpath, so reverse-proxied or multi-account sources on the same host are never blocked.
+    private func syncOfflineArtworkHosts() {
+        struct PrefixEntry { let origin: String; let path: String; let offline: Bool }
+        let entries: [PrefixEntry] = sources.compactMap { s in
+            guard let url = s.url, url.scheme?.hasPrefix("http") == true else { return nil }
+            let offline = availability[s.id]?.isOffline == true
+            return PrefixEntry(origin: ArtworkHostHealth.origin(url), path: ArtworkHostHealth.normalizedPath(url), offline: offline)
+        }
+        var blocked: [(origin: String, path: String)] = []
+        var seen = Set<String>()
+        for entry in entries where entry.offline {
+            let key = "\(entry.origin)|\(entry.path)"
+            guard seen.insert(key).inserted else { continue }
+            let hasNonOfflineOverlap = entries.contains { other in
+                guard !other.offline, other.origin == entry.origin else { return false }
+                if entry.path.isEmpty { return true }
+                if other.path.isEmpty { return true }
+                return other.path == entry.path
+                    || other.path.hasPrefix(entry.path + "/")
+                    || entry.path.hasPrefix(other.path + "/")
+            }
+            if !hasNonOfflineOverlap {
+                blocked.append((entry.origin, entry.path))
+            }
+        }
+        ArtworkHostHealth.shared.syncOfflinePrefixes(blocked)
+    }
+
+    /// True when the user explicitly switched the top-right scope switcher to a currently offline source.
+    var isSelectedScopeOffline: Bool {
+        guard let id = scope.connectionID else { return false }
+        return availability[id]?.isOffline == true
+    }
+
+    /// Home hides pure-offline items in aggregated / online views to keep the landing page clean,
+    /// while still showing them when the user explicitly selects an offline source in `ScopeMenu`.
+    var homeScope: SourceScope {
+        if isSelectedScopeOffline { return resolvedScope }
+        return SourceScope(sourceIDs: resolvedScope.sourceIDs, hideOffline: true, preferredSourceIDs: resolvedScope.preferredSourceIDs)
+    }
+
+    func refreshAvailability() {
+        Task {
+            await backend.refreshAvailability()
+            syncOfflineArtworkHosts()
+            bump()
         }
     }
 
@@ -335,6 +600,14 @@ final class AppModel: ObservableObject {
         scopeEntries.first { $0.sourceID == version.file.sourceID }.flatMap { source($0.connectionID)?.symbol } ?? "film"
     }
 
+    /// Compact quality string for source selector pills & menus ("4K DV", "1080p", etc.).
+    func versionQuality(_ version: MediaVersion) -> String {
+        let f = version.file
+        var parts = [ResolutionClass(width: f.width, height: f.height).displayName]
+        if let h = f.hdrType, h != .sdr { parts.append(h.displayName) }
+        return parts.joined(separator: " ")
+    }
+
     /// Text for the Play capsule when nothing can play right now.
     func offlineReason(_ versions: [MediaVersion]) -> String? {
         guard !versions.contains(where: \.isPlayable), let v = versions.first(where: { !$0.file.isMissing }) else { return nil }
@@ -343,7 +616,10 @@ final class AppModel: ObservableObject {
 
     // MARK: Sources
 
-    func reloadSources() async { sources = await backend.registry.configurations }
+    func reloadSources() async {
+        sources = await backend.registry.configurations
+        syncOfflineArtworkHosts()
+    }
 
     func source(_ id: UUID) -> SourceConfiguration? { sources.first { $0.id == id } }
 
@@ -396,16 +672,16 @@ final class AppModel: ObservableObject {
     }
 
     /// Adds a share / server. Media servers start in Direct Mode unless `libraryMode` is set (Infuse 默认 Direct Mode)。
-    func addSource(_ config: SourceConfiguration, password: String?, token: String?, libraryMode: Bool, showInAll: Bool = true, autoScan: Bool = true) async throws {
+    func addSource(_ config: SourceConfiguration, password: String?, token: String?, libraryMode: Bool,
+                   showInAll: Bool = true, autoScan: Bool = true, proxyPassword: String? = nil) async throws {
         var config = config
         // Servers: Library Mode. Shares: Infuse "Show in Library" (default on).
         // Direct Mode servers still sync lightly (titles/versions/posters, never video) so they appear in "全部".
         config.indexing = config.kind.isMediaServer ? SourceIndexingOptions(libraryMode: libraryMode, showInLibrary: showInAll) : SourceIndexingOptions(showInLibrary: libraryMode)
-        try await backend.addSource(config, password: password, token: token)
+        try await backend.addSource(config, password: password, token: token, proxyPassword: proxyPassword)
         // Verify like Infuse's "Add" (connects first); a failed share is not kept.
         do { try await backend.registry.source(id: config.id).testConnection() }
         catch { try? await backend.removeSource(connectionID: config.id); await reloadSources(); throw error }
-        try await backend.setIndexing(connectionID: config.id, options: config.indexing ?? SourceIndexingOptions())
         await reloadSources()
         await resolveScope()
         if autoScan && config.includedInLibrary { scan(config.id) }
@@ -416,6 +692,21 @@ final class AppModel: ObservableObject {
         await reloadSources(); bump()
         if case .source(id) = route { route = .files }
         await resolveScope()
+    }
+
+    func updateSourceProxy(_ id: UUID, proxy: MediaSources.ProxyConfiguration?, password: String?) async throws {
+        guard editingSourceProxy == nil else { throw FormError("正在保存来源代理") }
+        guard player == nil else { throw FormError("请先关闭资料库播放器，再更改来源代理") }
+        editingSourceProxy = id
+        defer { editingSourceProxy = nil }
+        guard preparingSourceDownloads[id, default: 0] == 0,
+              try await !downloads.hasUnfinishedDownloads(from: id) else {
+            throw FormError("请先完成或取消此来源的下载，再更改来源代理")
+        }
+        await ArtworkLoader.shared.cancelRouteReads()
+        try await backend.setSourceProxy(connectionID: id, proxy: proxy, password: password)
+        await reloadSources()
+        bump()
     }
 
     func setLibraryMode(_ id: UUID, _ on: Bool) async {
@@ -454,6 +745,17 @@ final class AppModel: ObservableObject {
 
     func scanAll() { for s in sources where s.includedInLibrary && availability[s.id]?.isOffline != true { scan(s.id) } }
 
+    func exportNFO(_ ref: MediaItemRef) {
+        Task {
+            do {
+                let url = try await store.exportNFO(for: ref)
+                noticeMessage = "已写入资料文件：\(url.path)"
+            } catch {
+                lastError = AppModel.describe(error)
+            }
+        }
+    }
+
     func refreshMetadata() {
         guard !refreshingMetadata else { return }
         refreshingMetadata = true
@@ -467,19 +769,26 @@ final class AppModel: ObservableObject {
     // MARK: Library actions
 
     func setWatched(_ ref: MediaItemRef, _ watched: Bool) {
+        let owner = activeProfileID
         Task {
-            do { try await store.setWatched(ref, watched: watched) } catch { lastError = "\(error)" }
+            do { try await store.setWatched(ref, watched: watched, profileID: owner) } catch { lastError = "\(error)" }
+            if watched, case .episode(let episodeID) = ref {
+                _ = try? await backend.smartDownloads?.evaluateAfterPlayback(episodeID: episodeID, isWatched: true, profileID: owner)
+                downloadItems = await downloads.items
+            }
             bump()
         }
     }
 
     func setFavorite(_ ref: MediaItemRef, _ on: Bool) {
-        Task { try? await store.setFavorite(ref, on); bump() }
+        let owner = activeProfileID
+        Task { try? await store.setFavorite(ref, on, profileID: owner); bump() }
     }
 
     func setWatchlisted(_ ref: MediaItemRef, _ on: Bool) {
+        let owner = activeProfileID
         if on { watchlistRefs.insert(ref) } else { watchlistRefs.remove(ref) }
-        Task { try? await store.setWatchlisted(ref, on); bump() }
+        Task { try? await store.setWatchlisted(ref, on, profileID: owner); bump() }
     }
 
     func isInCollection(_ ref: MediaItemRef, _ collectionID: Int64) -> Bool { collectionMembers[collectionID]?.contains(ref) ?? false }
@@ -508,17 +817,22 @@ final class AppModel: ObservableObject {
     // MARK: Playback
 
     /// Starts playback of a library item. `startOverride` 0 = from the beginning, nil = resume (per settings).
-    func play(_ ref: MediaItemRef, fileID: Int64? = nil, startOverride: Double? = nil, queue: [QueueItem] = []) {
+    func play(_ ref: MediaItemRef, fileID: Int64? = nil, preferredSourceID: Int64? = nil,
+              startOverride: Double? = nil, queue: [QueueItem] = []) {
         var start = startOverride
         if start == nil, prefs.resumeMode == .restart { start = 0 }
-        openPlayer(.library(ref, fileID: fileID), start: start, queue: queue)
+        openPlayer(.library(ref, fileID: fileID, preferredSourceID: preferredSourceID), start: start, queue: queue)
+    }
+
+    func isPlayable(_ entry: PlaylistEntry) -> Bool {
+        (entry.isAvailable && !entry.isOffline) || hasOfflineCopy(for: entry.ref)
     }
 
     /// Plays a playlist in its own order: skips missing / offline entries and queues the rest
     /// behind the chosen starting point. `shuffled` ignores `from` and plays a shuffled copy.
     func playPlaylist(_ entries: [PlaylistEntry], from entry: PlaylistEntry? = nil,
                       shuffled: Bool = false, startOverride: Double? = nil) {
-        var list = entries.filter { $0.isAvailable && !$0.isOffline }
+        var list = entries.filter { isPlayable($0) }
         guard !list.isEmpty else {
             lastError = "播放列表中没有可播放的内容。"
             return
@@ -536,7 +850,30 @@ final class AppModel: ObservableObject {
     }
 
     func playServer(_ connection: UUID, _ item: ServerItem, startOverride: Double? = nil, queue: [QueueItem] = []) {
-        openPlayer(.server(connection, item), start: startOverride, queue: queue)
+        let safeQueue = queue.map { item in
+            if case .server(let id, let target) = item { return QueueItem.server(id, serverItemForProfile(target)) }
+            return item
+        }
+        openPlayer(.server(connection, serverItemForProfile(item)), start: startOverride, queue: safeQueue)
+    }
+
+    var usesServerWatchState: Bool { activeProfileID == LibraryProfile.defaultID }
+
+    func serverItemForProfile(_ item: ServerItem) -> ServerItem {
+        guard !usesServerWatchState else { return item }
+        var clean = item
+        clean.isPlayed = false
+        clean.playbackPosition = 0
+        clean.playCount = 0
+        clean.lastPlayedAt = nil
+        clean.unplayedCount = nil
+        return clean
+    }
+
+    func markServerPlayed(_ item: ServerItem, connectionID: UUID) async {
+        guard usesServerWatchState, !changingProfile else { return }
+        try? await backend.server(connectionID: connectionID).setPlayed(!item.isPlayed, itemID: item.id)
+        bump()
     }
 
     func playEntry(_ connection: UUID, _ entry: SourceEntry, siblings: [SourceEntry] = []) {
@@ -577,9 +914,25 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func playURL(_ url: URL, start: Double = 0) { openPlayer(.url(url), start: start, queue: []) }
+    func playURL(_ url: URL, start: Double = 0, subtitle: URL? = nil) {
+        openPlayer(.url(url, subtitle: subtitle), start: start, queue: [])
+    }
+
+    func playDownload(_ item: DownloadItem, startOverride: Double? = nil) {
+        var start = startOverride
+        if start == nil, prefs.resumeMode == .restart { start = 0 }
+        openPlayer(.download(item), start: start, queue: [])
+    }
+
+    func playPluginEntry(_ entry: PluginExtensionHandle.Entry, source: PluginExtensionHandle) {
+        openPlayer(.plugin(source, entry), start: 0, queue: [])
+    }
 
     private func openPlayer(_ item: QueueItem, start: Double?, queue: [QueueItem]) {
+        guard editingSourceProxy == nil else {
+            lastError = "来源代理正在保存，请稍后播放"
+            return
+        }
         if player == nil { player = PlayerController(host: self) }
         player?.open(item, start: start, queue: queue)
     }
@@ -600,10 +953,14 @@ final class AppModel: ObservableObject {
     }
 
     /// Episodes after `episodeID` in the same series (season order), for continuous play / Up Next.
-    func followingEpisodes(after episodeID: Int64) async -> [QueueItem] {
+    /// Stores the source preference on each queued item rather than pre-locking a `fileID`, so playback
+    /// dynamically resolves a playable copy at transition time (and falls back seamlessly if that source goes offline).
+    func followingEpisodes(after episodeID: Int64, preferredSourceID: Int64? = nil) async -> [QueueItem] {
         guard let all = try? await allEpisodes(ofEpisode: episodeID) else { return [] }
         guard let idx = all.firstIndex(where: { $0.id == episodeID }) else { return [] }
-        return all[(idx + 1)...].filter { $0.isAvailable && !$0.isOffline }.map { .library(.episode($0.id), fileID: nil) }
+        return all[(idx + 1)...].filter { ($0.isAvailable && !$0.isOffline) || isDownloaded(episodeID: $0.id) }.map { ep in
+            .library(.episode(ep.id), fileID: nil, preferredSourceID: preferredSourceID)
+        }
     }
 
     func allEpisodes(ofEpisode episodeID: Int64) async throws -> [EpisodeListItem] {
@@ -620,7 +977,8 @@ final class AppModel: ObservableObject {
         guard let seasons = try? await store.seasons(seriesID: seriesID) else { return nil }
         var first: EpisodeListItem?
         for s in seasons.sorted(by: { ($0.season.seasonNumber == 0 ? 999 : $0.season.seasonNumber) < ($1.season.seasonNumber == 0 ? 999 : $1.season.seasonNumber) }) {
-            for e in (try? await store.episodes(seriesID: seriesID, season: s.season.seasonNumber)) ?? [] where e.isAvailable && !e.isOffline {
+            for e in (try? await store.episodes(seriesID: seriesID, season: s.season.seasonNumber)) ?? []
+            where (e.isAvailable && !e.isOffline) || isDownloaded(episodeID: e.id) {
                 if first == nil { first = e }
                 if !e.isWatched { return e }
             }
@@ -630,12 +988,281 @@ final class AppModel: ObservableObject {
 
     // MARK: Downloads
 
+    func offlineDownload(for ref: DownloadOrigin.LibraryRef, fileID: Int64? = nil) -> DownloadItem? {
+        downloadItems.last { item in
+            guard item.state == .completed, item.libraryRef == ref, let url = item.localURL else { return false }
+            if let fileID, item.sourceFileID != fileID { return false }
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
+    func activeDownload(for ref: DownloadOrigin.LibraryRef, fileID: Int64? = nil) -> DownloadItem? {
+        downloadItems.last { item in
+            guard !item.state.isFinished, item.libraryRef == ref else { return false }
+            if let fileID, item.sourceFileID != fileID { return false }
+            return true
+        }
+    }
+
+    func hasOfflineCopy(for ref: MediaItemRef) -> Bool {
+        switch ref {
+        case .movie(let id): isDownloaded(movieID: id)
+        case .episode(let id): isDownloaded(episodeID: id)
+        case .series: false
+        }
+    }
+
+    func isDownloaded(movieID: Int64, fileID: Int64? = nil) -> Bool {
+        offlineDownload(for: .movie(movieID), fileID: fileID) != nil
+    }
+    func isDownloaded(episodeID: Int64, fileID: Int64? = nil) -> Bool {
+        offlineDownload(for: .episode(episodeID), fileID: fileID) != nil
+    }
+
+    func isDownloaded(serverItemID: String, connectionID: UUID) -> Bool {
+        let prefix = "\(connectionID.uuidString)|\(serverItemID)|"
+        return downloadItems.contains { item in
+            guard item.state == .completed, let key = item.serverItemKey, let url = item.localURL else { return false }
+            return key.hasPrefix(prefix) && FileManager.default.fileExists(atPath: url.path)
+        }
+    }
+
     func download(_ connection: UUID, _ entry: SourceEntry) {
+        let backend = backend
+        enqueueDownload(connection) {
+            try await backend.prepareFileDownload(connectionID: connection, entry: entry)
+        }
+    }
+
+    func downloadServer(_ connection: UUID, _ item: ServerItem, versionID: String? = nil) {
+        let backend = backend
+        enqueueDownload(connection) {
+            try await backend.prepareServerDownload(connectionID: connection, itemID: item.id, versionID: versionID)
+        }
+    }
+
+    func downloadMovie(movieID: Int64, fileID: Int64? = nil) {
+        downloadLibraryItem(.movie(movieID), downloadRef: .movie(movieID), fileID: fileID)
+    }
+
+    func downloadEpisode(episodeID: Int64, fileID: Int64? = nil) {
+        downloadLibraryItem(.episode(episodeID), downloadRef: .episode(episodeID), fileID: fileID)
+    }
+
+    private func downloadLibraryItem(_ ref: MediaItemRef, downloadRef: DownloadOrigin.LibraryRef, fileID: Int64?) {
+        let backend = backend
+        let store = store
+        let prefer = resolvedScope.preferredSourceIDs
+        let isServerSource = { (cid: UUID) -> Bool in
+            self.sources.first(where: { $0.id == cid })?.kind.isMediaServer ?? false
+        }
         Task {
             do {
-                let playable = try await backend.registry.source(id: connection).playable(for: entry)
-                _ = await downloads.enqueue(playable, fileName: entry.name)
+                let versions = try await store.versions(of: ref, prefer: prefer)
+                let candidate: MediaVersion? = if let fileID {
+                    versions.first { $0.file.id == fileID && $0.isPlayable && $0.sourceKind != .local }
+                } else {
+                    versions.first { $0.isPlayable && $0.sourceKind != .local }
+                }
+                guard let version = candidate, let fid = version.file.id else {
+                    lastError = "没有可供离线下载的非本地版本"
+                    return
+                }
+                let prepared: PreparedSourceDownload
+                if let url = URL(string: version.file.url),
+                   url.scheme == "freefuse",
+                   let host = url.host,
+                   let connectionID = UUID(uuidString: host),
+                   (isServerSource(connectionID) || [.emby, .jellyfin, .plex].contains(version.sourceKind)) {
+                    let rawPath = version.file.path
+                    let itemID: String
+                    let versionID: String?
+                    if let slash = rawPath.lastIndex(of: "/") {
+                        itemID = String(rawPath[..<slash])
+                        let v = String(rawPath[rawPath.index(after: slash)...])
+                        versionID = v.isEmpty ? nil : v
+                    } else {
+                        itemID = rawPath
+                        versionID = nil
+                    }
+                    let p = try await backend.prepareServerDownload(
+                        connectionID: connectionID,
+                        itemID: itemID,
+                        versionID: versionID,
+                        libraryRef: downloadRef
+                    )
+                    prepared = PreparedSourceDownload(playable: p.playable, origin: p.origin, sourceFileID: fid)
+                } else if let url = URL(string: version.file.url),
+                          url.scheme == "freefuse",
+                          let host = url.host,
+                          let connectionID = UUID(uuidString: host) {
+                    let entry = SourceEntry(
+                        name: version.file.fileName,
+                        isDirectory: false,
+                        size: version.file.size,
+                        modified: version.file.modifiedAt,
+                        path: SourcePath.normalize(url.path)
+                    )
+                    let p = try await backend.prepareFileDownload(connectionID: connectionID, entry: entry, libraryRef: downloadRef)
+                    prepared = PreparedSourceDownload(playable: p.playable, origin: p.origin, sourceFileID: fid)
+                } else {
+                    lastError = "无法解析离线下载来源"
+                    return
+                }
+                let (_, inserted) = await downloads.enqueueIfNew(
+                    prepared.playable,
+                    fileName: prepared.origin.entry.name,
+                    origin: prepared.origin,
+                    libraryRef: downloadRef,
+                    sourceFileID: prepared.sourceFileID
+                )
                 downloadItems = await downloads.items
+                noticeMessage = inserted
+                    ? "已加入下载队列：\(prepared.origin.entry.name)"
+                    : "该版本已在下载队列或已离线完成：\(prepared.origin.entry.name)"
+            } catch {
+                lastError = "无法下载：\(Self.describe(error))"
+            }
+        }
+    }
+
+    private func enqueuePreparedDownloads(_ list: [PreparedSourceDownload]) async -> (added: Int, skippedDuplicates: Int) {
+        var added = 0
+        var skipped = 0
+        for item in list {
+            let (_, inserted) = await downloads.enqueueIfNew(
+                item.playable,
+                fileName: item.origin.entry.name,
+                origin: item.origin,
+                libraryRef: item.origin.libraryRef,
+                sourceFileID: item.sourceFileID
+            )
+            if inserted { added += 1 } else { skipped += 1 }
+        }
+        return (added, skipped)
+    }
+
+    func downloadSeason(seriesID: Int64, season: Int) {
+        let backend = backend
+        let downloads = downloads
+        Task {
+            do {
+                let list = try await backend.prepareSeasonDownloads(seriesID: seriesID, season: season, downloads: downloads)
+                guard !list.isEmpty else {
+                    noticeMessage = "本季所有非本地剧集均已下载或暂无可下载副本"
+                    return
+                }
+                let counts = await enqueuePreparedDownloads(list)
+                downloadItems = await downloads.items
+                if counts.added == 0 {
+                    noticeMessage = "本季所有非本地剧集均已在下载队列或已离线完成"
+                } else if counts.skippedDuplicates > 0 {
+                    noticeMessage = "已添加 \(counts.added) 集到下载队列（已跳过 \(counts.skippedDuplicates) 个重复任务）"
+                } else {
+                    noticeMessage = "已添加 \(counts.added) 集到下载队列"
+                }
+            } catch {
+                lastError = "整季下载失败：\(Self.describe(error))"
+            }
+        }
+    }
+
+    func downloadServerSeason(connectionID: UUID, showID: String, seasonID: String?) {
+        let backend = backend
+        let downloads = downloads
+        Task {
+            do {
+                let list = try await backend.prepareServerSeasonDownloads(
+                    connectionID: connectionID,
+                    showID: showID,
+                    seasonID: seasonID,
+                    downloads: downloads
+                )
+                guard !list.isEmpty else {
+                    noticeMessage = "本季剧集均已下载或暂无可下载副本"
+                    return
+                }
+                let counts = await enqueuePreparedDownloads(list)
+                downloadItems = await downloads.items
+                if counts.added == 0 {
+                    noticeMessage = "本季剧集均已在下载队列或已离线完成"
+                } else if counts.skippedDuplicates > 0 {
+                    noticeMessage = "已添加 \(counts.added) 集到下载队列（已跳过 \(counts.skippedDuplicates) 个重复任务）"
+                } else {
+                    noticeMessage = "已添加 \(counts.added) 集到下载队列"
+                }
+            } catch {
+                lastError = "整季下载失败：\(Self.describe(error))"
+            }
+        }
+    }
+
+    func downloadFolder(connectionID: UUID, path: String) {
+        let backend = backend
+        let downloads = downloads
+        Task {
+            do {
+                let report = try await backend.prepareFolderDownloadsReport(connectionID: connectionID, path: path, downloads: downloads)
+                var truncationNotes: [String] = []
+                if report.truncatedByLimit { truncationNotes.append("已达单次最多 200 个视频上限") }
+                if report.truncatedByDepth { truncationNotes.append("已达最大目录深度（6 层）上限") }
+                let counts = await enqueuePreparedDownloads(report.items)
+                downloadItems = await downloads.items
+                let totalSkipped = report.skippedExistingCount + counts.skippedDuplicates
+                var detailNotes: [String] = []
+                if totalSkipped > 0 { detailNotes.append("已跳过 \(totalSkipped) 个已有/重复任务") }
+                detailNotes.append(contentsOf: truncationNotes)
+                if !truncationNotes.isEmpty {
+                    detailNotes.append("共扫描 \(report.discoveredVideoCount) 个候选视频")
+                }
+                let detailSuffix = detailNotes.isEmpty ? "" : "（\(detailNotes.joined(separator: "，"))）"
+                if counts.added == 0 {
+                    noticeMessage = (totalSkipped > 0 || !truncationNotes.isEmpty)
+                        ? "文件夹内没有新加入的下载任务\(detailSuffix)"
+                        : "该文件夹内没有新的可下载视频"
+                } else {
+                    noticeMessage = "已添加 \(counts.added) 个视频到下载队列\(detailSuffix)"
+                }
+            } catch {
+                lastError = "文件夹下载失败：\(Self.describe(error))"
+            }
+        }
+    }
+
+    func setDownloadDirectory(_ url: URL, moveCompletedFiles: Bool, resetPreferenceToDefault: Bool = false) async throws {
+        try await downloads.setDirectory(url, moveCompletedFiles: moveCompletedFiles)
+        await backend.cacheGovernance.setDownloadsDirectory(url)
+        prefs.downloadDirectoryPath = resetPreferenceToDefault ? nil : url.path
+        downloadItems = await downloads.items
+    }
+
+    private func enqueueDownload(_ connection: UUID, prepare: @escaping @Sendable () async throws -> PreparedSourceDownload) {
+        guard editingSourceProxy != connection else {
+            lastError = "来源代理正在保存，请稍后下载"
+            return
+        }
+        preparingSourceDownloads[connection, default: 0] += 1
+        Task {
+            defer {
+                if let count = preparingSourceDownloads[connection], count > 1 {
+                    preparingSourceDownloads[connection] = count - 1
+                } else {
+                    preparingSourceDownloads[connection] = nil
+                }
+            }
+            do {
+                let download = try await prepare()
+                let (_, inserted) = await downloads.enqueueIfNew(
+                    download.playable,
+                    fileName: download.origin.entry.name,
+                    origin: download.origin,
+                    libraryRef: download.origin.libraryRef,
+                    sourceFileID: download.sourceFileID
+                )
+                downloadItems = await downloads.items
+                if !inserted {
+                    noticeMessage = "已在下载队列或已离线完成：\(download.origin.entry.name)"
+                }
             } catch { lastError = "无法下载：\(Self.describe(error))" }
         }
     }

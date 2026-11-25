@@ -105,16 +105,28 @@ struct Preferences: Codable, Equatable {
     var resumeMode: ResumeMode = .resume
     var streamingCache = "automatic"
     var defaultSpeed: Double = 1
+    var holdPlaybackSpeed: Int = 2
+    var autoCropVideo = false
+    var matchDisplayRefreshRate = false
+    var compensateWirelessAudioLatency = false
     var toneMapping = "bt2390"
+    var dynamicPeakDetection = false
+    var autoReferenceWhite = true
+    var dithering = true
     var upscale = UpscaleMode.auto.rawValue
     var ambient = AmbientMode.off.rawValue
     var deinterlace = DeinterlaceMode.bwdif.rawValue
     var animeMode = AnimeEnhancementMode.off.rawValue
+    var denoiseLevel = DenoiseLevel.off.rawValue
+    var stereo3DMode = Stereo3DMode.automatic.rawValue
     var deband = false
     var debandStrength: Double = 0.5
     var sharpenCAS = false
     var casStrength: Double = 0.4
     var customShaderPath: String?
+    var colorLUT: CubeLUTSelection?
+    var colorLUTAmount: Double = 1
+    var sdrDisplayProfile: SDRDisplayProfileSelection?
     var blankOtherDisplays = false
     var showFullScreenStatus = true
     var exitFullScreenOnEnd = true
@@ -134,14 +146,23 @@ struct Preferences: Codable, Equatable {
     var volumeBoost: Double = 1          // 1…3 (Infuse: 最大 300%)
     var downmixVolume = "original"
     var lfeInDownmix = false
+    var loudnessNormalize = false
+    var replayGainMode = ReplayGainMode.off.rawValue
     var nightMode = false
     var preserveAudioPitch = true
     var hifiAutoSampleRate = true
     var hifiExclusiveMode = false
+    var audioOutputDeviceUID: String? = nil
+    var videoHifiAutoSampleRate = false
+    var videoHifiExclusiveMode = false
     var audioEqualizer = AudioEqualizer()
     var dolbyAtmos = true
     var audioPassthrough = true
+    var hdmiTrueHDPassthrough = false
     var audioOutputMode = AudioOutputMode.automatic.rawValue
+    var spatialAudioMode = SpatialAudioMode.automatic.rawValue
+    var headphoneSurround = HeadphoneSurroundMode.off.rawValue
+    var channelMixMode = AudioChannelMixMode.normal.rawValue
     var volume: Double = 1
     // Language
     var preferredAudioLanguages = ["zh", "chi", "zho", "cmn", "en", "eng"]
@@ -150,9 +171,22 @@ struct Preferences: Codable, Equatable {
     var artworkLanguage = "auto"
     // Subtitles & danmaku appearance
     var subtitleStyle = SubtitleStyle()
+    var secondarySubtitleAtBottom = true
+    var secondarySubtitleSpacing: Double = 9
+    var closedCaptionSelection = ClosedCaptionSelection.off
     var danmakuSettings = DanmakuSettings()
     // Hot keys: action -> combo
     var hotkeys: [String: KeyCombo] = HotkeyAction.defaults
+    // Storage, Cache & Downloads
+    var l1CacheQuotaMB: Int = 1024
+    var l2CacheQuotaMB: Int = 512
+    var preferOfflinePlayback = false
+    var downloadMaxConcurrent: Int = 2
+    var downloadSpeedLimitMBps: Double = 0
+    var downloadDirectoryPath: String? = nil
+    var smartDownloadsEnabled = false
+    var smartDownloadsNextEpisodes: Int = 3
+    var smartDownloadsDeleteWatched = false
     // Parental controls
     var parentalEnabled = false
     var lockSettings = true
@@ -174,39 +208,36 @@ struct Preferences: Codable, Equatable {
                          preferLocalMetadata: preferLocalMetadata, preferLocalArtwork: preferLocalArtwork)
     }
     /// Overlays the saved JSON on top of the defaults, so new settings added later keep their default values.
-    static func load() -> Preferences {
-        let encoder = JSONEncoder()
-        guard let saved = UserDefaults.standard.data(forKey: key),
-              let savedObject = try? JSONSerialization.jsonObject(with: saved) as? [String: Any],
-              let defaults = try? encoder.encode(Preferences()),
-              var merged = try? JSONSerialization.jsonObject(with: defaults) as? [String: Any] else { return Preferences() }
-        for (k, v) in savedObject { merged[k] = v }
-        guard let data = try? JSONSerialization.data(withJSONObject: merged),
-              let p = try? JSONDecoder().decode(Preferences.self, from: data) else { return Preferences() }
-        return p
-    }
-    func save() { if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Self.key) } }
+    static func load() -> Preferences { ProfilePreferences.load() }
+    func save() { ProfilePreferences.save(self) }
 
     var toneMappingValue: ToneMapping {
-        ["clip": .clip, "bt2390": .bt2390, "hable": .hable, "reinhard": .reinhard][toneMapping] ?? .bt2390
+        ["clip": .clip, "bt2390": .bt2390, "hable": .hable, "reinhard": .reinhard, "spline": .spline][toneMapping] ?? .bt2390
     }
     var renderSettings: RenderSettings {
         var r = RenderSettings()
         r.toneMapping = toneMappingValue
+        r.dynamicPeakDetection = dynamicPeakDetection
+        r.autoReferenceWhite = autoReferenceWhite
+        r.dithering = dithering
         r.hdrEnabled = hdrEnabled
         r.dolbyVisionEnabled = dolbyVision
         r.dolbyVisionFEL = dolbyVisionFEL
         r.dolbyVisionTrims = dolbyVisionTrims
+        r.stereo3DMode = Stereo3DMode(rawValue: stereo3DMode) ?? .automatic
         return r
     }
     var postProcessSettings: PostProcessSettings {
         PostProcessSettings(
+            denoiseLevel: DenoiseLevel(rawValue: denoiseLevel) ?? .off,
             animeMode: AnimeEnhancementMode(rawValue: animeMode) ?? .off,
             deband: deband,
             debandStrength: Float(debandStrength),
             sharpenCAS: sharpenCAS,
             casStrength: Float(casStrength),
-            customShaderPath: customShaderPath
+            customShaderPath: customShaderPath,
+            colorLUT: colorLUT,
+            colorLUTAmount: Float(colorLUTAmount.isFinite ? min(1, max(0, colorLUTAmount)) : 1)
         )
     }
     /// Rows added in later versions are appended after the user's saved order.

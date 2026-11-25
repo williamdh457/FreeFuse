@@ -48,7 +48,9 @@ struct HomeView: View {
                 // Infuse: the first row is untitled, with large landscape cards.
                 Shelf(title: nil) {
                     ForEach(continueItems) { item in
-                        ContinueCard(item: item, isFavorite: favorites.contains { $0.ref == item.ref }, width: 380)
+                        ContinueCard(item: item, isFavorite: favorites.contains { $0.ref == item.ref }, width: 380) {
+                            removeFromContinueWatching(item)
+                        }
                     }
                 }
             }
@@ -83,16 +85,18 @@ struct HomeView: View {
                 Shelf(title: "收藏", action: { model.route = .favorites }) { ForEach(favorites) { LibraryItemTile(item: $0) } }
             }
         case .servers:
-            ForEach(serverRows, id: \.0.id) { pair in
-                Shelf(title: "继续观看 · \(pair.0.displayName)", action: { model.route = .source(pair.0.id) }) {
-                    ForEach(pair.1) { ServerItemCard(connectionID: pair.0.id, item: $0, landscape: true) }
+            if model.usesServerWatchState {
+                ForEach(serverRows, id: \.0.id) { pair in
+                    Shelf(title: "继续观看 · \(pair.0.displayName)", action: { model.route = .source(pair.0.id) }) {
+                        ForEach(pair.1) { ServerItemCard(connectionID: pair.0.id, item: $0, landscape: true) }
+                    }
                 }
             }
         }
     }
 
     private func load() async {
-        let store = model.store, scope = model.resolvedScope
+        let store = model.store, scope = model.homeScope
         async let c = try? store.continueWatching(limit: 20, scope: scope)
         async let rm = try? store.recentlyAddedMovies(limit: 20, scope: scope)
         async let rs = try? store.recentlyAddedSeries(limit: 20, scope: scope)
@@ -113,14 +117,39 @@ struct HomeView: View {
         favorites = await f ?? []
         watchlist = (try? await store.watchlist(scope: scope)) ?? []
         loaded = true
+        // Warm only the first 8 online Continue Watching cards into the 300 MB disk tier (< 1 MB total, 0 offline traffic).
+        let warmSources: [ArtworkSource] = continueItems.filter { !$0.isOffline }.prefix(8).map { item in
+            switch item.content {
+            case .movie(let m): m.backdropURL != nil || m.backdropPath != nil ? m.backdropSource : m.posterSource
+            case .episode(let e, _): e.stillSource
+            }
+        }
+        if !warmSources.isEmpty {
+            ArtworkLoader.shared.prefetch(warmSources, decodeFirst: 8, maxPixel: 768, maxDiskWarm: 8)
+        }
         // Browse-only servers (not shown in "全部") contribute their own Continue Watching; synced ones are already
         // merged into the unified row above.
         var rows: [(SourceConfiguration, [ServerItem])] = []
-        for s in model.sources where s.kind.isMediaServer && !s.includedInLibrary && model.scopeIncludes(s.id) && model.availability[s.id]?.isOffline != true {
+        for s in model.sources where model.usesServerWatchState && s.kind.isMediaServer && !s.includedInLibrary && model.scopeIncludes(s.id) && model.availability[s.id]?.isOffline != true {
             if let server = try? await model.backend.server(connectionID: s.id),
                let items = try? await server.continueWatching(limit: 20), !items.isEmpty { rows.append((s, items)) }
         }
         serverRows = rows
+    }
+
+    private func removeFromContinueWatching(_ item: ContinueWatchingItem) {
+        let owner = model.activeProfileID
+        let previous = continueItems
+        continueItems.removeAll { $0.id == item.id }
+        Task {
+            do {
+                try await model.store.removeFromContinueWatching(item.ref, profileID: owner)
+                model.bump()
+            } catch {
+                if owner == model.activeProfileID { continueItems = previous }
+                model.lastError = "从继续观看移除失败：" + AppModel.describe(error)
+            }
+        }
     }
 }
 
@@ -128,19 +157,21 @@ struct ContinueCard: View {
     let item: ContinueWatchingItem
     var isFavorite: Bool = false
     var width: CGFloat = Theme.landscapeWidth
+    var onRemoveFromContinueWatching: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
 
     var body: some View {
+        let effectiveOffline = item.isOffline && !model.hasOfflineCopy(for: item.ref)
         Group {
             switch item.content {
             case .movie(let m):
-                LandscapeCard(source: m.backdropURL != nil || m.backdropPath != nil ? m.backdropSource : m.posterSource, title: m.title,
-                              subtitle: remaining, progress: item.playback?.progress, badge: item.isUpNext ? "下一部" : nil, offline: item.isOffline, width: width,
+                LandscapeCard(source: m.backdropSource, fallbacks: [m.posterSource], title: m.title,
+                              subtitle: remaining, progress: item.playback?.progress, badge: item.isUpNext ? "下一部" : nil, offline: effectiveOffline, width: width,
                               onPlay: { model.play(item.ref) }, onInfo: { model.path.append(.movie(m.id ?? -1)) })
             case .episode(let e, let s):
-                LandscapeCard(source: e.stillSource, title: s.title, subtitle: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
+                LandscapeCard(source: e.stillSource, fallbacks: [s.backdropSource, s.posterSource], title: s.title, subtitle: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
                               progress: item.isUpNext ? nil : item.playback?.progress,
-                              blur: model.prefs.hideSpoilers && item.isUpNext, badge: item.isUpNext ? "下一集" : nil, offline: item.isOffline, width: width,
+                              blur: model.prefs.hideSpoilers && item.isUpNext, badge: item.isUpNext ? "下一集" : nil, offline: effectiveOffline, width: width,
                               onPlay: { Task { if let eid = e.id { let q = await model.followingEpisodes(after: eid); model.play(item.ref, queue: q) } else { model.play(item.ref) } } },
                               onInfo: { model.path.append(.series(s.id ?? -1)) })
             }
@@ -150,7 +181,7 @@ struct ContinueCard: View {
             case .movie(let m): Button("前往电影") { model.path.append(.movie(m.id ?? -1)) }
             case .episode(_, let s): Button("前往剧集") { model.path.append(.series(s.id ?? -1)) }
             }
-            LibraryItemMenu(ref: item.ref, watched: item.playback?.isWatched ?? false, isFavorite: isFavorite, canManageFile: !item.isOffline)
+            LibraryItemMenu(ref: item.ref, watched: item.playback?.isWatched ?? false, isFavorite: isFavorite, canManageFile: !item.isOffline, isOffline: effectiveOffline, onRemoveFromContinueWatching: onRemoveFromContinueWatching)
         }
     }
 
@@ -163,21 +194,26 @@ struct ContinueCard: View {
 struct MovieTile: View {
     let item: MovieListItem
     var onRemoveFromCollection: (() -> Void)? = nil
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
     var body: some View {
+        let effectiveOffline = item.isOffline && !model.isDownloaded(movieID: item.id)
         Button { model.path.append(.movie(item.id)) } label: {
             PosterCard(source: item.movie.posterSource, title: item.movie.title,
                        subtitle: item.movie.year.map(String.init),
-                       watched: item.isWatched, progress: item.playback?.progress, offline: item.isOffline)
+                       watched: item.isWatched, progress: item.playback?.progress, offline: effectiveOffline)
         }
         .buttonStyle(.plain)
-        .contextMenu { LibraryItemMenu(ref: .movie(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: !item.isOffline, onRemoveFromCollection: onRemoveFromCollection) }
+        .contextMenu { LibraryItemMenu(ref: .movie(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: !item.isOffline, isOffline: effectiveOffline, onRemoveFromCollection: onRemoveFromCollection, onMoveUp: onMoveUp, onMoveDown: onMoveDown) }
     }
 }
 
 struct SeriesTile: View {
     let item: SeriesListItem
     var onRemoveFromCollection: (() -> Void)? = nil
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
     var body: some View {
         Button { model.path.append(.series(item.id)) } label: {
@@ -186,17 +222,19 @@ struct SeriesTile: View {
                        unwatchedCount: item.unwatchedEpisodeCount, offline: item.isOffline)
         }
         .buttonStyle(.plain)
-        .contextMenu { LibraryItemMenu(ref: .series(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: false, onRemoveFromCollection: onRemoveFromCollection) }
+        .contextMenu { LibraryItemMenu(ref: .series(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: false, isOffline: item.isOffline, onRemoveFromCollection: onRemoveFromCollection, onMoveUp: onMoveUp, onMoveDown: onMoveDown) }
     }
 }
 
 struct LibraryItemTile: View {
     let item: MediaLibrary.LibraryItem
     var onRemoveFromCollection: (() -> Void)? = nil
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
     var body: some View {
         switch item {
-        case .movie(let m): MovieTile(item: m, onRemoveFromCollection: onRemoveFromCollection)
-        case .series(let s): SeriesTile(item: s, onRemoveFromCollection: onRemoveFromCollection)
+        case .movie(let m): MovieTile(item: m, onRemoveFromCollection: onRemoveFromCollection, onMoveUp: onMoveUp, onMoveDown: onMoveDown)
+        case .series(let s): SeriesTile(item: s, onRemoveFromCollection: onRemoveFromCollection, onMoveUp: onMoveUp, onMoveDown: onMoveDown)
         }
     }
 }

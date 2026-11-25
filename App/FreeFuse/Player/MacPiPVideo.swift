@@ -95,6 +95,13 @@ final class MacPiPVideoController: NSObject, AVPictureInPictureControllerDelegat
     }
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        Task { @MainActor in self.owner?.window.makeKeyAndOrderFront(nil); completionHandler(true) }
+        Task { @MainActor in
+            if AppLaunchPolicy.suppressesForegroundActivation {
+                self.owner?.window.orderBack(nil)
+            } else {
+                self.owner?.window.makeKeyAndOrderFront(nil)
+            }
+            completionHandler(true)
+        }
     }
 }

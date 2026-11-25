@@ -424,6 +424,108 @@ struct PluginIPCMenuItem: Codable, Sendable, Equatable {
     let title: String
 }
 
+enum PluginLANPolicy {
+    static func isExactEndpoint(_ value: String) -> Bool {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let port = UInt16(parts[1]), port > 0, String(port) == parts[1] else { return false }
+        let address = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        let octets = address.compactMap { part in UInt8(part).flatMap { String($0) == part ? $0 : nil } }
+        guard address.count == 4, octets.count == 4 else { return false }
+        switch octets[0] {
+        case 10, 127: return true
+        case 172: return (16...31).contains(octets[1])
+        case 192: return octets[1] == 168
+        default: return false
+        }
+    }
+}
+
+struct PluginRPCRequest: Codable, Sendable {
+    let requestID: String
+    let method: String
+    let params: [String: PluginIPCValue]
+
+    static let maxPending = 16
+    static let maxBytes = 64 * 1024
+    static let deadline: TimeInterval = 2
+
+    static func validIdentifier(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 96 && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+        }
+    }
+
+    var valid: Bool {
+        Self.validIdentifier(requestID) && Self.validIdentifier(method)
+            && ((try? JSONEncoder().encode(params).count) ?? Int.max) <= Self.maxBytes
+    }
+}
+
+struct PluginRPCResponse: Codable, Sendable {
+    let requestID: String
+    let result: PluginIPCValue?
+    let error: String?
+    let ok: Bool?
+
+    init(requestID: String, result: PluginIPCValue? = nil, error: String? = nil) {
+        self.requestID = requestID
+        self.result = result
+        self.error = error
+        ok = error == nil
+    }
+}
+
+enum PluginExtensionKind: String, Codable, Sendable, CaseIterable {
+    case source, metadata, subtitle, danmaku, panel
+
+    var permission: String {
+        switch self {
+        case .source: "source.read"
+        case .metadata: "metadata.provide"
+        case .subtitle: "subtitle.provide"
+        case .danmaku: "danmaku.provide"
+        case .panel: "ui.panel"
+        }
+    }
+
+    var operations: [String] {
+        switch self {
+        case .source: ["list", "resolve", "read"]
+        case .metadata: ["search"]
+        case .subtitle: ["search", "download"]
+        case .danmaku: ["fetch"]
+        case .panel: ["update"]
+        }
+    }
+}
+
+struct PluginExtensionDescriptor: Codable, Sendable, Hashable {
+    struct Field: Codable, Sendable, Hashable, Identifiable {
+        var id: String { key }
+        let key: String
+        let label: String
+        let type: Kind
+        enum Kind: String, Codable, Sendable { case string, boolean, number, secret }
+    }
+
+    let kind: PluginExtensionKind
+    let id: String
+    let title: String
+    let operations: [String]
+    let fields: [Field]
+
+    func method(_ operation: String) -> String { "ext.\(kind.rawValue).\(id).\(operation)" }
+
+    var valid: Bool {
+        id.utf8.count <= 48 && PluginRPCRequest.validIdentifier(id) && !title.isEmpty && title.count <= 100
+            && Set(operations).count == operations.count && operations.allSatisfy(kind.operations.contains)
+            && (kind == .panel || kind.operations.first.map(operations.contains) == true)
+            && fields.count <= 16 && Set(fields.map(\.key)).count == fields.count
+            && (kind == .panel || fields.isEmpty)
+            && fields.allSatisfy { PluginRPCRequest.validIdentifier($0.key) && !$0.label.isEmpty && $0.label.count <= 100 }
+    }
+}
+
 /// 宿主 -> Helper 的 IPC 请求。
 enum PluginHostRequest: Codable, Sendable {
     struct InitializePayload: Codable, Sendable {
@@ -437,6 +539,7 @@ enum PluginHostRequest: Codable, Sendable {
         let initialPlaybackEpoch: UUID?
         let initialWindowID: Int?
         let initialPreferences: [String: PluginIPCValue]
+        var approvedLANEndpoints: [String]? = nil
     }
 
     struct SnapshotPayload: Codable, Sendable {
@@ -467,6 +570,9 @@ enum PluginHostRequest: Codable, Sendable {
     case updateSnapshot(SnapshotPayload)
     case dispatchEvent(EventPayload)
     case invokeMenuItem(MenuInvokePayload)
+    case rpcRequest(PluginRPCRequest)
+    case rpcResponse(PluginRPCResponse)
+    case rpcCancel(requestID: String)
     case shutdown
 }
 
@@ -555,4 +661,7 @@ enum PluginHostEvent: Codable, Sendable {
     case log(LogPayload)
     case timerBusy(operation: String)
     case timerIdle(operation: String)
+    case rpcRequest(PluginRPCRequest)
+    case rpcResponse(PluginRPCResponse)
+    case extensions([PluginExtensionDescriptor])
 }

@@ -12,6 +12,10 @@ enum ArtworkSource: Hashable {
     case remote(URL?)
     case backdrop(url: String?, path: String?)
 
+    static func server(_ url: URL?, connectionID: UUID) -> Self {
+        .remote(url.flatMap { ServerArtworkReference.direct($0, connectionID: connectionID) })
+    }
+
     var key: String {
         switch self {
         case .library(let ref, let url, let path): "lib-\(ref)-\(url ?? "")-\(path ?? "")"
@@ -21,19 +25,22 @@ enum ArtworkSource: Hashable {
     }
 }
 
-/// Disk tier for remote artwork: downsampled copies under `~/Library/Caches/FreeFuse/thumbs`,
-/// LRU by modification date and capped, so server posters survive restarts and offline servers.
+/// Disk tier for remote artwork: downsampled copies under CacheGovernance L1 (`PersistentCache/thumbs`),
+/// LRU by modification date and capped dynamically, so server posters survive restarts and offline servers.
 final class ArtworkDiskCache: @unchecked Sendable {
     static let shared = ArtworkDiskCache()
-    let directory: URL
+    private var storedDirectory: URL
     /// Total budget; trimmed to 80% when exceeded.
-    let maximumBytes: Int64 = 300 << 20
+    private var storedMaximumBytes: Int64
+    var directory: URL { lock.lock(); defer { lock.unlock() }; return storedDirectory }
+    var maximumBytes: Int64 { lock.lock(); defer { lock.unlock() }; return storedMaximumBytes }
     /// Longest edge kept on disk: posters/stills at 1280 (~300 KB), hero backdrops up to 1920.
     let maximumPixel = 1920
     static let standardPixel = 1280
-    /// Older entries are still shown, then refreshed in the background when the host is reachable.
-    let staleAfter: TimeInterval = 7 * 86_400
+    /// Older entries are still shown, then refreshed silently in the background after 30 days when reachable.
+    let staleAfter: TimeInterval = 30 * 86_400
     private let lock = NSLock()
+    private var storedOnWrite: (@Sendable () -> Void)?
     private var writtenSinceTrim: Int64 = 0
     private var refreshing: Set<String> = []
     private let trimQueue = DispatchQueue(label: "freefuse.artwork.trim", qos: .utility)
@@ -41,11 +48,39 @@ final class ArtworkDiskCache: @unchecked Sendable {
     private static let fullSizeAttribute = "dev.freefuse.fullsize"
     private static let sensitiveQuery: Set<String> = ["x-plex-token", "api_key", "apikey", "token", "access_token", "x-emby-token"]
 
-    init(directory: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("FreeFuse/thumbs", isDirectory: true)) {
-        self.directory = directory
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    init(directory: URL = CacheGovernance.defaultL1ThumbsDirectory,
+         maximumBytes: Int64 = CachePolicySettings.l1DefaultBytes) {
+        self.storedDirectory = directory
+        self.storedMaximumBytes = max(32 << 20, maximumBytes)
+        Self.prepareDirectory(directory)
         trimQueue.async { [weak self] in self?.trim() }
+    }
+
+    func configure(directory: URL, maximumBytes: Int64, onWrite: (@Sendable () -> Void)? = nil) {
+        let clamped = max(32 << 20, maximumBytes)
+        Self.prepareDirectory(directory)
+        lock.lock()
+        storedDirectory = directory
+        storedMaximumBytes = clamped
+        storedOnWrite = onWrite
+        lock.unlock()
+        trimQueue.async { [weak self] in self?.trim() }
+    }
+
+    func setMaximumBytes(_ maximumBytes: Int64) {
+        let clamped = max(32 << 20, maximumBytes)
+        lock.lock()
+        storedMaximumBytes = clamped
+        lock.unlock()
+        trimQueue.async { [weak self] in self?.trim() }
+    }
+
+    private static func prepareDirectory(_ dir: URL) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var url = dir
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? url.setResourceValues(rv)
     }
 
     /// Credentials in the query never reach the file name, and rotating them keeps the cache valid.
@@ -105,7 +140,9 @@ final class ArtworkDiskCache: @unchecked Sendable {
         writtenSinceTrim += Int64(payload.count)
         let needsTrim = writtenSinceTrim > 24 << 20
         if needsTrim { writtenSinceTrim = 0 }
+        let notifyWrite = storedOnWrite
         lock.unlock()
+        notifyWrite?()
         if needsTrim { trimQueue.async { [weak self] in self?.trim() } }
         return file
     }
@@ -133,32 +170,65 @@ final class ArtworkDiskCache: @unchecked Sendable {
     }
 
     private func trim() {
+        let budget = maximumBytes
         var all = entries()
         var total = all.reduce(0) { $0 + $1.size }
-        guard total > maximumBytes else { return }
+        guard total > budget else { return }
         all.sort { $0.date < $1.date }
-        let target = maximumBytes * 8 / 10
+        let target = budget * 8 / 10
         for entry in all where total > target {
             if (try? FileManager.default.removeItem(at: entry.url)) != nil { total -= entry.size }
         }
     }
 }
 
-/// Hosts that just failed at the transport level are skipped for a while instead of waiting
-/// out a timeout per poster (offline server → cached/placeholder at once).
+/// Hosts that just failed at the transport level — or URL prefixes whose configured sources are all offline —
+/// are skipped immediately instead of waiting out a timeout per poster (0 ms, 0 traffic).
 final class ArtworkHostHealth: @unchecked Sendable {
     static let shared = ArtworkHostHealth()
     private let lock = NSLock()
     private var downUntil: [String: Date] = [:]
-    private static func id(_ url: URL) -> String { "\(url.scheme ?? "")://\(url.host ?? ""):\(url.port ?? -1)" }
+    private var offlinePrefixes: [(origin: String, path: String)] = []
+
+    static func origin(_ url: URL) -> String {
+        let scheme = (url.scheme ?? "").lowercased()
+        let host = (url.host ?? "").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    static func normalizedPath(_ url: URL) -> String {
+        var p = url.path
+        while p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
+
     func isDown(_ url: URL) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let until = downUntil[Self.id(url)] else { return false }
-        if until < Date() { downUntil[Self.id(url)] = nil; return false }
+        let org = Self.origin(url)
+        let path = Self.normalizedPath(url)
+        if offlinePrefixes.contains(where: { prefix in
+            guard prefix.origin == org else { return false }
+            if prefix.path.isEmpty { return true }
+            return path == prefix.path || path.hasPrefix(prefix.path + "/")
+        }) {
+            return true
+        }
+        guard let until = downUntil[org] else { return false }
+        if until < Date() { downUntil[org] = nil; return false }
         return true
     }
-    func markDown(_ url: URL) { lock.lock(); downUntil[Self.id(url)] = Date().addingTimeInterval(60); lock.unlock() }
-    func markUp(_ url: URL) { lock.lock(); downUntil[Self.id(url)] = nil; lock.unlock() }
+
+    func markDown(_ url: URL) { lock.lock(); downUntil[Self.origin(url)] = Date().addingTimeInterval(60); lock.unlock() }
+    func markUp(_ url: URL) { lock.lock(); downUntil[Self.origin(url)] = nil; lock.unlock() }
+
+    /// Syncs offline URL prefixes (only prefixes where EVERY configured source under that prefix is offline
+    /// and no other online/unknown source shares a subpath, so reverse-proxied or multi-account sources are never blocked).
+    func syncOfflinePrefixes(_ prefixes: [(origin: String, path: String)]) {
+        lock.lock()
+        offlinePrefixes = prefixes
+        lock.unlock()
+    }
 }
 
 /// Memory-cached image loading shared by every poster / still / backdrop.
@@ -183,6 +253,17 @@ final class ArtworkLoader {
         cache.removeAllObjects()
     }
 
+    func cancelRouteReads() async {
+        let tasks = Array(inflight.values)
+        inflight.removeAll()
+        let prefetch = prefetchTask
+        prefetchTask = nil
+        prefetch?.cancel()
+        for task in tasks { task.cancel() }
+        for task in tasks { _ = await task.value }
+        await prefetch?.value
+    }
+
     static func bucket(for size: CGSize) -> Int {
         guard size.width > 0, size.height > 0 else { return 0 }
         let scale = NSScreen.main?.backingScaleFactor ?? 2
@@ -201,21 +282,52 @@ final class ArtworkLoader {
         return nil
     }
 
-    func image(for source: ArtworkSource, maxPixel: Int = 1024) async -> NSImage? {
+    /// First memory-cached image across a primary + fallback chain (0 network, 0 disk I/O).
+    func anyCached(_ sources: [ArtworkSource]) -> NSImage? {
+        for source in sources { if let image = anyCached(source) { return image } }
+        return nil
+    }
+
+    func image(for source: ArtworkSource, maxPixel: Int = 1024, cacheOnly: Bool = false, allowBackendFallback: Bool = true) async -> NSImage? {
         let key = memoryKey(source, maxPixel)
         if let img = cache.object(forKey: key) { return img }
+        // Stage 1 (local + disk cache + HTTP): prefetch and foreground share the exact same `inflight` key
+        // so overlapping requests for the same poster never duplicate downloads or decodes.
+        if cacheOnly {
+            let backend = AppModel.shared.backend
+            let preferEmbedded = AppModel.shared.prefs.preferEmbeddedArtwork
+            let cg = await Task.detached(priority: .userInitiated) {
+                await Self.load(source, maxPixel: maxPixel, backend: backend, preferEmbedded: preferEmbedded,
+                                cacheOnly: true, allowBackendFallback: false)
+            }.value
+            guard let cg else { return nil }
+            if let img = cache.object(forKey: key) { return img }
+            let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            cache.setObject(img, forKey: key, cost: cg.width * cg.height * 4)
+            return img
+        }
         let id = key as String
         let task: Task<CGImage?, Never>
         if let existing = inflight[id] { task = existing } else {
             let backend = AppModel.shared.backend
             let preferEmbedded = AppModel.shared.prefs.preferEmbeddedArtwork
             task = Task.detached(priority: .userInitiated) {
-                await Self.load(source, maxPixel: maxPixel, backend: backend, preferEmbedded: preferEmbedded)
+                await Self.load(source, maxPixel: maxPixel, backend: backend, preferEmbedded: preferEmbedded,
+                                cacheOnly: false, allowBackendFallback: false)
             }
             inflight[id] = task
         }
-        let cg = await task.value
-        inflight[id] = nil
+        var cg = await task.value
+        if inflight[id] == task { inflight[id] = nil }
+        // Stage 2 (foreground only): backend fallback (embedded cover / frame grab), coalesced inside `backend.artworkTasks`.
+        if cg == nil, allowBackendFallback, case .library(let ref, _, _) = source {
+            let backend = AppModel.shared.backend
+            let preferEmbedded = AppModel.shared.prefs.preferEmbeddedArtwork
+            cg = await Task.detached(priority: .userInitiated) {
+                guard let art = try? await backend.prepareArtwork(for: ref, preferEmbedded: preferEmbedded) else { return nil }
+                return Self.decode(file: art.url, maxPixel: maxPixel)
+            }.value
+        }
         guard let cg else { return nil }
         if let img = cache.object(forKey: key) { return img }
         let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -223,21 +335,59 @@ final class ArtworkLoader {
         return img
     }
 
-    /// Poster wall warm-up: decodes the first screenfuls into memory and pulls every remote
-    /// poster into the disk tier in the background (a few at a time), replacing any earlier pass.
-    func prefetch(_ sources: [ArtworkSource], decodeFirst: Int = 48, maxPixel: Int = 768) {
+    /// Strictly sequential fallback loading with zero redundant traffic:
+    /// - Offline items check every local/disk cache across the entire chain first (0 bytes network),
+    ///   then fall back sequentially to reachable public URLs (never invoking backend probing/frame grabs).
+    /// - Online items try each source in order (local/disk cache → network) and stop at the first hit.
+    func image(for sources: [ArtworkSource], maxPixel: Int = 1024, isOffline: Bool = false) async -> NSImage? {
+        var seen = Set<ArtworkSource>()
+        let chain = sources.filter { $0.hasContent && seen.insert($0).inserted }
+        guard !chain.isEmpty else { return nil }
+        if isOffline {
+            // Pass 1 (0 network): prefer any locally cached copy across the chain.
+            for source in chain {
+                if Task.isCancelled { return nil }
+                if let img = await image(for: source, maxPixel: maxPixel, cacheOnly: true, allowBackendFallback: false) {
+                    return img
+                }
+            }
+            // Pass 2 (public fallback only): reachable public URLs (e.g. TMDB); known-offline servers skip in 0 ms.
+            for source in chain {
+                if Task.isCancelled { return nil }
+                if let img = await image(for: source, maxPixel: maxPixel, cacheOnly: false, allowBackendFallback: false) {
+                    return img
+                }
+            }
+            return nil
+        }
+        for source in chain {
+            if Task.isCancelled { return nil }
+            if let img = await image(for: source, maxPixel: maxPixel, cacheOnly: false, allowBackendFallback: true) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    /// Poster wall warm-up: decodes the first screenfuls into memory and pulls remote
+    /// posters into the disk tier in the background (a few at a time), skipping unreachable hosts.
+    func prefetch(_ sources: [ArtworkSource], decodeFirst: Int = 48, maxPixel: Int = 768, maxDiskWarm: Int = 1_000) {
         prefetchTask?.cancel()
         var seen = Set<ArtworkSource>()
-        let unique = sources.filter { seen.insert($0).inserted }.prefix(1_000)
+        let unique = sources.filter { $0.hasContent && seen.insert($0).inserted }.prefix(max(decodeFirst, maxDiskWarm))
         guard !unique.isEmpty else { return }
         let head = Array(unique.prefix(decodeFirst))
-        let tail = unique.dropFirst(decodeFirst).compactMap(\.remoteURL)
+        let tail = maxDiskWarm > decodeFirst
+            ? Array(unique.dropFirst(decodeFirst).prefix(maxDiskWarm - decodeFirst).compactMap(\.remoteURL))
+            : []
+        let backend = AppModel.shared.backend
         prefetchTask = Task { [weak self] in
             await withTaskGroup(of: Void.self) { group in
                 for (index, source) in head.enumerated() {
                     if index >= 4 { await group.next() }
                     if Task.isCancelled { break }
-                    group.addTask { @MainActor in _ = await self?.image(for: source, maxPixel: maxPixel) }
+                    if let url = source.remoteURL, ArtworkHostHealth.shared.isDown(url) { continue }
+                    group.addTask { @MainActor in _ = await self?.image(for: source, maxPixel: maxPixel, allowBackendFallback: false) }
                 }
             }
             guard !Task.isCancelled, !tail.isEmpty else { return }
@@ -246,7 +396,8 @@ final class ArtworkLoader {
                     for (index, url) in tail.enumerated() {
                         if index >= 4 { await group.next() }
                         if Task.isCancelled { break }
-                        group.addTask { await Self.warmDisk(url) }
+                        if ArtworkHostHealth.shared.isDown(url) { continue }
+                        group.addTask { await Self.warmDisk(url, backend: backend) }
                     }
                 }
             }.value
@@ -255,16 +406,17 @@ final class ArtworkLoader {
 
     // MARK: - Loading (off the main thread)
 
-    private nonisolated static func load(_ source: ArtworkSource, maxPixel: Int, backend: FreeFuseBackend, preferEmbedded: Bool) async -> CGImage? {
+    private nonisolated static func load(_ source: ArtworkSource, maxPixel: Int, backend: FreeFuseBackend,
+                                         preferEmbedded: Bool, cacheOnly: Bool = false, allowBackendFallback: Bool = true) async -> CGImage? {
         switch source {
         case .remote(let url):
             guard let url else { return nil }
             if url.isFileURL { return decode(file: url, maxPixel: maxPixel) }
-            return await remote(url, maxPixel: maxPixel)
+            return await remote(url, backend: backend, maxPixel: maxPixel, cacheOnly: cacheOnly)
         case .backdrop(let url, let path):
             if let path, let img = decode(path: path, maxPixel: maxPixel) { return img }
             if let s = url, let u = URL(string: s) {
-                return u.isFileURL ? decode(file: u, maxPixel: maxPixel) : await remote(u, maxPixel: maxPixel)
+                return u.isFileURL ? decode(file: u, maxPixel: maxPixel) : await remote(u, backend: backend, maxPixel: maxPixel, cacheOnly: cacheOnly)
             }
             return nil
         case .library(let ref, let url, let path):
@@ -272,12 +424,13 @@ final class ArtworkLoader {
             if let path, !generated, let img = decode(path: path, maxPixel: maxPixel) { return img }
             let link = url.flatMap(URL.init(string:))
             if let link, link.isFileURL, let img = decode(file: link, maxPixel: maxPixel) { return img }
-            let http = link.flatMap { $0.scheme?.hasPrefix("http") == true ? $0 : nil }
-            if let http, let img = await remote(http, maxPixel: maxPixel, cacheOnly: true) { return img }
+            let http = link.flatMap { $0.scheme?.hasPrefix("http") == true || $0.scheme == ServerArtworkReference.scheme ? $0 : nil }
+            if let http, let img = await remote(http, backend: backend, maxPixel: maxPixel, cacheOnly: true) { return img }
             // Backend copies of the server poster / embedded cover are as good as the URL and need no network.
             if let path, generated, http == nil || !isFrameGrab(path), let img = decode(path: path, maxPixel: maxPixel) { return img }
-            if let http, let img = await remote(http, maxPixel: maxPixel) { return img }
+            if !cacheOnly, let http, let img = await remote(http, backend: backend, maxPixel: maxPixel) { return img }
             if let path, generated, let img = decode(path: path, maxPixel: maxPixel) { return img }
+            guard !cacheOnly, allowBackendFallback else { return nil }
             // Backend: cached poster → embedded cover → generated frame grab (Infuse 抽帧兜底).
             if let art = try? await backend.prepareArtwork(for: ref, preferEmbedded: preferEmbedded) {
                 return decode(file: art.url, maxPixel: maxPixel)
@@ -292,37 +445,39 @@ final class ArtworkLoader {
         return !name.contains("-poster") && !name.contains("-embedded")
     }
 
-    /// Disk tier first (stale entries are shown and refreshed behind), then the network.
-    private nonisolated static func remote(_ url: URL, maxPixel: Int, cacheOnly: Bool = false) async -> CGImage? {
+    /// Disk tier first (stale entries are shown and refreshed behind when online), then the network.
+    /// When `cacheOnly` is true, strictly read-only: never upgrades resolution or triggers background refresh.
+    private nonisolated static func remote(_ url: URL, backend: FreeFuseBackend, maxPixel: Int, cacheOnly: Bool = false) async -> CGImage? {
         let disk = ArtworkDiskCache.shared
         if let hit = disk.lookup(url) {
             if let img = decode(file: hit.file, maxPixel: maxPixel) {
+                if cacheOnly { return img }
                 // A copy stored at the poster size is too small for a hero: upgrade it once (online), else keep it.
                 let wanted = min(maxPixel, disk.maximumPixel)
                 if !hit.fullSize, max(img.width, img.height) == ArtworkDiskCache.standardPixel, wanted > ArtworkDiskCache.standardPixel,
-                   let data = await download(url), let file = disk.store(data, for: url, pixel: wanted),
+                   let data = await download(url, backend: backend), let file = disk.store(data, for: url, pixel: wanted),
                    let better = decode(file: file, maxPixel: maxPixel) {
                     return better
                 }
                 if hit.stale, !ArtworkHostHealth.shared.isDown(url), disk.beginRefresh(url) {
                     Task.detached(priority: .background) {
                         defer { disk.endRefresh(url) }
-                        if let data = await download(url) { disk.store(data, for: url, pixel: wanted) }
+                        if let data = await download(url, backend: backend) { disk.store(data, for: url, pixel: wanted) }
                     }
                 }
                 return img
             }
-            disk.remove(url)
+            if !cacheOnly { disk.remove(url) }
         }
-        guard !cacheOnly, let data = await download(url) else { return nil }
+        guard !cacheOnly, let data = await download(url, backend: backend) else { return nil }
         if let file = disk.store(data, for: url, pixel: maxPixel), let img = decode(file: file, maxPixel: maxPixel) { return img }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         return decode(source, maxPixel: maxPixel)
     }
 
-    private nonisolated static func warmDisk(_ url: URL) async {
+    private nonisolated static func warmDisk(_ url: URL, backend: FreeFuseBackend) async {
         let disk = ArtworkDiskCache.shared
-        guard !url.isFileURL, disk.lookup(url) == nil, let data = await download(url) else { return }
+        guard !url.isFileURL, disk.lookup(url) == nil, let data = await download(url, backend: backend) else { return }
         disk.store(data, for: url)
     }
 
@@ -336,12 +491,16 @@ final class ArtworkLoader {
         return URLSession(configuration: configuration)
     }()
 
-    private nonisolated static func download(_ url: URL) async -> Data? {
+    private nonisolated static func download(_ url: URL, backend: FreeFuseBackend) async -> Data? {
         let health = ArtworkHostHealth.shared
         guard !health.isDown(url) else { return nil }
         var req = URLRequest(url: url)
         req.setValue("FreeFuse/1.0", forHTTPHeaderField: "User-Agent")
         do {
+            if let data = try await backend.readRoutedArtwork(url) {
+                health.markUp(url)
+                return data.isEmpty ? nil : data
+            }
             let (data, resp) = try await session.data(for: req)
             health.markUp(url)
             if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return nil }
@@ -376,6 +535,15 @@ final class ArtworkLoader {
 }
 
 extension ArtworkSource {
+    /// Whether this source points to anything worth loading (avoids dead entries in fallback chains).
+    var hasContent: Bool {
+        switch self {
+        case .remote(let url): url != nil
+        case .backdrop(let url, let path): (path != nil && !(path?.isEmpty ?? true)) || (url != nil && !(url?.isEmpty ?? true))
+        case .library: true
+        }
+    }
+
     /// Remote URL worth keeping in the disk tier (local files and backend paths are already on disk).
     var remoteURL: URL? {
         switch self {
@@ -390,21 +558,72 @@ extension ArtworkSource {
     }
 }
 
-/// Async image with a neutral placeholder; `blur` implements Infuse's spoiler protection.
-struct ArtworkImage: View {
-    let source: ArtworkSource
-    var contentMode: ContentMode = .fill
-    var placeholderSymbol = "film"
-    var blur: Bool = false
-    @State private var image: NSImage?
-    @State private var shownSource: ArtworkSource?
-    @State private var pixel = 0
+/// Pure SwiftUI vector/gradient placeholder (0 disk, 0 bitmap memory, no offscreen blur).
+/// Looks composed and cinematic in both Light and Dark modes instead of a washed-out blank box.
+struct ArtworkPlaceholder: View {
+    let symbol: String
+    var title: String? = nil
+    var seed: String = ""
 
-    private struct LoadKey: Hashable { let source: ArtworkSource; let pixel: Int }
+    private static let palettes: [(Color, Color)] = [
+        (Color(red: 0.14, green: 0.17, blue: 0.23), Color(red: 0.08, green: 0.10, blue: 0.15)), // Midnight slate
+        (Color(red: 0.16, green: 0.19, blue: 0.27), Color(red: 0.10, green: 0.12, blue: 0.18)), // Deep steel
+        (Color(red: 0.17, green: 0.16, blue: 0.24), Color(red: 0.10, green: 0.09, blue: 0.15)), // Charcoal indigo
+        (Color(red: 0.13, green: 0.20, blue: 0.22), Color(red: 0.08, green: 0.12, blue: 0.14)), // Smoky teal
+        (Color(red: 0.20, green: 0.18, blue: 0.17), Color(red: 0.12, green: 0.10, blue: 0.10)), // Warm charcoal
+        (Color(red: 0.19, green: 0.16, blue: 0.20), Color(red: 0.11, green: 0.09, blue: 0.12)), // Dark plum slate
+    ]
+
+    private var palette: (Color, Color) {
+        let hash = seed.utf8.reduce(UInt64(1469598103934665603)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+        return Self.palettes[Int(hash % UInt64(Self.palettes.count))]
+    }
 
     var body: some View {
-        // A previous decode of this exact source (any size) is shown at once — no placeholder flash on scroll-back.
-        let shown = shownSource == source ? image : ArtworkLoader.shared.anyCached(source)
+        let pair = palette
+        ZStack {
+            LinearGradient(colors: [pair.0, pair.1], startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: [.white.opacity(0.08), .clear], center: .topLeading, startRadius: 8, endRadius: 220)
+            VStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 24, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.42))
+                if let title, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 16)
+                }
+            }
+        }
+        .overlay(Rectangle().stroke(.white.opacity(0.06), lineWidth: 0.5))
+    }
+}
+
+/// Async image with a refined dark gradient placeholder and sequential fallback chain;
+/// `blur` implements Infuse's spoiler protection.
+struct ArtworkImage: View {
+    let source: ArtworkSource
+    var fallbacks: [ArtworkSource] = []
+    var contentMode: ContentMode = .fill
+    var placeholderSymbol = "film"
+    var placeholderTitle: String? = nil
+    var blur: Bool = false
+    var isOffline: Bool = false
+    @State private var image: NSImage?
+    @State private var shownKey: String?
+    @State private var pixel = 0
+
+    private var chain: [ArtworkSource] { fallbacks.isEmpty ? [source] : [source] + fallbacks }
+    private var chainKey: String { chain.map(\.key).joined(separator: "|") }
+
+    private struct LoadKey: Hashable { let sources: [ArtworkSource]; let pixel: Int; let isOffline: Bool }
+
+    var body: some View {
+        // A previous decode of this exact chain (any size) is shown at once — no placeholder flash on scroll-back.
+        let shown = shownKey == chainKey ? image : ArtworkLoader.shared.anyCached(chain)
         // Color.clear takes exactly the proposed size; the image overlays it, so `.fill` can never grow the layout.
         Color.clear
             .overlay {
@@ -412,17 +631,17 @@ struct ArtworkImage: View {
                     Image(nsImage: shown).resizable().aspectRatio(contentMode: contentMode)
                         .blur(radius: blur ? 18 : 0)
                 } else {
-                    Rectangle().fill(Color.secondary.opacity(0.12))
-                        .overlay(Image(systemName: placeholderSymbol).font(.system(size: 26)).foregroundStyle(.tertiary))
+                    ArtworkPlaceholder(symbol: placeholderSymbol, title: placeholderTitle, seed: placeholderTitle ?? source.key)
                 }
             }
             .clipped()
             .onGeometryChange(for: Int.self) { ArtworkLoader.bucket(for: $0.size) } action: { pixel = $0 }
-            .task(id: LoadKey(source: source, pixel: pixel)) {
+            .task(id: LoadKey(sources: chain, pixel: pixel, isOffline: isOffline)) {
                 guard pixel > 0 else { return }
-                if shownSource != source { image = nil; shownSource = nil }
-                if let img = await ArtworkLoader.shared.image(for: source, maxPixel: pixel), !Task.isCancelled {
-                    image = img; shownSource = source
+                let targetKey = chainKey
+                if shownKey != targetKey { image = nil; shownKey = nil }
+                if let img = await ArtworkLoader.shared.image(for: chain, maxPixel: pixel, isOffline: isOffline), !Task.isCancelled {
+                    image = img; shownKey = targetKey
                 }
             }
     }

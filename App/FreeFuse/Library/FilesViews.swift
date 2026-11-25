@@ -9,6 +9,8 @@ struct FilesView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("filesGrid2") private var grid = true
     @State private var authorizingSource: SourceConfiguration?
+    @State private var editingSourceProxy: SourceConfiguration?
+    @State private var editingSourceOptions: SourceConfiguration?
 
     var body: some View {
         Group {
@@ -73,6 +75,12 @@ struct FilesView: View {
                     .environmentObject(model).frame(width: 580, height: 520)
             }
         }
+        .sheet(item: $editingSourceProxy) { source in
+            SourceProxyEditSheet(source: source).environmentObject(model)
+        }
+        .sheet(item: $editingSourceOptions) { source in
+            SourceAdvancedSettingsSheet(source: source).environmentObject(model)
+        }
         .toolbar {
             Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.2x2") }.help("切换视图")
             Button { model.pickLocalFolders() } label: { Label("添加文件夹", systemImage: "folder.badge.plus") }
@@ -92,6 +100,7 @@ struct FilesView: View {
 
     @ViewBuilder private func sourceMenu(_ s: SourceConfiguration) -> some View {
         if s.kind == .cloud { Button("重新授权…") { authorizingSource = s } }
+        if s.kind.supportsExplicitHTTPProxy { Button("来源代理…") { editingSourceProxy = s } }
         if s.includedInLibrary { Button("扫描变更") { model.scan(s.id) } }
         if !s.kind.isMediaServer {
             Button(s.includedInLibrary ? "不在资料库中显示" : "在资料库中显示") { Task { await model.setLibraryMode(s.id, !s.includedInLibrary) } }
@@ -102,6 +111,7 @@ struct FilesView: View {
         }
         Button("只看此来源") { model.scope = .connection(s.id); model.route = .home }.disabled(!s.includedInLibrary)
         Button("重新检测连接") { Task { await model.backend.refreshAvailability(connectionID: s.id) } }
+        Button("高级设置…") { editingSourceOptions = s }
         Toggle("自动扫描变更", isOn: Binding(get: { s.indexing?.autoScan != false }, set: { v in
             Task { var o = s.indexing ?? SourceIndexingOptions(); o.autoScan = v; try? await model.backend.setIndexing(connectionID: s.id, options: o); await model.reloadSources() }
         }))
@@ -123,17 +133,24 @@ struct FolderRow: View {
     let action: () -> Void
     @State private var hover = false
 
+    private var isDiscFolder: Bool {
+        entry.isDirectory && ["BDMV", "VIDEO_TS"].contains(entry.name.uppercased())
+    }
+
     var body: some View {
         Button(action: action) {
             HStack(spacing: 14) {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(entry.isDirectory ? Theme.accent.opacity(0.14) : Color.primary.opacity(0.06))
                     .frame(width: 44, height: 44)
-                    .overlay(Image(systemName: entry.isDirectory ? "folder.fill" : "play.rectangle.fill")
+                    .overlay(Image(systemName: isDiscFolder ? "opticaldisc.fill" : (entry.isDirectory ? "folder.fill" : "play.rectangle.fill"))
                         .font(.system(size: 19)).foregroundStyle(entry.isDirectory ? Theme.accent : .secondary))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.name).font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                    if !entry.isDirectory {
+                    if isDiscFolder {
+                        Text(entry.name.uppercased() == "BDMV" ? "蓝光原盘目录" : "DVD 原盘目录")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    } else if !entry.isDirectory {
                         Text([formatBytes(entry.size), entry.modified.map { $0.formatted(date: .abbreviated, time: .omitted) }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
@@ -179,6 +196,8 @@ struct SourceTile: View {
         case .smb: "server.rack"
         case .webdav: "globe"
         case .ftp: "arrow.up.arrow.down"
+        case .sftp: "lock.shield"
+        case .alist: "list.bullet.rectangle"
         case .upnp: "tv.and.mediabox"
         case .nfs: "externaldrive.connected.to.line.below"
         case .cloud: "cloud.fill"
@@ -194,6 +213,8 @@ struct SourceTile: View {
         case .smb: (Color(red: 0.20, green: 0.55, blue: 0.95), Color(red: 0.10, green: 0.33, blue: 0.75))
         case .webdav: (Color(red: 0.13, green: 0.70, blue: 0.67), Color(red: 0.05, green: 0.46, blue: 0.50))
         case .ftp: (Color(red: 0.30, green: 0.62, blue: 0.98), Color(red: 0.16, green: 0.40, blue: 0.80))
+        case .sftp: (.indigo, .blue)
+        case .alist: (.teal, .cyan)
         case .upnp: (Color(red: 0.95, green: 0.40, blue: 0.62), Color(red: 0.72, green: 0.20, blue: 0.45))
         case .nfs: (Color(red: 0.20, green: 0.72, blue: 0.80), Color(red: 0.08, green: 0.48, blue: 0.58))
         case .cloud: (Color(red: 0.30, green: 0.65, blue: 0.95), Color(red: 0.25, green: 0.35, blue: 0.75))
@@ -233,12 +254,17 @@ struct FolderView: View {
                 ForEach(entries, id: \.path) { e in
                     FolderRow(entry: e) { open(e) }
                         .contextMenu {
-                            if e.isVideo {
+                            if e.isVideo || isDiscFolder(e) {
                                 Button("查看介绍") { model.openEntryPage(connectionID, e) }
                                 Button("播放") { model.playEntry(connectionID, e, siblings: entries) }
-                                if model.source(connectionID)?.kind != .local { Button("下载到本机") { model.download(connectionID, e) } }
+                                if !e.isDirectory, model.source(connectionID)?.kind != .local { Button("下载到本机") { model.download(connectionID, e) } }
                             }
-                            if e.isDirectory { Button("从资料库排除此文件夹") { exclude(e) } }
+                            if e.isDirectory {
+                                if !isLocal {
+                                    Button("下载整个文件夹") { model.downloadFolder(connectionID: connectionID, path: e.path) }
+                                }
+                                Button("从资料库排除此文件夹") { exclude(e) }
+                            }
                             if model.prefs.fileManagement, caps != nil {
                                 Divider()
                                 Button("重命名…") { Task { if await model.renameEntry(connectionID, e) != nil { await load() } } }
@@ -279,8 +305,13 @@ struct FolderView: View {
         } catch { self.error = AppModel.describe(error) }
     }
 
+    private func isDiscFolder(_ e: SourceEntry) -> Bool {
+        e.isDirectory && ["BDMV", "VIDEO_TS"].contains(e.name.uppercased())
+    }
+
     private func open(_ e: SourceEntry) {
-        if e.isDirectory { model.path.append(.folder(connectionID, e.path)) }
+        if isDiscFolder(e) { model.openEntryPage(connectionID, e) }
+        else if e.isDirectory { model.path.append(.folder(connectionID, e.path)) }
         // A video opens its episode / movie page first; that page's Play button starts playback.
         else if e.isVideo { model.openEntryPage(connectionID, e) }
     }
@@ -329,12 +360,20 @@ struct FileEntryView: View {
                 }
                 VStack(alignment: .leading, spacing: 26) {
                     if let matched {
-                        Button { model.openLibraryPage(matched) } label: {
-                            Label("已在资料库中匹配，打开介绍页", systemImage: "info.circle")
-                                .font(.system(size: 13, weight: .medium))
-                                .padding(.horizontal, 14).padding(.vertical, 7)
-                                .background(Color.primary.opacity(0.07), in: Capsule())
-                        }.buttonStyle(.plain)
+                        HStack(spacing: 10) {
+                            Button { model.openLibraryPage(matched) } label: {
+                                Label("已在资料库中匹配，打开介绍页", systemImage: "info.circle")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                            }.buttonStyle(.plain)
+                            Button { openRematch(matched) } label: {
+                                Label("编辑资料 / 重新匹配…", systemImage: "pencil.and.outline")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .padding(.horizontal, 14).padding(.vertical, 7)
+                                    .background(Color.primary.opacity(0.07), in: Capsule())
+                            }.buttonStyle(.plain)
+                        }
                     }
                     fileInfo
                 }
@@ -371,8 +410,12 @@ struct FileEntryView: View {
 
     private var badges: [String] {
         var list: [String] = []
-        let ext = entry.fileExtension.uppercased()
-        if !ext.isEmpty { list.append(ext) }
+        if entry.isDirectory, ["BDMV", "VIDEO_TS"].contains(entry.name.uppercased()) {
+            list.append(entry.name.uppercased())
+        } else {
+            let ext = entry.fileExtension.uppercased()
+            if !ext.isEmpty { list.append(ext) }
+        }
         if parsed.kind == .extra { list.append("花絮") }
         return list
     }
@@ -410,6 +453,19 @@ struct FileEntryView: View {
 
     /// Same folder order as the file list, so the queue continues with the next episode.
     private func play() { model.playEntry(connectionID, entry, siblings: siblings) }
+
+    private func openRematch(_ ref: MediaItemRef) {
+        switch ref {
+        case .movie, .series:
+            model.rematchTarget = ref
+        case .episode(let episodeID):
+            Task {
+                if let sid = try? await model.store.episodeDetail(id: episodeID)?.series.id {
+                    model.rematchTarget = .series(sid)
+                }
+            }
+        }
+    }
 }
 
 // MARK: - Media servers (Direct Mode)
@@ -433,7 +489,7 @@ struct ServerHomeView: View {
                 } else if source.includedInLibrary {
                     Label("直连模式：标题、版本和封面已同步进“全部”（不缓存视频），这里按服务器原样浏览。", systemImage: "info.circle").foregroundStyle(.secondary).padding(.horizontal, 28)
                 }
-                if !resume.isEmpty {
+                if model.usesServerWatchState, !resume.isEmpty {
                     Shelf(title: nil) { ForEach(resume) { ServerItemCard(connectionID: source.id, item: $0, landscape: true, width: 380) } }
                 }
                 if !libraries.isEmpty {
@@ -442,7 +498,7 @@ struct ServerHomeView: View {
                         ForEach(libraries) { lib in
                             Button { model.path.append(.serverLibrary(source.id, lib)) } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    ArtworkImage(source: .remote(lib.imageURL), placeholderSymbol: lib.kind == .shows ? "tv" : "film")
+                                    ArtworkImage(source: .server(lib.imageURL, connectionID: source.id), placeholderSymbol: lib.kind == .shows ? "tv" : "film")
                                         .aspectRatio(16 / 9, contentMode: .fit)
                                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                         .shadow(color: .black.opacity(0.12), radius: 5, y: 3)
@@ -455,7 +511,7 @@ struct ServerHomeView: View {
                 if !collections.isEmpty {
                     Shelf(title: "合集") { ForEach(collections) { g in groupCard(g) } }
                 }
-                if !playlists.isEmpty {
+                if model.usesServerWatchState, !playlists.isEmpty {
                     Shelf(title: "播放列表") { ForEach(playlists) { g in groupCard(g) } }
                 }
             }.padding(.vertical, 20)
@@ -479,7 +535,7 @@ struct ServerHomeView: View {
 
     private func groupCard(_ g: ServerGroup) -> some View {
         Button { model.path.append(.serverGroup(source.id, g)) } label: {
-            PosterCard(source: .remote(g.posterURL), title: g.title)
+            PosterCard(source: .server(g.posterURL, connectionID: source.id), title: g.title)
         }.buttonStyle(.plain)
     }
 
@@ -487,9 +543,9 @@ struct ServerHomeView: View {
         do {
             let server = try await model.backend.server(connectionID: source.id)
             libraries = try await server.libraries()
-            resume = (try? await server.continueWatching(limit: 20)) ?? []
+            resume = model.usesServerWatchState ? (try? await server.continueWatching(limit: 20)) ?? [] : []
             collections = (try? await server.groups(kind: .collection)) ?? []
-            playlists = (try? await server.groups(kind: .playlist)) ?? []
+            playlists = model.usesServerWatchState ? (try? await server.groups(kind: .playlist)) ?? [] : []
             error = nil
         } catch { self.error = "无法连接服务器：\(AppModel.describe(error))" }
     }
@@ -530,7 +586,7 @@ struct ServerLibraryView: View {
             let known = Set(items.map(\.id))
             let added = page.filter { !known.contains($0.id) }
             items += added
-            ArtworkLoader.shared.prefetch(added.map { .remote($0.posterURL) })
+            ArtworkLoader.shared.prefetch(added.map { .server($0.posterURL, connectionID: connectionID) })
             if page.count < 100 { exhausted = true }
         } catch { self.error = AppModel.describe(error); exhausted = true }
     }
@@ -563,17 +619,18 @@ struct ServerItemCard: View {
         Group {
             if (landscape || item.kind == .episode) && item.isPlayable {
                 // Infuse: the picture plays, the title underneath opens the show / movie page.
-                LandscapeCard(source: .remote(item.backdropURL ?? item.posterURL), title: item.seriesTitle ?? item.title,
+                LandscapeCard(source: .server(item.backdropURL ?? item.posterURL, connectionID: connectionID), title: item.seriesTitle ?? item.title,
                               subtitle: subtitle, progress: progress, width: width,
                               onPlay: { model.playServer(connectionID, item) }, onInfo: openInfo)
             } else {
                 Button(action: open) {
                     if landscape || item.kind == .episode {
-                        LandscapeCard(source: .remote(item.backdropURL ?? item.posterURL), title: item.seriesTitle ?? item.title,
+                        LandscapeCard(source: .server(item.backdropURL ?? item.posterURL, connectionID: connectionID), title: item.seriesTitle ?? item.title,
                                       subtitle: subtitle, progress: progress, width: width)
                     } else {
-                        PosterCard(source: .remote(item.posterURL), title: item.title, subtitle: item.year.map(String.init),
-                                   watched: item.isPlayed, unwatchedCount: item.unplayedCount, progress: progress)
+                        PosterCard(source: .server(item.posterURL, connectionID: connectionID), title: item.title, subtitle: item.year.map(String.init),
+                                   watched: model.usesServerWatchState && item.isPlayed,
+                                   unwatchedCount: model.usesServerWatchState ? item.unplayedCount : nil, progress: progress)
                     }
                 }
                 .buttonStyle(.plain)
@@ -583,15 +640,18 @@ struct ServerItemCard: View {
             if item.isPlayable {
                 Button("播放") { model.playServer(connectionID, item) }
                 Button("从头播放") { model.playServer(connectionID, item, startOverride: 0) }
+                Button("下载到本机") { model.downloadServer(connectionID, item) }
             }
-            Button(item.isPlayed ? "标为未观看" : "标为已观看") {
-                Task { try? await model.backend.server(connectionID: connectionID).setPlayed(!item.isPlayed, itemID: item.id); model.bump() }
+            if model.usesServerWatchState {
+                Button(item.isPlayed ? "标为未观看" : "标为已观看") {
+                    Task { await model.markServerPlayed(item, connectionID: connectionID) }
+                }
             }
         }
     }
 
     private var progress: Double? {
-        guard let d = item.duration, d > 0, item.playbackPosition > 0, !item.isPlayed || landscape else { return nil }
+        guard model.usesServerWatchState, let d = item.duration, d > 0, item.playbackPosition > 0, !item.isPlayed || landscape else { return nil }
         return item.playbackPosition / d
     }
     private var subtitle: String? {
@@ -631,7 +691,7 @@ struct ServerItemView: View {
             VStack(alignment: .leading, spacing: 0) {
                 let target = nextEpisode
                 let resuming = target.map { !$0.isPlayed && $0.playbackPosition > 5 } ?? false
-                PrePlayHero(backdrop: item.backdropURL.map { .remote($0) }, wash: .remote(item.posterURL), title: item.seriesTitle ?? item.title,
+                PrePlayHero(backdrop: item.backdropURL.map { .server($0, connectionID: connectionID) }, wash: .server(item.posterURL, connectionID: connectionID), title: item.seriesTitle ?? item.title,
                             heading: target.flatMap { e in
                                 let code = [e.seasonNumber.map { "S\($0)" }, e.episodeNumber.map { "E\($0)" }].compactMap { $0 }.joined(separator: " • ")
                                 return code.isEmpty ? nil : code + " - " + e.title
@@ -643,9 +703,14 @@ struct ServerItemView: View {
                             progress: resuming ? target.flatMap { e in e.duration.map { e.playbackPosition / max($0, 1) } } : nil,
                             restart: resuming ? { if let target { play(target, start: 0) } } : nil,
                             play: { if let target { play(target) } }) {
-                    if let target {
+                    if let target, target.isPlayable {
+                        CircleButton(symbol: "arrow.down.circle", help: "下载此服务器的原始文件") {
+                            model.downloadServer(connectionID, target)
+                        }
+                    }
+                    if model.usesServerWatchState, let target {
                         CircleButton(symbol: "eye", help: target.isPlayed ? "本集标为未观看" : "本集标为已观看", active: target.isPlayed) {
-                            Task { try? await model.backend.server(connectionID: connectionID).setPlayed(!target.isPlayed, itemID: target.id); await loadEpisodes() }
+                            Task { await model.markServerPlayed(target, connectionID: connectionID); await loadEpisodes() }
                         }
                     }
                     if let addRef {
@@ -658,8 +723,18 @@ struct ServerItemView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if versions.count > 1 { VersionPicker(versions: versions, selection: $selectedVersion).padding(.bottom, 10) }
                     if seasons.count > 0 {
-                        HStack {
+                        HStack(spacing: 12) {
                             PillPicker(options: seasons.map { ($0.id, $0.title) }, selection: Binding(get: { season?.id }, set: { id in season = seasons.first { $0.id == id } }))
+                            if let season, !episodes.isEmpty {
+                                Button {
+                                    model.downloadServerSeason(connectionID: connectionID, showID: item.id, seasonID: season.id)
+                                } label: {
+                                    Label("下载整季", systemImage: "arrow.down.circle")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .padding(.horizontal, 11).padding(.vertical, 5.5)
+                                        .background(Color.primary.opacity(0.07), in: Capsule())
+                                }.buttonStyle(.plain)
+                            }
                             Spacer()
                         }
                     }
@@ -667,15 +742,29 @@ struct ServerItemView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             LazyHStack(alignment: .top, spacing: 18) {
                                 ForEach(episodes) { e in
-                                    EpisodeCard(still: .remote(e.posterURL ?? e.backdropURL), number: e.episodeNumber, title: e.title,
+                                    let isDownloaded = model.isDownloaded(serverItemID: e.id, connectionID: connectionID)
+                                    EpisodeCard(still: .server(e.posterURL ?? e.backdropURL, connectionID: connectionID), number: e.episodeNumber, title: e.title,
                                                 meta: e.duration.map(formatTime), overview: e.overview,
                                                 progress: e.isPlayed ? nil : e.duration.flatMap { d in e.playbackPosition > 0 ? e.playbackPosition / d : nil },
                                                 watched: e.isPlayed, spoiler: model.prefs.hideSpoilers && !e.isPlayed, isNext: e.id == target?.id,
-                                                onPlay: { play(e) }, onInfo: { model.path.append(.serverItem(connectionID, e)) })
+                                                onPlay: { play(e) }, onInfo: { model.path.append(.serverItem(connectionID, e)) }) {
+                                        if isDownloaded {
+                                            Label("已下载（离线可用）", systemImage: "checkmark.circle.fill")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(Theme.accent)
+                                        }
+                                    }
                                     .contextMenu {
                                         Button("从头播放") { play(e, start: 0) }
-                                        Button(e.isPlayed ? "标为未观看" : "标为已观看") {
-                                            Task { try? await model.backend.server(connectionID: connectionID).setPlayed(!e.isPlayed, itemID: e.id); await loadEpisodes() }
+                                        if !isDownloaded {
+                                            Button("下载到本机") { model.downloadServer(connectionID, e) }
+                                        } else {
+                                            Label("已下载（离线可用）", systemImage: "checkmark.circle.fill")
+                                        }
+                                        if model.usesServerWatchState {
+                                            Button(e.isPlayed ? "标为未观看" : "标为已观看") {
+                                                Task { await model.markServerPlayed(e, connectionID: connectionID); await loadEpisodes() }
+                                            }
                                         }
                                     }
                                 }
@@ -698,14 +787,15 @@ struct ServerItemView: View {
             case .show:
                 seasons = (try? await server.seasons(ofShow: item.id)) ?? []
                 if season == nil || !seasons.contains(where: { $0.id == season?.id }) {
-                    season = seasons.first(where: { ($0.unplayedCount ?? 0) > 0 }) ?? seasons.first
+                    season = (model.usesServerWatchState ? seasons.first(where: { ($0.unplayedCount ?? 0) > 0 }) : nil) ?? seasons.first
                 }
             case .season:
                 if season == nil { season = item }
             case .movie, .episode, .video:
                 break
             default:
-                episodes = (try? await server.items(in: ServerLibraryInfo(id: item.id, name: item.title, kind: .mixed), offset: 0, limit: 200)) ?? []
+                episodes = ((try? await server.items(in: ServerLibraryInfo(id: item.id, name: item.title, kind: .mixed), offset: 0, limit: 200)) ?? [])
+                    .map(model.serverItemForProfile)
             }
             await loadEpisodes()
         }
@@ -739,7 +829,7 @@ struct ServerItemView: View {
 
     /// In-progress episode first, then the first unwatched one (Infuse "Up Next").
     private var nextEpisode: ServerItem? {
-        if item.isPlayable { return item }
+        if item.isPlayable { return model.serverItemForProfile(item) }
         // Several half-watched episodes: resume the one played most recently.
         let inProgress = episodes.filter { !$0.isPlayed && $0.playbackPosition > 5 }
         if let e = inProgress.max(by: { ($0.lastPlayedAt ?? .distantPast) < ($1.lastPlayedAt ?? .distantPast) }) { return e }
@@ -767,7 +857,7 @@ struct ServerItemView: View {
     }
     private func loadEpisodes() async {
         guard let season, let server = try? await model.backend.server(connectionID: connectionID) else { return }
-        episodes = (try? await server.episodes(ofShow: season.seriesID ?? item.id, season: season.id)) ?? []
+        episodes = ((try? await server.episodes(ofShow: season.seriesID ?? item.id, season: season.id)) ?? []).map(model.serverItemForProfile)
     }
     private func play(_ e: ServerItem, start: Double? = nil) {
         if e.id == item.id && item.isPlayable {
@@ -787,41 +877,335 @@ struct ServerItemView: View {
     }
 }
 
+// MARK: - Source Advanced Settings
+
+private struct SourceAdvancedSettingsSheet: View {
+    let source: SourceConfiguration
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: AppModel
+    @State private var autoScan: Bool
+    @State private var preCacheDetails: Bool
+    @State private var preCacheArtwork: Bool
+    /// 0 = 自动, 1 = 强制开启护盘, 2 = 强制关闭护盘
+    @State private var diskProtectionChoice: Int
+    @State private var backgroundScanOnProtectedDisk: Bool
+    @State private var skipFrameExtractionOnProtectedDisk: Bool
+    @State private var saving = false
+    @State private var error: String?
+
+    init(source: SourceConfiguration) {
+        self.source = source
+        let opts = source.indexing ?? SourceIndexingOptions()
+        _autoScan = State(initialValue: opts.autoScan)
+        _preCacheDetails = State(initialValue: opts.preCacheDetails)
+        _preCacheArtwork = State(initialValue: opts.preCacheArtwork)
+        let dp = opts.diskProtection
+        _diskProtectionChoice = State(initialValue: dp == nil ? 0 : (dp == true ? 1 : 2))
+        _backgroundScanOnProtectedDisk = State(initialValue: opts.backgroundScanOnProtectedDisk ?? false)
+        _skipFrameExtractionOnProtectedDisk = State(initialValue: opts.skipFrameExtractionOnProtectedDisk ?? true)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text("\(source.displayName) · 高级设置").font(.headline).padding(.top, 16)
+            Form {
+                Section("扫盘与预缓存（Infuse 风格）") {
+                    Toggle("预缓存详细信息 (Pre-Cache Details)", isOn: $preCacheDetails)
+                    Toggle("预缓存封面 (Pre-Cache Artwork)", isOn: $preCacheArtwork)
+                    Toggle("自动扫描变更", isOn: $autoScan)
+                    Text("关闭“预缓存详细信息”可避免扫盘时逐个打开视频文件，视频分辨率、音轨与 HDR 参数将在起播或打开详情页时按需补全。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                if source.kind == .local {
+                    let profile = model.backend.diskProfile(for: source) ?? .internalSSD
+                    Section("本地磁盘与护盘") {
+                        LabeledContent("检测介质", value: profile.displayName)
+                        Picker("护盘模式", selection: $diskProtectionChoice) {
+                            Text("自动（外接/机械盘开启）").tag(0)
+                            Text("强制开启护盘").tag(1)
+                            Text("关闭护盘").tag(2)
+                        }
+                        Toggle("允许护盘磁盘后台定时扫描", isOn: $backgroundScanOnProtectedDisk)
+                        Toggle("护盘时跳过中段视频抽帧", isOn: $skipFrameExtractionOnProtectedDisk)
+                    }
+                }
+
+                if let error {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(saving ? "保存中…" : "保存") { save() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(saving)
+            }
+            .padding()
+        }
+        .frame(width: 500, height: source.kind == .local ? 440 : 310)
+    }
+
+    private func save() {
+        saving = true
+        error = nil
+        Task {
+            defer { saving = false }
+            do {
+                var opts = source.indexing ?? SourceIndexingOptions()
+                opts.autoScan = autoScan
+                opts.preCacheDetails = preCacheDetails
+                opts.preCacheDetailsExplicit = true
+                opts.preCacheArtwork = preCacheArtwork
+                if source.kind == .local {
+                    opts.diskProtection = diskProtectionChoice == 0 ? nil : (diskProtectionChoice == 1)
+                    opts.backgroundScanOnProtectedDisk = backgroundScanOnProtectedDisk
+                    opts.skipFrameExtractionOnProtectedDisk = skipFrameExtractionOnProtectedDisk
+                }
+                try await model.backend.setIndexing(connectionID: source.id, options: opts)
+                await model.reloadSources()
+                dismiss()
+            } catch {
+                self.error = AppModel.describe(error)
+            }
+        }
+    }
+}
+
 // MARK: - Downloads
 
 struct DownloadsView: View {
     @EnvironmentObject var model: AppModel
+    @State private var deleteTarget: DownloadItem?
+
+    private static let speedLimits: [(Double, String)] = [
+        (0, "不限速"),
+        (2, "2 MB/s"),
+        (5, "5 MB/s"),
+        (10, "10 MB/s"),
+        (25, "25 MB/s"),
+        (50, "50 MB/s"),
+        (100, "100 MB/s"),
+    ]
+
+    private var totalSpeed: Double {
+        model.downloadItems.reduce(0) { sum, item in
+            guard item.state == .downloading else { return sum }
+            return sum + (item.bytesPerSecond ?? 0)
+        }
+    }
+
+    private var totalCompletedBytes: Int64 {
+        model.downloadItems.reduce(0) { sum, item in
+            guard item.state == .completed, let url = item.localURL else { return sum }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? item.bytesReceived
+            return sum + max(0, size)
+        }
+    }
+
+    private var hasActiveOrQueued: Bool {
+        model.downloadItems.contains { $0.state == .downloading || $0.state == .queued }
+    }
+
+    private var hasPausedOrFailed: Bool {
+        model.downloadItems.contains {
+            if case .paused = $0.state { return true }
+            if case .failed = $0.state { return true }
+            return false
+        }
+    }
+
+    private var hasFinished: Bool {
+        model.downloadItems.contains { $0.state.isFinished }
+    }
+
     var body: some View {
-        Group {
-            if model.downloadItems.isEmpty {
-                EmptyState(symbol: "arrow.down.circle", title: "没有下载任务", message: "在网络共享的视频上右键 › 下载到本机，即可离线观看。")
-            } else {
-                List {
-                    ForEach(model.downloadItems) { d in
-                        HStack(spacing: 12) {
-                            Image(systemName: d.state.isFinished ? "checkmark.circle.fill" : "arrow.down.circle").foregroundStyle(Theme.accent).font(.title2)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(d.fileName).lineLimit(1)
-                                if let f = d.fractionCompleted, !d.state.isFinished { ProgressView(value: f) }
-                                Text("\(formatBytes(d.bytesReceived)) / \(formatBytes(d.totalBytes)) · \(stateText(d.state))").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            if let url = d.localURL, d.state.isFinished {
-                                Button("播放") { model.playURL(url) }
-                                Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }.buttonStyle(.borderless)
-                            } else if d.state == .downloading || d.state == .queued {
-                                Button { Task { await model.downloads.pause(id: d.id) } } label: { Image(systemName: "pause.circle") }.buttonStyle(.borderless)
-                            } else {
-                                Button { Task { await model.downloads.resume(id: d.id) } } label: { Image(systemName: "play.circle") }.buttonStyle(.borderless)
-                            }
-                            Button { Task { await model.downloads.cancel(id: d.id); await model.downloads.remove(id: d.id); model.downloadItems = await model.downloads.items } } label: { Image(systemName: "xmark.circle") }.buttonStyle(.borderless)
-                        }.padding(.vertical, 4)
+        VStack(spacing: 0) {
+            if !model.downloadItems.isEmpty {
+                summaryBar
+                Divider()
+            }
+            Group {
+                if model.downloadItems.isEmpty {
+                    EmptyState(symbol: "arrow.down.circle", title: "没有下载任务", message: "在来源、文件夹或详情页选择「下载到本机」或「下载整季」。")
+                } else {
+                    List {
+                        ForEach(model.downloadItems) { d in
+                            HStack(spacing: 12) {
+                                Image(systemName: d.state == .completed ? "checkmark.circle.fill" : (d.state.isFinished ? "exclamationmark.triangle.fill" : "arrow.down.circle"))
+                                    .foregroundStyle(d.state == .completed ? Theme.accent : (d.state.isFinished ? .red : Theme.accent))
+                                    .font(.title2)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(d.fileName).lineLimit(1)
+                                    if let f = d.fractionCompleted, !d.state.isFinished { ProgressView(value: f) }
+                                    if let warning = d.subtitleWarning {
+                                        Label(warning, systemImage: "exclamationmark.triangle")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Text(detailLine(for: d))
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if let url = d.localURL, d.state == .completed {
+                                    Button("播放") { model.playDownload(d) }
+                                    Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
+                                        .buttonStyle(.borderless)
+                                        .help("在 Finder 中显示")
+                                } else if d.state == .downloading || d.state == .queued {
+                                    Button {
+                                        Task {
+                                            await model.downloads.pause(id: d.id)
+                                            model.downloadItems = await model.downloads.items
+                                        }
+                                    } label: { Image(systemName: "pause.circle") }
+                                        .buttonStyle(.borderless)
+                                        .help("暂停")
+                                } else {
+                                    Button {
+                                        Task {
+                                            await model.downloads.resume(id: d.id)
+                                            model.downloadItems = await model.downloads.items
+                                        }
+                                    } label: { Image(systemName: "play.circle") }
+                                        .buttonStyle(.borderless)
+                                        .help("继续")
+                                }
+                                Button {
+                                    if d.state == .completed && d.localURL != nil {
+                                        deleteTarget = d
+                                    } else {
+                                        Task {
+                                            await model.downloads.cancel(id: d.id)
+                                            await model.downloads.remove(id: d.id)
+                                            model.downloadItems = await model.downloads.items
+                                        }
+                                    }
+                                } label: { Image(systemName: d.state == .completed ? "trash" : "xmark.circle") }
+                                    .buttonStyle(.borderless)
+                                    .help(d.state == .completed ? "删除本地文件" : "取消并移除")
+                            }.padding(.vertical, 4)
+                        }
                     }
                 }
             }
         }
         .navigationTitle("下载")
         .task { model.downloadItems = await model.downloads.items }
+        .confirmationDialog(
+            "删除已下载的“\(deleteTarget?.fileName ?? "")”？",
+            isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }),
+            presenting: deleteTarget
+        ) { target in
+            Button("删除本地文件", role: .destructive) {
+                Task {
+                    await model.downloads.deleteDownload(id: target.id)
+                    model.downloadItems = await model.downloads.items
+                }
+            }
+            Button("仅从列表移除") {
+                Task {
+                    await model.downloads.remove(id: target.id)
+                    model.downloadItems = await model.downloads.items
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("删除本地文件将把离线视频与随附字幕从磁盘删除，但不会影响原来源上的文件。")
+        }
+    }
+
+    private var summaryBar: some View {
+        HStack(spacing: 12) {
+            Label(formatSpeed(totalSpeed), systemImage: "speedometer")
+                .font(.caption.monospacedDigit().weight(.semibold))
+            Text("·").foregroundStyle(.tertiary)
+            Text("已占用 \(formatBytes(totalCompletedBytes))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("全部暂停") {
+                Task {
+                    await model.downloads.pauseAll()
+                    model.downloadItems = await model.downloads.items
+                }
+            }
+            .disabled(!hasActiveOrQueued)
+            Button("全部继续") {
+                Task {
+                    await model.downloads.resumeAll()
+                    model.downloadItems = await model.downloads.items
+                }
+            }
+            .disabled(!hasPausedOrFailed)
+            Menu {
+                ForEach(Self.speedLimits, id: \.0) { limit in
+                    Button {
+                        model.prefs.downloadSpeedLimitMBps = limit.0
+                    } label: {
+                        HStack {
+                            Text(limit.1)
+                            if abs(model.prefs.downloadSpeedLimitMBps - limit.0) < 0.01 {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                let current = model.prefs.downloadSpeedLimitMBps
+                Label(current > 0 ? "限速 \(Int(current)) MB/s" : "不限速", systemImage: "gauge")
+            }
+            Button("清理已完成") {
+                Task {
+                    await model.downloads.clearFinished()
+                    model.downloadItems = await model.downloads.items
+                }
+            }
+            .disabled(!hasFinished)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+    }
+
+    private func detailLine(for d: DownloadItem) -> String {
+        var parts: [String] = []
+        if let total = d.totalBytes {
+            parts.append("\(formatBytes(d.bytesReceived)) / \(formatBytes(total))")
+        } else {
+            parts.append(formatBytes(d.bytesReceived))
+        }
+        parts.append(stateText(d.state))
+        if d.state == .downloading {
+            if let bps = d.bytesPerSecond, bps > 0 {
+                parts.append(formatSpeed(bps))
+            }
+            if let eta = d.etaSeconds, eta.isFinite, eta >= 0 {
+                parts.append("剩余 \(formatETA(eta))")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func formatSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond.isFinite, bytesPerSecond > 0 else { return "0 KB/s" }
+        let mb = bytesPerSecond / 1_048_576
+        if mb >= 1 {
+            return String(format: "%.1f MB/s", mb)
+        }
+        return String(format: "%.0f KB/s", max(1, bytesPerSecond / 1024))
+    }
+
+    private func formatETA(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+        }
+        return String(format: "%d:%02d", s / 60, s % 60)
     }
 
     private func stateText(_ state: DownloadItem.State) -> String {

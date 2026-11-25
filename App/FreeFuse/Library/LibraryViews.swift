@@ -2,6 +2,7 @@ import FreeFuseBackend
 import MediaLibrary
 import MediaSources
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum MoviePreset: Hashable { case all, unwatched, topRated, genre(String) }
 
@@ -107,6 +108,7 @@ struct MoviesView: View {
         let s: MovieSort = switch sort ?? model.prefs.sortOrder { case .title: .title; case .dateAdded: .dateAdded; case .releaseDate: .releaseDate }
         var list = (try? await model.store.movies(filter: f, sort: s, ascending: ascending)) ?? []
         if preset == .topRated { list = list.filter { ($0.movie.rating ?? 0) > 0 }.sorted { ($0.movie.rating ?? 0) > ($1.movie.rating ?? 0) } }
+        list = onlineFirst(list, isOffline: \.isOffline)
         items = list
         tiles = await groupedTiles(list)
         ArtworkLoader.shared.prefetch(tiles.map(\.artworkSource))
@@ -183,6 +185,7 @@ struct TVShowsView: View {
             case .releaseDate: list.sort { ($0.series.year ?? 0) > ($1.series.year ?? 0) }
             case .title: break
             }
+            list = onlineFirst(list, isOffline: \.isOffline)
             items = list; loaded = true
             ArtworkLoader.shared.prefetch(list.map(\.series.posterSource))
         }
@@ -215,12 +218,12 @@ struct PicksView: View {
             .task(id: "\(model.refreshToken)-\(String(describing: model.prefs.picksOfTheDay))") {
                 guard model.prefs.picksOfTheDay != .off else { items = []; loaded = true; return }
                 let all = (try? await model.store.dailyPicks(count: 20, scope: model.resolvedScope)) ?? []
-                items = all.filter {
+                items = onlineFirst(all.filter {
                     switch (model.prefs.picksOfTheDay, $0) {
                     case (.movies, .series), (.shows, .movie): false
                     default: true
                     }
-                }
+                }, isOffline: \.isOffline)
                 loaded = true
             }
     }
@@ -243,8 +246,8 @@ struct RecentlyAddedView: View {
         .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
         .task(id: model.refreshToken) {
-            movies = (try? await model.store.recentlyAddedMovies(limit: 40, scope: model.resolvedScope)) ?? []
-            series = (try? await model.store.recentlyAddedSeries(limit: 40, scope: model.resolvedScope)) ?? []
+            movies = onlineFirst((try? await model.store.recentlyAddedMovies(limit: 40, scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
+            series = onlineFirst((try? await model.store.recentlyAddedSeries(limit: 40, scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
             loaded = true
         }
     }
@@ -292,7 +295,10 @@ struct FavoritesView: View {
         .navigationTitle("收藏")
         .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
-        .task(id: model.refreshToken) { items = (try? await model.store.favorites(scope: model.resolvedScope)) ?? []; loaded = true }
+        .task(id: model.refreshToken) {
+            items = onlineFirst((try? await model.store.favorites(scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
+            loaded = true
+        }
     }
 }
 
@@ -311,7 +317,10 @@ struct WatchlistView: View {
         .navigationTitle("稍后观看")
         .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
-        .task(id: model.refreshToken) { items = (try? await model.store.watchlist(scope: model.resolvedScope)) ?? []; loaded = true }
+        .task(id: model.refreshToken) {
+            items = onlineFirst((try? await model.store.watchlist(scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
+            loaded = true
+        }
     }
 }
 
@@ -371,40 +380,218 @@ struct CollectionDetailView: View {
     @EnvironmentObject var model: AppModel
     @State private var items: [MediaLibrary.LibraryItem] = []
     @State private var loaded = false
+    @State private var sortOrder: CollectionSortOrder = .releaseDate
+    @State private var ascending = true
+    @State private var hasLoadedSort = false
+    @State private var isServerManaged = false
+    @State private var dragging: MediaLibrary.LibraryItem?
+    @State private var dragOriginItems: [MediaLibrary.LibraryItem]?
+    @State private var listReorderMode = false
+
+    private struct TaskKey: Hashable {
+        let token: Int
+        let sortOrder: CollectionSortOrder
+        let ascending: Bool
+        let scope: SourceScope
+    }
+
+    private var canReorder: Bool {
+        !isServerManaged && sortOrder == .manual && items.count > 1
+    }
 
     private var playableMovies: [MovieListItem] {
         items.compactMap { item in
-            if case .movie(let m) = item, !m.isOffline { return m }
+            if case .movie(let m) = item, (!m.isOffline || model.isDownloaded(movieID: m.id)) { return m }
             return nil
         }
     }
 
+    private func sortLabel(_ order: CollectionSortOrder) -> String {
+        switch order {
+        case .releaseDate: "上映日期"
+        case .manual: "手动顺序"
+        case .title: "标题"
+        }
+    }
+
     var body: some View {
-        ScrollView {
-            if loaded && items.isEmpty {
-                EmptyState(symbol: "rectangle.stack", title: "合集为空", message: "在影片右键菜单或详情页“+”按钮中添加到此合集。")
+        Group {
+            if listReorderMode && canReorder {
+                List {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                        HStack(spacing: 12) {
+                            Text(String(format: "%02d", index + 1))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, alignment: .trailing)
+                            Text(item.title).font(.headline).lineLimit(1)
+                            if item.isOffline && !model.hasOfflineCopy(for: item.ref) {
+                                Text("离线").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { moveItem(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
+                                .buttonStyle(.borderless).disabled(index == 0)
+                            Button { moveItem(from: index, to: index + 1) } label: { Image(systemName: "arrow.down") }
+                                .buttonStyle(.borderless).disabled(index == items.count - 1)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .onMove { from, to in
+                        let previous = items
+                        items.move(fromOffsets: from, toOffset: to)
+                        commitOrder(previous: previous)
+                    }
+                }
             } else {
-                PosterGrid(items: items) { item in
-                    LibraryItemTile(item: item) {
-                        Task { try? await model.store.removeFromCollection(item.ref, collectionID: collectionID); model.bump() }
+                ScrollView {
+                    if loaded && items.isEmpty {
+                        EmptyState(symbol: "rectangle.stack", title: "合集为空", message: "在影片右键菜单或详情页“+”按钮中添加到此合集。")
+                    } else {
+                        PosterGrid(items: items) { item in
+                            let idx = items.firstIndex(where: { $0.id == item.id })
+                            let tile = LibraryItemTile(
+                                item: item,
+                                onRemoveFromCollection: isServerManaged ? nil : {
+                                    Task { try? await model.store.removeFromCollection(item.ref, collectionID: collectionID); model.bump() }
+                                },
+                                onMoveUp: (canReorder && (idx ?? 0) > 0) ? { moveItem(from: idx!, to: idx! - 1) } : nil,
+                                onMoveDown: (canReorder && idx != nil && idx! < items.count - 1) ? { moveItem(from: idx!, to: idx! + 1) } : nil
+                            )
+                            if canReorder {
+                                tile
+                                    .opacity(dragging?.id == item.id ? 0.55 : 1)
+                                    .onDrag {
+                                        dragging = item
+                                        dragOriginItems = items
+                                        return NSItemProvider(object: item.id as NSString)
+                                    }
+                                    .onDrop(of: [.text], delegate: CollectionDropDelegate(
+                                        target: item,
+                                        items: $items,
+                                        dragging: $dragging,
+                                        onCommit: {
+                                            let previous = dragOriginItems ?? items
+                                            dragOriginItems = nil
+                                            commitOrder(previous: previous)
+                                        }
+                                    ))
+                            } else {
+                                tile
+                            }
+                        }
+                        .onHover { _ in
+                            if dragging != nil {
+                                dragging = nil
+                                dragOriginItems = nil
+                            }
+                        }
                     }
                 }
             }
         }
         .navigationTitle(name)
         .toolbar {
-            Button {
-                if let first = playableMovies.first {
-                    model.play(.movie(first.id), queue: playableMovies.dropFirst().map { .library(.movie($0.id), fileID: nil) })
+            ToolbarItemGroup {
+                Menu {
+                    Picker("排序", selection: Binding(
+                        get: { sortOrder },
+                        set: { newOrder in
+                            sortOrder = newOrder
+                            if newOrder != .manual { listReorderMode = false }
+                            Task {
+                                try? await model.store.setCollectionSortOrder(id: collectionID, sortOrder: newOrder)
+                                model.bump()
+                            }
+                        }
+                    )) {
+                        ForEach(CollectionSortOrder.allCases, id: \.self) { order in
+                            Text(sortLabel(order)).tag(order)
+                        }
+                    }
+                    if sortOrder != .manual {
+                        Divider()
+                        Toggle("升序", isOn: $ascending)
+                    }
+                } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
+                if canReorder {
+                    Button { listReorderMode.toggle() } label: {
+                        Label(listReorderMode ? "完成排序" : "调整顺序", systemImage: listReorderMode ? "checkmark" : "arrow.up.and.down.text.horizontal")
+                    }
                 }
-            } label: { Label("全部播放", systemImage: "play.fill") }
-            .disabled(playableMovies.isEmpty)
+                Button {
+                    if let first = playableMovies.first {
+                        model.play(.movie(first.id), queue: playableMovies.dropFirst().map { .library(.movie($0.id), fileID: nil) })
+                    }
+                } label: { Label("全部播放", systemImage: "play.fill") }
+                .disabled(playableMovies.isEmpty)
+            }
         }
         .scopeToolbar()
-        .task(id: model.refreshToken) {
-            items = (try? await model.store.collectionItems(collectionID: collectionID, scope: model.resolvedScope)) ?? []
-            loaded = true
+        .task(id: TaskKey(token: model.refreshToken, sortOrder: sortOrder, ascending: ascending, scope: model.resolvedScope)) {
+            await load()
         }
+    }
+
+    private func load() async {
+        let meta = try? await model.store.collection(id: collectionID)
+        isServerManaged = (try? await model.store.isServerManagedCollection(id: collectionID)) ?? false
+        if !hasLoadedSort {
+            let initial = meta?.effectiveSortOrder ?? .manual
+            hasLoadedSort = true
+            if sortOrder != initial {
+                sortOrder = initial
+                return
+            }
+        }
+        items = (try? await model.store.collectionItems(collectionID: collectionID, sortOrder: sortOrder, ascending: ascending, scope: model.resolvedScope)) ?? []
+        loaded = true
+    }
+
+    private func moveItem(from: Int, to: Int) {
+        guard items.indices.contains(from), items.indices.contains(to), from != to else { return }
+        let previous = items
+        let item = items.remove(at: from)
+        items.insert(item, at: to)
+        commitOrder(previous: previous)
+    }
+
+    private func commitOrder(previous: [MediaLibrary.LibraryItem]) {
+        let refs = items.map(\.ref)
+        Task {
+            do {
+                try await model.store.reorderCollectionItems(collectionID: collectionID, orderedRefs: refs)
+                model.bump()
+            } catch {
+                items = previous
+                model.lastError = "调整顺序失败：" + AppModel.describe(error)
+            }
+        }
+    }
+}
+
+private struct CollectionDropDelegate: DropDelegate {
+    let target: MediaLibrary.LibraryItem
+    @Binding var items: [MediaLibrary.LibraryItem]
+    @Binding var dragging: MediaLibrary.LibraryItem?
+    let onCommit: () -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging, dragging.id != target.id,
+              let from = items.firstIndex(where: { $0.id == dragging.id }),
+              let to = items.firstIndex(where: { $0.id == target.id }) else { return }
+        withAnimation(.easeOut(duration: 0.15)) {
+            items.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        defer { self.dragging = nil }
+        onCommit()
+        return true
     }
 }
 
@@ -463,61 +650,218 @@ struct SearchView: View {
     }
 }
 
-/// Infuse "Library" page: counts, per-source indexing mode, Show Library, Scan / Refresh.
+/// Infuse "Library" page: counts, per-source indexing mode, Show Library, Scan / Refresh, Unidentified files.
 struct LibraryStatusView: View {
     @EnvironmentObject var model: AppModel
     @State private var jobs: [ScanJob] = []
+    @State private var showUnidentified = false
+    @State private var unidentified: [UnidentifiedFileItem] = []
+    @State private var matchingUnmatched = false
+
+    private struct StatusTaskKey: Hashable {
+        let token: Int
+        let scope: SourceScope
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 14) {
-                    countTile(model.counts?.movies ?? 0, "电影")
-                    countTile(model.counts?.episodes ?? 0, "剧集分集")
-                    countTile(model.counts?.extras ?? 0, "其他")
+                Picker("视图", selection: $showUnidentified) {
+                    Text("概览").tag(false)
+                    Text("未识别文件 (\(unidentified.count))").tag(true)
                 }
-                ForEach(model.sources) { s in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(s.displayName).font(.callout).foregroundStyle(.secondary)
-                        CardGroup {
-                            HStack {
-                                AvailabilityDot(state: model.availability[s.id])
-                                Label(s.kindName, systemImage: s.symbol)
-                                if case .offline(let why) = model.availability[s.id] { Text(why).foregroundStyle(.secondary) }
-                                Spacer()
-                                if let msg = model.scanning[s.id] {
-                                    // 本地文件夹只显示文字进度，不转圈。
-                                    if s.kind != .local { ProgressView().controlSize(.small) }
-                                    Text(msg).foregroundStyle(.secondary)
-                                } else {
-                                    if !s.kind.isMediaServer { Text(lastJob(s.id)).foregroundStyle(.secondary) }
-                                    if s.kind.isMediaServer {
-                                        Toggle("在全部中显示", isOn: Binding(get: { s.includedInLibrary }, set: { v in Task { await model.setShowInAll(s.id, v) } }))
-                                            .toggleStyle(.switch).controlSize(.small)
-                                        Toggle("资料库模式", isOn: Binding(get: { s.indexing?.libraryMode == true }, set: { v in Task { await model.setLibraryMode(s.id, v) } }))
-                                            .toggleStyle(.switch).controlSize(.small)
-                                    } else {
-                                        Toggle("在资料库中显示", isOn: Binding(get: { s.includedInLibrary }, set: { v in Task { await model.setLibraryMode(s.id, v) } }))
-                                            .toggleStyle(.switch).controlSize(.small)
-                                    }
-                                }
-                            }.padding(12)
-                        }
-                    }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if showUnidentified {
+                    unidentifiedContent
+                } else {
+                    overviewContent
                 }
-                CardGroup { Toggle("显示资料库", isOn: $model.prefs.showLibrary).padding(12) }
-                HStack(spacing: 24) {
-                    Button { model.pickLocalFolders() } label: { Label("添加本地文件夹…", systemImage: "folder.badge.plus") }
-                    Button { model.scanAll() } label: { Label("扫描变更", systemImage: "magnifyingglass") }
-                    Button { model.refreshMetadata() } label: { Label("刷新资料", systemImage: "arrow.clockwise") }
-                    Button { Task { let n = (try? await model.store.purgeMissingFiles()) ?? 0; model.noticeMessage = "已清理 \(n) 个丢失的文件记录"; model.bump() } } label: { Label("清理丢失项", systemImage: "trash") }
-                }.buttonStyle(.borderless).foregroundStyle(Theme.accent)
-                if let missing = model.counts?.missingFiles, missing > 0 { Text("\(missing) 个文件已从来源中删除（离线来源的文件不计入，接回后自动恢复）").foregroundStyle(.secondary) }
             }
-            .frame(maxWidth: 620).padding(40).frame(maxWidth: .infinity)
+            .frame(maxWidth: showUnidentified ? 820 : 620).padding(40).frame(maxWidth: .infinity)
         }
         .navigationTitle("资料库")
-        .task(id: model.refreshToken) { await model.reloadGroups(); jobs = (try? await model.backend.jobs()) ?? [] }
+        .scopeToolbar()
+        .task(id: StatusTaskKey(token: model.refreshToken, scope: model.resolvedScope)) {
+            await model.reloadGroups()
+            jobs = (try? await model.backend.jobs()) ?? []
+            unidentified = (try? await model.store.unidentifiedFiles(scope: model.resolvedScope)) ?? []
+        }
+    }
+
+    @ViewBuilder private var overviewContent: some View {
+        HStack(spacing: 14) {
+            countTile(model.counts?.movies ?? 0, "电影")
+            countTile(model.counts?.episodes ?? 0, "剧集分集")
+            countTile(model.counts?.extras ?? 0, "其他")
+            Button { showUnidentified = true } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(unidentified.count)")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(unidentified.isEmpty ? Theme.accent : .orange)
+                    HStack(spacing: 4) {
+                        Text("未识别").foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .help("查看待手动匹配的未识别文件")
+        }
+        ForEach(model.sources) { s in
+            VStack(alignment: .leading, spacing: 6) {
+                Text(s.displayName).font(.callout).foregroundStyle(.secondary)
+                CardGroup {
+                    HStack {
+                        AvailabilityDot(state: model.availability[s.id])
+                        Label(s.kindName, systemImage: s.symbol)
+                        if case .offline(let why) = model.availability[s.id] { Text(why).foregroundStyle(.secondary) }
+                        Spacer()
+                        if let msg = model.scanning[s.id] {
+                            // 本地文件夹只显示文字进度，不转圈。
+                            if s.kind != .local { ProgressView().controlSize(.small) }
+                            Text(msg).foregroundStyle(.secondary)
+                        } else {
+                            if !s.kind.isMediaServer { Text(lastJob(s.id)).foregroundStyle(.secondary) }
+                            if s.kind.isMediaServer {
+                                Toggle("在全部中显示", isOn: Binding(get: { s.includedInLibrary }, set: { v in Task { await model.setShowInAll(s.id, v) } }))
+                                    .toggleStyle(.switch).controlSize(.small)
+                                Toggle("资料库模式", isOn: Binding(get: { s.indexing?.libraryMode == true }, set: { v in Task { await model.setLibraryMode(s.id, v) } }))
+                                    .toggleStyle(.switch).controlSize(.small)
+                            } else {
+                                Toggle("在资料库中显示", isOn: Binding(get: { s.includedInLibrary }, set: { v in Task { await model.setLibraryMode(s.id, v) } }))
+                                    .toggleStyle(.switch).controlSize(.small)
+                            }
+                        }
+                    }.padding(12)
+                }
+            }
+        }
+        CardGroup { Toggle("显示资料库", isOn: $model.prefs.showLibrary).padding(12) }
+        HStack(spacing: 24) {
+            Button { model.pickLocalFolders() } label: { Label("添加本地文件夹…", systemImage: "folder.badge.plus") }
+            Button { model.scanAll() } label: { Label("扫描变更", systemImage: "magnifyingglass") }
+            Button { model.refreshMetadata() } label: { Label("刷新资料", systemImage: "arrow.clockwise") }
+            Button { Task { let n = (try? await model.store.purgeMissingFiles()) ?? 0; model.noticeMessage = "已清理 \(n) 个丢失的文件记录"; model.bump() } } label: { Label("清理丢失项", systemImage: "trash") }
+        }.buttonStyle(.borderless).foregroundStyle(Theme.accent)
+        if let missing = model.counts?.missingFiles, missing > 0 { Text("\(missing) 个文件已从来源中删除（离线来源的文件不计入，接回后自动恢复）").foregroundStyle(.secondary) }
+    }
+
+    @ViewBuilder private var unidentifiedContent: some View {
+        HStack(spacing: 12) {
+            Text(unidentified.isEmpty ? "没有未识别文件" : "共 \(unidentified.count) 个未识别或待匹配文件")
+                .font(.headline)
+            Spacer()
+            if matchingUnmatched {
+                ProgressView().controlSize(.small)
+            }
+            Button {
+                guard !matchingUnmatched else { return }
+                matchingUnmatched = true
+                Task {
+                    defer { matchingUnmatched = false }
+                    _ = await model.backend.metadata.refreshUnmatched()
+                    model.bump()
+                }
+            } label: {
+                Label("批量自动识别", systemImage: "wand.and.stars")
+            }
+            .disabled(matchingUnmatched || unidentified.isEmpty)
+            Button { model.scanAll() } label: { Label("扫描变更", systemImage: "arrow.clockwise") }
+        }
+
+        if unidentified.isEmpty {
+            EmptyState(symbol: "checkmark.seal", title: "全部已识别",
+                       message: "当前来源范围内的所有视频文件都已匹配资料库元数据。")
+        } else {
+            CardGroup {
+                ForEach(Array(unidentified.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 { Divider().padding(.leading, 14) }
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(item.file.fileName).font(.system(size: 13.5, weight: .semibold)).lineLimit(1)
+                            Text(item.file.path).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            HStack(spacing: 8) {
+                                Text(item.sourceName).font(.caption).foregroundStyle(.secondary)
+                                if item.isOffline {
+                                    Text("离线").font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 1)
+                                        .background(Color.secondary.opacity(0.18), in: Capsule())
+                                }
+                                Text(statusBadge(for: item)).font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(Theme.accent.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Theme.accent)
+                            }
+                        }
+                        Spacer()
+                        Button("手动匹配…") { openRematch(for: item) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        if item.targetRef != nil {
+                            Button("重新刮削") { rescrape(item) }
+                                .controlSize(.small)
+                        }
+                        if let itemRef = item.itemRef {
+                            Button("详情") { model.openLibraryPage(itemRef) }
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+        }
+    }
+
+    private func statusBadge(for item: UnidentifiedFileItem) -> String {
+        switch item.targetRef {
+        case .movie:
+            return "电影 · \(item.linkedTitle ?? item.file.fileName)"
+        case .series:
+            let base = "剧集 · \(item.linkedTitle ?? item.file.fileName)"
+            if let s = item.seasonNumber, let e = item.episodeNumber {
+                return base + String(format: " S%02dE%02d", s, e)
+            }
+            return base
+        case .episode, nil:
+            return "未链接文件"
+        }
+    }
+
+    private func openRematch(for item: UnidentifiedFileItem) {
+        if let target = item.targetRef {
+            model.rematchTarget = target
+            return
+        }
+        guard let fileID = item.file.id else { return }
+        Task {
+            do {
+                let ref = try await model.store.ensureLink(forFileID: fileID, as: .movie)
+                model.rematchTarget = ref
+                model.bump()
+            } catch {
+                model.lastError = "创建匹配目标失败：" + AppModel.describe(error)
+            }
+        }
+    }
+
+    private func rescrape(_ item: UnidentifiedFileItem) {
+        guard let target = item.targetRef else { return }
+        Task {
+            do {
+                switch target {
+                case .movie(let id): _ = try await model.backend.metadata.refreshMovie(id: id)
+                case .series(let id): _ = try await model.backend.metadata.refreshSeries(id: id)
+                case .episode: break
+                }
+                model.bump()
+            } catch {
+                model.lastError = "重新刮削失败：" + AppModel.describe(error)
+            }
+        }
     }
 
     private func lastJob(_ id: UUID) -> String {

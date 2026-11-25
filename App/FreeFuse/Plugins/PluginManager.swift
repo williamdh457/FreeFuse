@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import MediaSources
 
 enum PluginInstallError: LocalizedError {
     case manifestNotFound
@@ -66,6 +67,7 @@ final class PluginManager: ObservableObject {
     @Published var plugins: [LoadedPlugin] = []
     @Published var menuItems: [PluginMenuItem] = []
     @Published var logs: [PluginLogEntry] = []
+    @Published private(set) var extensions: [PluginExtensionHandle] = []
 
     weak var activePlayer: PlayerController? {
         didSet {
@@ -86,6 +88,7 @@ final class PluginManager: ObservableObject {
 
     private var runtimes: [String: PluginRuntime] = [:]
     private var runtimeMenuItemsByPlugin: [String: [PluginMenuItem]] = [:]
+    private var runtimeExtensionsByPlugin: [String: [PluginExtensionHandle]] = [:]
     private var sessionsByID: [UUID: PlayerSessionEntry] = [:]
     private var sessionIDByObjectID: [ObjectIdentifier: UUID] = [:]
     private var activeSessionID: UUID?
@@ -1027,6 +1030,8 @@ final class PluginManager: ObservableObject {
               runtime.approvedPermissions.contains("preferences") else {
             return
         }
+        guard PluginRPCRequest.validIdentifier(key), !Self.isSecretPreference(key),
+              ((try? JSONEncoder().encode(value).count) ?? Int.max) <= 16 * 1024 else { return }
         let fullKey = "FreeFusePluginPrefs.\(pluginID).\(key)"
         guard let value else {
             UserDefaults.standard.removeObject(forKey: fullKey)
@@ -1126,6 +1131,64 @@ final class PluginManager: ObservableObject {
             }
         }
         menuItems = collected
+        runtimeExtensionsByPlugin = runtimeExtensionsByPlugin.filter { pluginID, entries in
+            guard let runtime = runtimes[pluginID], !runtime.isTornDown else { return false }
+            return entries.first?.instanceID == runtime.instanceID
+        }
+        let updated = plugins.filter(\.enabled).flatMap { runtimeExtensionsByPlugin[$0.id] ?? [] }
+        let metadataChanged = updated.filter { $0.descriptor.kind == .metadata }
+            != extensions.filter { $0.descriptor.kind == .metadata }
+        extensions = updated
+        if metadataChanged { AppModel.loaded?.applyMetadataSettings() }
+    }
+
+    func updateExtensions(_ entries: [PluginExtensionDescriptor], pluginID: String, instanceID: UUID) {
+        guard let runtime = runtimes[pluginID], runtime.instanceID == instanceID, !runtime.isTornDown, entries.count <= 16 else { return }
+        var seen = Set<PluginExtensionDescriptor>()
+        let previous = Set(runtimeExtensionsByPlugin[pluginID] ?? [])
+        let handles = entries.filter {
+            $0.valid && runtime.approvedPermissions.contains($0.kind.permission) && seen.insert($0).inserted
+        }.map { PluginExtensionHandle(runtime: runtime, descriptor: $0) }
+        runtimeExtensionsByPlugin[pluginID] = handles
+        rebuildMenuItems()
+        for handle in handles where handle.descriptor.kind == .panel && !previous.contains(handle) {
+            Task { await handle.applySavedPanelValues() }
+        }
+    }
+
+    func handlePluginRPC(_ request: PluginRPCRequest, pluginID: String, instanceID: UUID) -> PluginRPCResponse {
+        guard let runtime = runtimes[pluginID], runtime.instanceID == instanceID, !runtime.isTornDown else {
+            return .init(requestID: request.requestID, error: "插件已停用")
+        }
+        guard request.method == "playback.info", runtime.approvedPermissions.contains("playback.read") else {
+            return .init(requestID: request.requestID, error: "未知或未获授权的宿主 RPC 方法")
+        }
+        refreshSnapshotFromActivePlayer()
+        return .init(requestID: request.requestID, result: .dictionary([
+            "title": .string(currentSnapshot.title), "duration": .double(currentSnapshot.duration),
+            "position": .double(currentSnapshot.position), "isPlaying": .bool(currentSnapshot.isPlaying)
+        ]))
+    }
+
+    func lanEndpoints(for plugin: LoadedPlugin) -> [String] {
+        guard plugin.approved, !plugin.entrySHA256.isEmpty else { return [] }
+        return UserDefaults.standard.stringArray(forKey: Self.lanKey(plugin.id, digest: plugin.entrySHA256)) ?? []
+    }
+
+    func setLANEndpoints(_ values: [String], for id: String) -> Bool {
+        guard let plugin = plugins.first(where: { $0.id == id }), plugin.approved,
+              plugin.manifest.hasPermission("network.lan"), !plugin.entrySHA256.isEmpty,
+              values.count <= 16, values.allSatisfy(PluginLANPolicy.isExactEndpoint) else { return false }
+        UserDefaults.standard.set(Array(Set(values)).sorted(), forKey: Self.lanKey(id, digest: plugin.entrySHA256))
+        if plugin.enabled { setEnabled(id, false); setEnabled(id, true) }
+        return true
+    }
+
+    private static func lanKey(_ id: String, digest: String) -> String { "FreeFusePluginLAN.\(id).\(digest)" }
+
+    static func isSecretPreference(_ key: String) -> Bool {
+        let name = key.lowercased().filter(\.isLetter)
+        return ["password", "passphrase", "secret", "token", "apikey", "credential"].contains { name.contains($0) }
     }
 
     // MARK: - Private Helpers
@@ -1139,12 +1202,17 @@ final class PluginManager: ObservableObject {
         let prefs = approvedPermissions.contains("preferences")
             ? loadPluginPreferences(for: manifest.id)
             : [:]
+        let digest = SHA256.hash(data: verifiedScriptData).map { String(format: "%02x", $0) }.joined()
+        let lan = approvedPermissions.contains("network.lan")
+            ? UserDefaults.standard.stringArray(forKey: Self.lanKey(manifest.id, digest: digest)) ?? [] : []
         return PluginRuntime(
             manifest: manifest,
             directory: directory,
             approvedPermissions: approvedPermissions,
             verifiedScriptData: verifiedScriptData,
             initialPreferences: prefs,
+            approvedLANEndpoints: lan,
+            approvalFingerprint: digest,
             manager: self
         )
     }
@@ -1154,6 +1222,7 @@ final class PluginManager: ObservableObject {
         var result: [String: PluginIPCValue] = [:]
         for (k, v) in UserDefaults.standard.dictionaryRepresentation() where k.hasPrefix(prefix) {
             let shortKey = String(k.dropFirst(prefix.count))
+            guard !Self.isSecretPreference(shortKey) else { continue }
             if let ipcVal = PluginIPCValue(foundationObject: v) {
                 result[shortKey] = ipcVal
             }

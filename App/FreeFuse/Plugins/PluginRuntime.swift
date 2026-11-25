@@ -1,6 +1,13 @@
 import Darwin
 import Foundation
 
+private final class PluginRPCCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
+}
+
 enum PluginRuntimeError: LocalizedError {
     case entryNotFound(String)
     case entryOutsideDirectory(String)
@@ -44,9 +51,11 @@ final class PluginRuntime: @unchecked Sendable {
     let manifest: PluginManifest
     let directory: URL
     let approvedPermissions: Set<String>
+    let approvalFingerprint: String
 
     private let verifiedScriptData: Data
     private let initialPreferences: [String: PluginIPCValue]
+    private let approvedLANEndpoints: [String]
     private weak var manager: PluginManager?
 
     private let ioQueue: DispatchQueue
@@ -70,6 +79,8 @@ final class PluginRuntime: @unchecked Sendable {
 
     // 仅在 ioQueue 上访问
     private var stdoutBuffer = Data()
+    private var pendingRPC: [String: CheckedContinuation<PluginIPCValue?, Never>] = [:]
+    private var pluginRequestBudget = PluginIPCTokenBucket(capacity: 16, refillPerSecond: 8)
 
     var isTornDown: Bool {
         stateLock.lock()
@@ -89,13 +100,17 @@ final class PluginRuntime: @unchecked Sendable {
         approvedPermissions: Set<String>,
         verifiedScriptData: Data,
         initialPreferences: [String: PluginIPCValue],
+        approvedLANEndpoints: [String] = [],
+        approvalFingerprint: String = "",
         manager: PluginManager
     ) {
         self.manifest = manifest
         self.directory = directory
         self.approvedPermissions = approvedPermissions
+        self.approvalFingerprint = approvalFingerprint
         self.verifiedScriptData = verifiedScriptData
         self.initialPreferences = initialPreferences
+        self.approvedLANEndpoints = approvedLANEndpoints
         self.manager = manager
         self.ioQueue = DispatchQueue(label: "freefuse.plugin.host.\(manifest.id).io", qos: .userInitiated)
         self.watchdogQueue = DispatchQueue(label: "freefuse.plugin.host.\(manifest.id).watchdog", qos: .utility)
@@ -254,9 +269,48 @@ final class PluginRuntime: @unchecked Sendable {
                 initialSessionID: sessionID,
                 initialPlaybackEpoch: playbackEpoch ?? initialSnapshot.playbackEpoch,
                 initialWindowID: windowID,
-                initialPreferences: self.initialPreferences
+                initialPreferences: self.initialPreferences,
+                approvedLANEndpoints: self.approvedLANEndpoints
             ))
             self.sendRequestOnIOQueue(initRequest)
+        }
+    }
+
+    func call(_ method: String, params: [String: PluginIPCValue]) async -> PluginIPCValue? {
+        let request = PluginRPCRequest(requestID: UUID().uuidString, method: method, params: params)
+        guard request.valid, !isTornDown else { return nil }
+        let cancelled = PluginRPCCancellation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                ioQueue.async {
+                    guard !cancelled.isCancelled, !self.isTornDown, self.pendingRPC.count < PluginRPCRequest.maxPending else {
+                        continuation.resume(returning: nil); return
+                    }
+                    self.pendingRPC[request.requestID] = continuation
+                    self.sendRequestOnIOQueue(.rpcRequest(request))
+                    self.ioQueue.asyncAfter(deadline: .now() + PluginRPCRequest.deadline) { [weak self] in
+                        self?.endRPC(request.requestID)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.cancel()
+            self.ioQueue.async { self.endRPC(request.requestID) }
+        }
+    }
+
+    private func endRPC(_ id: String) {
+        guard let continuation = pendingRPC.removeValue(forKey: id) else { return }
+        sendRequestOnIOQueue(.rpcCancel(requestID: id))
+        continuation.resume(returning: nil)
+    }
+
+    private func drainRPC() {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let tasks = self.pendingRPC.values
+            self.pendingRPC.removeAll()
+            for task in tasks { task.resume(returning: nil) }
         }
     }
 
@@ -327,6 +381,7 @@ final class PluginRuntime: @unchecked Sendable {
     /// 非阻塞立即停用：撤销宿主能力、关闭管道、`terminate()` 并在 50ms 后 `SIGKILL` 强杀。
     func teardown() {
         let (proc, pid, exitFlag, inP, outP, errP, pendingWatchdogs, pendingStart) = detachResourcesForTeardown()
+        drainRPC()
         for work in pendingWatchdogs { work.cancel() }
         outP?.fileHandleForReading.readabilityHandler = nil
         try? inP?.fileHandleForWriting.close()
@@ -344,6 +399,7 @@ final class PluginRuntime: @unchecked Sendable {
     /// 因超时或异步回路强杀子进程。
     func forceKill(reason: PluginRuntimeError) {
         let (proc, pid, exitFlag, inP, outP, errP, pendingWatchdogs, pendingStart) = detachResourcesForTeardown()
+        drainRPC()
         for work in pendingWatchdogs { work.cancel() }
         outP?.fileHandleForReading.readabilityHandler = nil
         try? inP?.fileHandleForWriting.close()
@@ -476,6 +532,7 @@ final class PluginRuntime: @unchecked Sendable {
 
     private func cleanupAfterExit() {
         stateLock.lock()
+        _isTornDown = true
         let items = Array(watchdogs.values)
         watchdogs.removeAll()
         let outP = stdoutPipe
@@ -489,6 +546,7 @@ final class PluginRuntime: @unchecked Sendable {
         _childPID = nil
         stateLock.unlock()
 
+        drainRPC()
         for work in items { work.cancel() }
         outP?.fileHandleForReading.readabilityHandler = nil
         try? inP?.fileHandleForWriting.close()
@@ -586,6 +644,25 @@ final class PluginRuntime: @unchecked Sendable {
             guard approvedPermissions.contains("preferences") else { return }
             Task { @MainActor [weak manager = self.manager] in
                 manager?.setPreference(for: pluginID, instanceID: instID, key: pref.key, value: pref.value)
+            }
+
+        case .rpcResponse(let response):
+            let value = response.error == nil && ((try? encoder.encode(response).count) ?? Int.max) <= PluginRPCRequest.maxBytes + 256
+                ? response.result : nil
+            pendingRPC.removeValue(forKey: response.requestID)?.resume(returning: value)
+
+        case .rpcRequest(let request):
+            guard request.valid, pluginRequestBudget.consume(nowNs: DispatchTime.now().uptimeNanoseconds) else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let response = self.manager?.handlePluginRPC(request, pluginID: pluginID, instanceID: instID)
+                    ?? PluginRPCResponse(requestID: request.requestID, error: "插件已停用")
+                self.ioQueue.async { self.sendRequestOnIOQueue(.rpcResponse(response)) }
+            }
+
+        case .extensions(let entries):
+            Task { @MainActor [weak manager = self.manager] in
+                manager?.updateExtensions(entries, pluginID: pluginID, instanceID: instID)
             }
 
         case .log(let logPayload):

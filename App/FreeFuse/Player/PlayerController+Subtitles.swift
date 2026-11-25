@@ -14,11 +14,11 @@ extension PlayerController {
         let languages = OpenSubtitlesClient.languageCodes(from: prefs.preferredSubtitleLanguages)
         var q: SubtitleSearchQuery?
         switch current {
-        case .library(.movie(let id), _)?:
+        case .library(.movie(let id), _, _)?:
             if let d = try? await model?.store.movieDetail(id: id) {
                 q = SubtitleSearchQuery(title: d.movie.title, year: d.movie.year, imdbID: d.movie.imdbID, tmdbID: d.movie.tmdbID, languages: languages)
             }
-        case .library(.episode(let id), _)?:
+        case .library(.episode(let id), _, _)?:
             let pair = try? await model?.store.database.reader.read { db -> (Episode, Series)? in
                 guard let e = try Episode.fetchOne(db, key: id), let s = try Series.fetchOne(db, key: e.seriesID) else { return nil }
                 return (e, s)
@@ -33,7 +33,24 @@ extension PlayerController {
                 q = SubtitleSearchQuery(title: si.title, year: si.year, imdbID: si.imdbID, tmdbID: si.tmdbID, languages: languages)
             }
         case .entry(_, let e)?: q = Self.query(fromPath: e.path, languages: languages)
-        case .url(let u)?: q = Self.query(fromPath: u.path, languages: languages)
+        case .url(let u, _)?: q = Self.query(fromPath: u.path, languages: languages)
+        case .download(let item)?:
+            switch item.libraryRef {
+            case .movie(let id):
+                if let d = try? await model?.store.movieDetail(id: id) {
+                    q = SubtitleSearchQuery(title: d.movie.title, year: d.movie.year, imdbID: d.movie.imdbID, tmdbID: d.movie.tmdbID, languages: languages)
+                }
+            case .episode(let id):
+                let pair = try? await model?.store.database.reader.read { db -> (Episode, Series)? in
+                    guard let e = try Episode.fetchOne(db, key: id), let s = try Series.fetchOne(db, key: e.seriesID) else { return nil }
+                    return (e, s)
+                }
+                if let (e, s) = pair {
+                    q = SubtitleSearchQuery(title: s.title, season: e.seasonNumber, episode: e.episodeNumber, imdbID: s.imdbID, tmdbID: s.tmdbID, languages: languages)
+                }
+            case nil:
+                q = Self.query(fromPath: item.fileName, languages: languages)
+            }
         default: break
         }
         if q == nil, let s = session { q = Self.query(fromPath: await s.currentPlayable.url.path, languages: languages) }
@@ -52,25 +69,79 @@ extension PlayerController {
     }
 
     func searchOnlineSubtitles() {
-        guard let client = host.openSubtitlesClient() else { onlineStatus = OnlineSubtitleError.missingAPIKey.errorDescription; return }
-        onlineBusy = true; onlineStatus = "正在搜索 OpenSubtitles…"
+        guard !onlineBusy else { return }
+        let client = host.openSubtitlesClient()
+        let others = SubtitleSearchProvider.allCases.compactMap { AdditionalSubtitleSearch(provider: $0) }
+        guard client != nil || !others.isEmpty else { onlineStatus = "请先在设置 › 通用配置在线字幕源"; return }
+        let epoch = playbackEpoch
+        onlineSubtitles = []; providerSubtitles = []
+        onlineBusy = true; onlineStatus = "正在搜索在线字幕…"
         Task {
-            defer { onlineBusy = false }
-            guard let q = await subtitleQuery() else { onlineStatus = "无法确定影片信息"; return }
+            defer { if epoch == playbackEpoch { onlineBusy = false } }
+            let query = await subtitleQuery()
+            guard epoch == playbackEpoch else { return }
+            guard let query else { onlineStatus = "无法确定影片信息"; return }
+            async let openResult: ([OnlineSubtitle], String?) = Self.searchOpenSubtitles(client, query: query)
+            let otherResults = await withTaskGroup(of: (SubtitleSearchProvider, [ProviderSubtitle], String?).self) { group in
+                for provider in others {
+                    group.addTask {
+                        do { return (provider.provider, try await provider.search(query), nil) }
+                        catch { return (provider.provider, [], error.localizedDescription) }
+                    }
+                }
+                var collected: [(SubtitleSearchProvider, [ProviderSubtitle], String?)] = []
+                for await result in group { collected.append(result) }
+                return collected.sorted { $0.0.rawValue < $1.0.rawValue }
+            }
+            let (open, openError) = await openResult
+            guard epoch == playbackEpoch else { return }
+            onlineSubtitles = open
+            providerSubtitles = otherResults.flatMap { $0.1 }
+            let count = open.count + providerSubtitles.count
+            let summary = count == 0 ? "没有找到「\(query.title)」的字幕" : "找到 \(count) 个字幕"
+            let errors = ([openError] + otherResults.map { $0.2 }).compactMap { $0 }
+            onlineStatus = ([summary] + errors).joined(separator: " · ")
+        }
+    }
+
+    private nonisolated static func searchOpenSubtitles(_ client: OpenSubtitlesClient?, query: SubtitleSearchQuery) async -> ([OnlineSubtitle], String?) {
+        guard let client else { return ([], nil) }
+        do { return (try await client.search(query), nil) }
+        catch { return ([], error.localizedDescription) }
+    }
+
+    func downloadProviderSubtitle(_ sub: ProviderSubtitle) {
+        guard !onlineBusy, let client = AdditionalSubtitleSearch(provider: sub.provider) else { return }
+        let epoch = playbackEpoch
+        onlineBusy = true; onlineStatus = "正在从 \(sub.provider.title) 下载…"
+        Task {
+            defer { if epoch == playbackEpoch { onlineBusy = false } }
             do {
-                onlineSubtitles = try await client.search(q)
-                onlineStatus = onlineSubtitles.isEmpty ? "没有找到「\(q.title)」的字幕" : "找到 \(onlineSubtitles.count) 个字幕"
-            } catch { onlineStatus = AppModel.describe(error) }
+                let file = try await client.download(sub)
+                guard epoch == playbackEpoch else { return }
+                subtitleOptions.removeAll { $0.source == .external(file.path) }
+                subtitleOptions.insert(TrackOption(id: "x\(file.path)", title: sub.fileName ?? sub.title,
+                                                  detail: sub.provider.title, source: .external(file.path), audioIndex: nil), at: 0)
+                selectSubtitle(.external(file.path))
+                guard selectedSubtitle == .external(file.path) else { onlineStatus = "无法加载下载的字幕"; return }
+                selectedProviderSubtitleID = sub.id
+                setSubtitleDelay(0)
+                onlineStatus = "已加载：\(sub.fileName ?? sub.title)"
+            } catch {
+                if epoch == playbackEpoch { onlineStatus = error.localizedDescription }
+            }
         }
     }
 
     func downloadOnlineSubtitle(_ sub: OnlineSubtitle, autoSync: Bool = false) {
-        guard let client = host.openSubtitlesClient() else { return }
+        guard !onlineBusy, let client = host.openSubtitlesClient() else { return }
+        let epoch = playbackEpoch
         onlineBusy = true; onlineStatus = "正在下载 \(sub.fileName)…"
         Task {
-            defer { onlineBusy = false }
+            defer { if epoch == playbackEpoch { onlineBusy = false } }
             do {
                 let file = try await client.download(sub)
+                guard epoch == playbackEpoch else { return }
                 let title = "\(Self.languageName(sub.language)) · \(sub.release.isEmpty ? sub.fileName : sub.release)"
                 subtitleOptions.removeAll { $0.source == .external(file.path) }
                 subtitleOptions.insert(TrackOption(id: "x\(file.path)", title: title, detail: "OpenSubtitles\(sub.hashMatch ? " · 文件匹配" : "")",
@@ -81,7 +152,7 @@ extension PlayerController {
                 showToast("已加载在线字幕：\(Self.languageName(sub.language))")
                 // Non-hash matches come from other releases and are often offset: line them up with the audio.
                 if autoSync && !sub.hashMatch { autoSyncSubtitles(window: 600) }
-            } catch { onlineStatus = AppModel.describe(error); showToast(AppModel.describe(error)) }
+            } catch { if epoch == playbackEpoch { onlineStatus = AppModel.describe(error); showToast(AppModel.describe(error)) } }
         }
     }
 
@@ -96,9 +167,10 @@ extension PlayerController {
             return wanted.contains { l.hasPrefix($0) || $0.hasPrefix(l) }
         }
         guard !hasPreferred else { return }
+        let epoch = playbackEpoch
         Task {
             guard let client = host.openSubtitlesClient(), let q = await subtitleQuery() else { return }
-            guard let best = try? await client.search(q).first else { return }
+            guard let best = try? await client.search(q).first, epoch == playbackEpoch else { return }
             downloadOnlineSubtitle(best, autoSync: true)
         }
     }

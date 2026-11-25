@@ -40,7 +40,7 @@ enum TVContent {
             return Built(rows: settingsRows())
 
         case .tab(.home):
-            return await buildHome(store: store, scope: scope, prefs: model.prefs)
+            return await buildHome(store: store, scope: model.homeScope, prefs: model.prefs)
 
         case .tab(.movies):
             let sort: MovieSort = switch TVMode.shared.sortOrder {
@@ -48,7 +48,7 @@ enum TVContent {
             case .dateAdded: .dateAdded
             case .releaseDate: .releaseDate
             }
-            let all = (try? await store.movies(filter: MovieFilter(scope: scope), sort: sort, ascending: TVMode.shared.sortAscending)) ?? []
+            let all = onlineFirst((try? await store.movies(filter: MovieFilter(scope: scope), sort: sort, ascending: TVMode.shared.sortAscending)) ?? [], isOffline: \.isOffline)
             ArtworkLoader.shared.prefetch(all.map(\.movie.posterSource))
             let sources = sourceRow()
             let selectedSource = sources.items.firstIndex(where: \.selected) ?? 0
@@ -78,6 +78,7 @@ enum TVContent {
                     return asc ? a > b : a < b
                 }
             }
+            all = onlineFirst(all, isOffline: \.isOffline)
             ArtworkLoader.shared.prefetch(all.map(\.series.posterSource))
             let sources = sourceRow()
             let selectedSource = sources.items.firstIndex(where: \.selected) ?? 0
@@ -87,11 +88,11 @@ enum TVContent {
                          columnHints: ["sources": selectedSource])
 
         case .tab(.watchlist):
-            let items = ((try? await store.watchlist(scope: scope)) ?? []).map(item)
+            let items = onlineFirst((try? await store.watchlist(scope: scope)) ?? [], isOffline: \.isOffline).map(item)
             return Built(rows: [TVRow(id: "wl", title: nil, style: .grid, items: items)])
 
         case .tab(.favorites):
-            let items = ((try? await store.favorites(scope: scope)) ?? []).map(item)
+            let items = onlineFirst((try? await store.favorites(scope: scope)) ?? [], isOffline: \.isOffline).map(item)
             return Built(rows: [TVRow(id: "fav", title: nil, style: .grid, items: items)])
 
         case .movie(let id):

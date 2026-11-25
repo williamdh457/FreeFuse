@@ -76,8 +76,14 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         didSet {
             if isPlaying != oldValue {
                 syncWindowButtons()
-                if isPlaying { flashControls() }
-                else { controlsVisible = true; hideWork?.cancel() }
+                if isPlaying {
+                    ensureBackgroundActivity()
+                    flashControls()
+                } else {
+                    if !AppLaunchPolicy.isBackgroundTestMode { endBackgroundActivity() }
+                    controlsVisible = true; hideWork?.cancel()
+                }
+                NowPlayingCoordinator.shared.update(from: self, force: true)
             }
         }
     }
@@ -85,12 +91,20 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var volume: Double = 1
     @Published var muted = false
     @Published var rate: Double = 1
+    private var holdSpeed: (id: UUID, epoch: UUID, restoreRate: Double)?
+    private var rateUpdate: Task<Void, Never>?
+    private var memoryProfileID = ProfilePreferences.currentID
+    private let displayRefreshMatcher = DisplayRefreshRateMatcher()
+    @Published private(set) var matchedDisplayRefreshHz: Double?
+    @Published private(set) var wirelessAudioCompensation: Double = 0
     @Published var chapters: [Chapter] = []
     @Published var audioOptions: [TrackOption] = []
     @Published var subtitleOptions: [TrackOption] = []
     @Published var selectedAudio: Int?
     @Published var selectedSubtitle: SubtitleSource?
     @Published var selectedSecondarySubtitle: SubtitleSource?
+    @Published private(set) var primarySubtitleEncoding: SubtitleTextEncoding = .auto
+    @Published private(set) var secondarySubtitleEncoding: SubtitleTextEncoding = .auto
     @Published var subtitlesVisible = true
     @Published var danmakuPath: String?
     @Published var danmakuVisible = true
@@ -107,10 +121,17 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var userRotation: Int = 0
     @Published var flipHorizontal = false
     @Published var flipVertical = false
+    @Published var cropInsets: VideoCropInsets = .zero
+    @Published var stereo3DMode: Stereo3DMode = .automatic
     @Published var videoEqualizer = VideoEqualizer()
     @Published var audioEqualizer = AudioEqualizer()
     @Published var preserveAudioPitch = true
     @Published var postProcess = PostProcessSettings()
+    @Published private(set) var colorLUTError: String?
+    @Published private(set) var colorLUTImporting = false
+    @Published private(set) var displayProfileError: String?
+    @Published private(set) var displayProfileImporting = false
+    @Published private(set) var postProcessError: String?
     @Published var customShaderError: String?
     @Published var discMenu: DiscMenuController?
     @Published var isInDiscMenu = false
@@ -145,6 +166,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var aspect: AspectOverride = .auto
     @Published var zoom: Double = 1
     @Published var verticalShift: Double = 0
+    @Published var horizontalShift: Double = 0
     @Published var upscale: UpscaleMode = .auto
     @Published var ambient: AmbientMode = .off
     @Published var deinterlace: DeinterlaceMode = .bwdif
@@ -162,6 +184,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private var fileNameToken = 0
     // Online subtitles / subtitle sync (PlayerController+Subtitles.swift)
     @Published var onlineSubtitles: [OnlineSubtitle] = []
+    @Published var providerSubtitles: [ProviderSubtitle] = []
+    @Published var selectedProviderSubtitleID: String?
     @Published var onlineStatus: String?
     @Published var onlineBusy = false
     @Published var syncStatus: String?
@@ -195,6 +219,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         return nil
     }
     private(set) var preview: PreviewGenerator?
+    private(set) var serverTimelinePreview: ServerTimelinePreview?
     private var blackouts: [NSWindow] = []
     private var opening = false
     private var dismissedUpNext = false
@@ -217,12 +242,43 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    @Published var audioOutputDevices: [AudioOutputDeviceInfo] = []
+    @Published var selectedAudioDeviceUID: String?
+    @Published var videoHiFiStatus: HiFiOutputStatus?
+    @Published var spatialAudioCapabilities = SpatialAudioDeviceCapabilities.current()
+    let audioHardwareControl = CoreAudioHardwareControl()
+    private(set) var coverArtwork: CGImage?
+    private var coverArtworkKey: String?
+    private var isWindowClosed = false
+
     let sessionID = UUID()
     private(set) var playbackEpoch = UUID()
     /// Subtitle files next to the current file (quick-open windows), listed in the subtitle menu.
     private var sidecars: [URL] = []
     /// Window fully hidden (other window on top, minimised, other Space): the view stops drawing.
     private var presentationSuspended = false
+    private var lastObservedOcclusionHidden: Bool?
+    private var backgroundActivity: NSObjectProtocol?
+
+    private func ensureBackgroundActivity() {
+        guard backgroundActivity == nil else { return }
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "FreeFuse playback & background verification"
+        )
+    }
+
+    private func endBackgroundActivity() {
+        guard let activity = backgroundActivity else { return }
+        backgroundActivity = nil
+        ProcessInfo.processInfo.endActivity(activity)
+    }
+
+    deinit {
+        if let activity = backgroundActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+        }
+    }
 
     init(host: PlayerHost) {
         self.host = host
@@ -230,10 +286,13 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         self.audioEqualizer = host.prefs.audioEqualizer
         self.preserveAudioPitch = host.prefs.preserveAudioPitch
         self.postProcess = host.prefs.postProcessSettings
+        self.stereo3DMode = Stereo3DMode(rawValue: host.prefs.stereo3DMode) ?? .automatic
+        self.selectedAudioDeviceUID = host.prefs.audioOutputDeviceUID
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
+        bindAudioHardwareCallbacks()
         PluginManager.shared.registerSession(sessionID: sessionID, playbackEpoch: playbackEpoch, player: self)
         PluginManager.shared.activePlayer = self
         airPlay.owner = self
@@ -257,8 +316,19 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         videoView.onPostProcessActiveChange = { [weak self] _ in
             self?.syncPostProcessActive()
         }
+        videoView.onPostProcessErrorChange = { [weak self] err in
+            self?.postProcessError = err
+        }
         videoView.onCustomShaderStateChange = { [weak self] err in
             self?.customShaderError = err
+        }
+        videoView.onColorLUTStateChange = { [weak self] active, error in
+            self?.colorLUTError = error
+            self?.syncSDRColorComposition()
+        }
+        videoView.onDisplayProfileStateChange = { [weak self] error in
+            self?.displayProfileError = error
+            self?.syncSDRColorComposition()
         }
         interactionView.player = self
         interactionView.autoresizingMask = [.width, .height]
@@ -270,6 +340,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         window.contentView = container
         layoutChrome()
         applyPreferences(host.prefs)
+        MetalContext.shared.prewarm()
         #if DEBUG
         // Chrome regression marker: titlebar transparency and whether the content really covers it.
         LaunchMetrics.mark("player-window", detail: "transparent=\(window.titlebarAppearsTransparent) fullSize=\(window.styleMask.contains(.fullSizeContentView)) content=\(Int(container.frame.height))x\(Int(window.frame.height)) appearance=\(window.effectiveAppearance.name.rawValue)")
@@ -281,6 +352,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.tick() }
+        }
+        if AppLaunchPolicy.isBackgroundTestMode {
+            ensureBackgroundActivity()
         }
     }
 
@@ -302,35 +376,51 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     /// `history` (oldest first) seeds "previous" — e.g. the files before this one in its folder.
     func open(_ item: QueueItem, start: Double?, queue newQueue: [QueueItem], history newHistory: [QueueItem]? = nil) {
+        isWindowClosed = false
         if let newHistory { history = newHistory } else if let current { history.append(current) }
         queue = newQueue
         load(item, start: start)
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NowPlayingCoordinator.shared.activate(self)
+        AppLaunchPolicy.presentWindow(window)
     }
 
     private func load(_ item: QueueItem, start: Double?) {
+        let owner = ProfilePreferences.currentID
+        memoryProfileID = owner
         openToken += 1
         let token = openToken
         let capturedEpoch = UUID()
         playbackEpoch = capturedEpoch
+        holdSpeed = nil
+        rateUpdate?.cancel()
+        rate = 1
         PluginManager.shared.updatePlaybackEpoch(sessionID: sessionID, playbackEpoch: capturedEpoch)
         isUsingSystemVideoLayer = false
         current = item
-        opening = true; isBuffering = true; errorMessage = nil; alternatives = []
+        coverArtwork = nil
+        coverArtworkKey = nil
+        opening = true; isBuffering = true; errorMessage = nil; postProcessError = nil; customShaderError = nil; alternatives = []
         upNextTitle = nil; upNextCountdown = nil; dismissedUpNext = false; skipPolicy = SegmentSkipPolicy(); skipCandidates = []; skipSegment = nil
         chapters = []; audioOptions = []; subtitleOptions = []; mediaInfo = nil
+        updateDisplayRefreshRate()
         aspect = .auto; videoView.aspect = .auto
         gravity = .fit; videoView.gravity = .fit
         zoom = 1; videoView.zoom = 1
         verticalShift = 0; videoView.verticalShift = 0
-        userRotation = 0; flipHorizontal = false; flipVertical = false; videoEqualizer = VideoEqualizer()
+        horizontalShift = 0; videoView.horizontalShift = 0
+        userRotation = 0; flipHorizontal = false; flipVertical = false
+        cropInsets = .zero
+        stereo3DMode = Stereo3DMode(rawValue: prefs.stereo3DMode) ?? .automatic
+        postProcess = prefs.postProcessSettings
+        videoEqualizer = VideoEqualizer()
         loopA = nil; loopB = nil; bookmarks = []
-        selectedSecondarySubtitle = nil; danmakuPath = nil; danmakuVisible = true; availableSidecarDanmaku = nil
+        selectedSubtitle = nil; selectedSecondarySubtitle = nil
+        danmakuPath = nil; danmakuVisible = true; availableSidecarDanmaku = nil
+        primarySubtitleEncoding = .auto; secondarySubtitleEncoding = .auto
         discMenu = nil; isInDiscMenu = false
         syncToken?.cancel(); syncTask?.cancel(); syncBusy = false; syncStatus = nil; toast = nil
-        onlineSubtitles = []; onlineStatus = nil; onlineBusy = false; externalSubtitlePath = nil; subtitleDelay = 0; audioDelay = 0
+        onlineSubtitles = []; providerSubtitles = []; selectedProviderSubtitleID = nil
+        onlineStatus = nil; onlineBusy = false; externalSubtitlePath = nil; subtitleDelay = 0; audioDelay = 0
         currentSeriesID = nil; closeAfterExitFullScreen = false
         hasPrevious = !history.isEmpty; hasNext = !queue.isEmpty
         refreshPlaylistItems()
@@ -340,7 +430,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         pip?.abandon()
         let old = session; session = nil
         videoView.engine = nil; videoView.onFrame = nil; videoView.overlays = []
-        pip = nil; preview = nil
+        pip = nil; preview = nil; serverTimelinePreview = nil
         sidecars = host.sidecarSubtitles(for: item)
         Task {
             if let old {
@@ -351,16 +441,35 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             await describe(item)
             guard token == self.openToken && capturedEpoch == self.playbackEpoch else { return }
             do {
-                let s = try await self.makeSession(item, start: start)
+                let s = try await self.makeSession(item, start: start, profileID: owner)
                 guard token == self.openToken && capturedEpoch == self.playbackEpoch else { try? await s.close(); return }
                 self.session = s
                 self.configureEngine(s.engine)
                 self.videoView.engine = s.engine
-                self.videoView.onFrame = { [weak view = self.videoView] _ in
-                    LaunchMetrics.mark("first-frame"); view?.onFrame = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        let st = s.engine.stats
-                        LaunchMetrics.mark("decoder", detail: "video=\(st.videoDecoder) hw=\(st.hardwareDecoding) render=\(st.renderPath) route=\(st.videoRouteReason) fallback=\(st.fallbackReason ?? "-") audio=\(st.audioInfo) audioRoute=\(st.audioRouteReason) subtitle=\(st.subtitleInfo) subSource=\(String(describing: s.engine.subtitleSource))")
+                self.videoView.onFrame = { [weak win = self.window, weak view = self.videoView] _ in
+                    let diag = view?.diagnostics
+                    let vis = win?.isVisible ?? diag?.windowIsVisible ?? false
+                    let occ = win?.occlusionState.rawValue ?? diag?.windowOcclusionStateRaw ?? 0
+                    LaunchMetrics.mark(
+                        "first-frame",
+                        detail: String(
+                            format: "visible=%@ occlusion=0x%lx headroom=%.2f potential=%.2f ref=%.2f edr=%@",
+                            "\(vis)", occ, diag?.currentHeadroom ?? 1.0, diag?.potentialHeadroom ?? 1.0,
+                            diag?.referenceHeadroom ?? 0.0, "\(diag?.metalSurfaceRequestsEDR ?? false)"
+                        )
+                    )
+                    view?.onFrame = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak win, weak view] in
+                        let diag2 = view?.diagnostics
+                        let dVis = win?.isVisible ?? diag2?.windowIsVisible ?? false
+                        let dOcc = win?.occlusionState.rawValue ?? diag2?.windowOcclusionStateRaw ?? 0
+                        Task.detached(priority: .utility) {
+                            let st = s.engine.stats
+                            LaunchMetrics.mark(
+                                "decoder",
+                                detail: "video=\(st.videoDecoder) hw=\(st.hardwareDecoding) render=\(st.renderPath) route=\(st.videoRouteReason) fallback=\(st.fallbackReason ?? "-") visible=\(dVis) occlusion=0x\(String(dOcc, radix: 16)) headroom=\(String(format: "%.2f", diag2?.currentHeadroom ?? 1.0)) potential=\(String(format: "%.2f", diag2?.potentialHeadroom ?? 1.0)) ref=\(String(format: "%.2f", diag2?.referenceHeadroom ?? 0.0)) edr=\(diag2?.metalSurfaceRequestsEDR ?? false) audio=\(st.audioInfo) audioRoute=\(st.audioRouteReason) subtitle=\(st.subtitleInfo) subSource=\(String(describing: s.engine.subtitleSource))"
+                            )
+                        }
                     }
                 }
                 if let backendSession = s as? BackendPlaybackSession {
@@ -368,8 +477,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                 }
                 try await s.start(headless: false, muted: false)
                 guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { try? await s.close(); return }
+                self.mediaInfo = s.engine.info
+                let initial = !self.hasSizedForVideo
+                self.hasSizedForVideo = true
+                self.updateWindowAspect(resizeToFit: true, isInitialOpen: initial)
                 self.refreshOverlays()
-                if self.presentationSuspended { await self.applyPresentationSuspended() }
+                if self.presentationSuspended && !AppLaunchPolicy.isBackgroundTestMode { await self.applyPresentationSuspended() }
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
                 if self.prefs.defaultSpeed != 1 {
                     guard token == self.openToken && capturedEpoch == self.playbackEpoch && self.session === s else { try? await s.close(); return }
@@ -396,7 +509,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     /// Re-checks the failed copy's source (grays it out if it is gone) and lists playable copies elsewhere.
     private func offerAlternatives(after item: QueueItem, error: Error) async {
-        guard case .library(let ref, let fileID) = item, let model else { return }
+        guard case .library(let ref, let fileID, _) = item, let model else { return }
         let backend = model.backend, token = openToken, prefer = model.resolvedScope.preferredSourceIDs
         var failed = fileID
         if failed == nil { failed = (try? await backend.playableVersion(of: ref, prefer: prefer))?.file.id }
@@ -407,12 +520,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func playAlternative(_ version: MediaVersion) {
-        guard case .library(let ref, _) = current else { return }
-        load(.library(ref, fileID: version.file.id), start: nil)
+        guard case .library(let ref, _, _) = current else { return }
+        load(.library(ref, fileID: version.file.id, preferredSourceID: version.file.sourceID), start: nil)
     }
 
-    private func makeSession(_ item: QueueItem, start: Double?) async throws -> any PlaybackDriver {
-        try await host.makeSession(item, start: start, options: serverOptions(start: start))
+    private func makeSession(_ item: QueueItem, start: Double?, profileID: Int64) async throws -> any PlaybackDriver {
+        try await host.makeSession(item, start: start, options: serverOptions(start: start), profileID: profileID)
     }
 
     private func serverOptions(start: Double?) -> ServerPlaybackOptions {
@@ -430,44 +543,126 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private func describe(_ item: QueueItem) async {
         var badge: EpisodeBadge?
         var file: String?
-        switch item {
-        case .library(.movie(let id), let fileID):
-            let d = try? await model?.store.movieDetail(id: id)
-            title = d?.movie.title ?? ""; subtitle = d?.movie.year.map(String.init) ?? ""
-            file = await playingFileName(.movie(id), fileID: fileID)
-        case .library(.episode(let id), let fileID):
-            let e = try? await model?.store.database.reader.read { db -> (Episode, Series, Int)? in
-                guard let e = try Episode.fetchOne(db, key: id), let s = try Series.fetchOne(db, key: e.seriesID) else { return nil }
-                // Season length for "7 / 10"; a plain COUNT on the local index, no server round trip.
-                let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM episode WHERE seriesID = ? AND seasonNumber = ?",
-                                             arguments: [e.seriesID, Int64(e.seasonNumber)]) ?? 0
-                return (e, s, total)
+        let libraryTarget: (MediaItemRef, Int64?, String?)? = switch item {
+        case .library(let ref, let fileID, _): (ref, fileID, nil)
+        case .download(let d):
+            if let ref = d.libraryRef {
+                switch ref {
+                case .movie(let id): (.movie(id), d.sourceFileID, d.fileName)
+                case .episode(let id): (.episode(id), d.sourceFileID, d.fileName)
+                }
+            } else {
+                nil
             }
-            title = e?.1.title ?? ""; subtitle = e.map { "\($0.0.code) · \($0.0.title ?? "")" } ?? ""
-            currentSeriesID = e?.1.id
-            // Only show "7 / 10" when the season really has that many episodes here; a partial season
-            // (2 sample files of season 4) would otherwise read "7 / 2".
-            if let e { badge = EpisodeBadge(code: e.0.code, season: e.0.seasonNumber, episode: e.0.episodeNumber,
-                                            total: e.2 >= e.0.episodeNumber ? e.2 : nil) }
-            file = await playingFileName(.episode(id), fileID: fileID)
-        case .library(.series, _): title = ""; subtitle = ""
-        case .server(_, let si):
-            title = si.seriesTitle ?? si.title
-            subtitle = si.kind == .episode ? String(format: "S%02dE%02d · %@", si.seasonNumber ?? 0, si.episodeNumber ?? 0, si.title) : (si.year.map(String.init) ?? "")
-            if si.kind == .episode, let season = si.seasonNumber, let episode = si.episodeNumber {
-                // Servers rarely report a season length per item; show the code alone rather than fetch a list.
-                badge = EpisodeBadge(code: String(format: "S%02dE%02d", season, episode), season: season, episode: episode, total: nil)
+        default: nil
+        }
+        if let (ref, fileID, fallbackName) = libraryTarget {
+            switch ref {
+            case .movie(let id):
+                let d = try? await model?.store.movieDetail(id: id)
+                title = d?.movie.title ?? (fallbackName ?? "")
+                subtitle = d?.movie.year.map(String.init) ?? (fallbackName != nil ? "离线下载" : "")
+                file = await playingFileName(.movie(id), fileID: fileID) ?? fallbackName
+            case .episode(let id):
+                let e = try? await model?.store.database.reader.read { db -> (Episode, Series, Int)? in
+                    guard let e = try Episode.fetchOne(db, key: id), let s = try Series.fetchOne(db, key: e.seriesID) else { return nil }
+                    // Season length for "7 / 10"; a plain COUNT on the local index, no server round trip.
+                    let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM episode WHERE seriesID = ? AND seasonNumber = ?",
+                                                 arguments: [e.seriesID, Int64(e.seasonNumber)]) ?? 0
+                    return (e, s, total)
+                }
+                title = e?.1.title ?? (fallbackName ?? "")
+                subtitle = e.map { "\($0.0.code) · \($0.0.title ?? "")" } ?? (fallbackName != nil ? "离线下载" : "")
+                currentSeriesID = e?.1.id
+                // Only show "7 / 10" when the season really has that many episodes here; a partial season
+                // (2 sample files of season 4) would otherwise read "7 / 2".
+                if let e { badge = EpisodeBadge(code: e.0.code, season: e.0.seasonNumber, episode: e.0.episodeNumber,
+                                                total: e.2 >= e.0.episodeNumber ? e.2 : nil) }
+                file = await playingFileName(.episode(id), fileID: fileID) ?? fallbackName
+            case .series:
+                title = fallbackName ?? ""; subtitle = ""
+                file = fallbackName
             }
-            file = si.versions.first?.name ?? si.title
-        case .entry(_, let e): title = e.name; subtitle = ""; file = e.name
-        case .url(let u):
-            title = u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent; subtitle = ""
-            file = title
+        } else {
+            switch item {
+            case .server(_, let si):
+                title = si.seriesTitle ?? si.title
+                subtitle = si.kind == .episode ? String(format: "S%02dE%02d · %@", si.seasonNumber ?? 0, si.episodeNumber ?? 0, si.title) : (si.year.map(String.init) ?? "")
+                if si.kind == .episode, let season = si.seasonNumber, let episode = si.episodeNumber {
+                    // Servers rarely report a season length per item; show the code alone rather than fetch a list.
+                    badge = EpisodeBadge(code: String(format: "S%02dE%02d", season, episode), season: season, episode: episode, total: nil)
+                }
+                file = si.versions.first?.name ?? si.title
+            case .entry(_, let e): title = e.name; subtitle = ""; file = e.name
+            case .plugin(_, let e): title = e.name; subtitle = ""; file = e.name
+            case .url(let u, _):
+                title = u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent; subtitle = ""
+                file = title
+            case .download(let d):
+                title = d.fileName; subtitle = "离线下载"; file = d.fileName
+            case .library:
+                break
+            }
         }
         episodeBadge = badge
         setFileName(file)
         window.title = subtitle.isEmpty ? title : "\(title) — \(subtitle)"
         refreshPlaylistItems()
+        NowPlayingCoordinator.shared.update(from: self, force: true)
+        loadNowPlayingArtwork(for: item)
+    }
+
+    private func loadNowPlayingArtwork(for item: QueueItem) {
+        // Strict QuickPlayback cold-start isolation: never touch ArtworkLoader.shared (which accesses AppModel.shared) when model == nil.
+        guard let model else { return }
+        let capturedToken = openToken
+        let capturedEpoch = playbackEpoch
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var sources: [ArtworkSource] = []
+            let resolvedArtworkRef: MediaItemRef? = switch item {
+            case .library(let ref, _, _): ref
+            case .download(let d):
+                switch d.libraryRef {
+                case .movie(let id): .movie(id)
+                case .episode(let id): .episode(id)
+                case nil: nil
+                }
+            default: nil
+            }
+            if let ref = resolvedArtworkRef {
+                switch ref {
+                case .movie(let id):
+                    if let d = try? await model.store.movieDetail(id: id) {
+                        sources = [d.movie.posterSource, d.movie.backdropSource]
+                    }
+                case .episode(let id):
+                    let pair = try? await model.store.database.reader.read { db -> (Episode, Series)? in
+                        guard let e = try Episode.fetchOne(db, key: id),
+                              let s = try Series.fetchOne(db, key: e.seriesID) else { return nil }
+                        return (e, s)
+                    }
+                    if let pair {
+                        sources = [pair.1.posterSource, pair.0.stillSource, pair.1.backdropSource]
+                    }
+                case .series:
+                    break
+                }
+            } else if case .server(let connectionID, let si) = item,
+                      let url = si.posterURL ?? si.backdropURL {
+                sources = [.server(url, connectionID: connectionID)]
+            }
+            guard !sources.isEmpty,
+                  let image = await ArtworkLoader.shared.image(for: sources, maxPixel: 512),
+                  let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  self.openToken == capturedToken,
+                  self.playbackEpoch == capturedEpoch else {
+                return
+            }
+            self.coverArtwork = cgImage
+            self.coverArtworkKey = sources.map(\.key).joined(separator: "|")
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+        }
     }
 
     /// File name of the copy actually playing (never a token URL), for the short-lived line in the plate.
@@ -519,39 +714,65 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private var needsMetalPostProcessing: Bool {
-        upscale == .on || ambient != .off || postProcess.isActive
+        upscale == .on || ambient != .off || postProcess.hasGeneralPasses || videoView.autoCrop || horizontalShift != 0
     }
 
     private func syncPostProcessActive(to targetEngine: PlayerEngine? = nil) {
+        if !postProcess.hasGeneralPasses { postProcessError = nil }
         (targetEngine ?? engine)?.setPostProcessActive(needsMetalPostProcessing)
     }
 
     private func configureEngine(_ e: PlayerEngine) {
+        videoView.autoCrop = prefs.autoCropVideo
+        e.initialDeinterlaceMode = deinterlace
+        var audioLangs = prefs.preferredAudioLanguages
+        if let item = current,
+           let rememberedLang = PlaybackMemory.shared.trackMemory(forKey: PlaybackMemory.shared.trackScopeKey(for: item, seriesID: currentSeriesID, profileID: memoryProfileID))?.audio?.language,
+           !rememberedLang.isEmpty {
+            audioLangs.removeAll { $0.caseInsensitiveCompare(rememberedLang) == .orderedSame }
+            audioLangs.insert(rememberedLang, at: 0)
+        }
+        e.defaultPreferredAudioLanguages = audioLangs
         var rs = prefs.renderSettings
         rs.userRotation = userRotation
         rs.flipHorizontal = flipHorizontal
         rs.flipVertical = flipVertical
+        rs.cropInsets = cropInsets
+        rs.stereo3DMode = stereo3DMode
         rs.equalizer = videoEqualizer
         e.renderSettings = rs
-        e.audioPassthrough = prefs.audioPassthrough && prefs.dolbyAtmos
+        e.audioPassthrough = prefs.audioPassthrough
+        e.setDolbyAtmosEnabled(prefs.dolbyAtmos)
+        e.setHDMITrueHDPassthrough(prefs.hdmiTrueHDPassthrough && !prefs.videoHifiAutoSampleRate)
+        e.setVolume(Float(muted ? 0 : volume))
         e.setPreserveAudioPitch(prefs.preserveAudioPitch)
         e.setAudioOutputMode(AudioOutputMode(rawValue: prefs.audioOutputMode) ?? .automatic)
+        e.setSpatialAudioMode(SpatialAudioMode(rawValue: prefs.spatialAudioMode) ?? .automatic)
+        e.onAudioDeviceFallback = { [weak self] missingUID, fallbackName in
+            Task { @MainActor [weak self] in
+                self?.handleAudioDeviceFallback(missingUID: missingUID, fallbackName: fallbackName)
+            }
+        }
+        e.setAudioOutputDeviceUID(prefs.audioOutputDeviceUID)
         var a = e.audioFilters.settings
         a.lfeMixLevel = prefs.lfeInDownmix ? 0.7071 : 0
-        a.normalize = prefs.downmixVolume == "normalized"
+        a.normalizeDownmix = prefs.downmixVolume == "normalized"
+        a.normalize = prefs.loudnessNormalize
+        a.replayGainMode = ReplayGainMode(rawValue: prefs.replayGainMode) ?? .off
         a.nightMode = prefs.nightMode
+        a.headphoneSurround = HeadphoneSurroundMode(rawValue: prefs.headphoneSurround) ?? .off
+        a.channelMixMode = AudioChannelMixMode(rawValue: prefs.channelMixMode) ?? .normal
         a.equalizer = prefs.audioEqualizer
         e.setAudioProcessing(a)
-        e.subtitles.style = prefs.subtitleStyle
+        applySubtitleStyles(to: e, preferences: prefs)
         e.subtitles.visible = subtitlesVisible
-        var secStyle = prefs.subtitleStyle
-        secStyle.topAligned = true
-        e.secondarySubtitles.style = secStyle
         e.secondarySubtitles.visible = subtitlesVisible
         e.danmakuSettings = prefs.danmakuSettings
         e.danmakuOverlay.visible = danmakuVisible
+        e.setClosedCaptions(prefs.closedCaptionSelection)
         videoView.postProcess = postProcess
         syncPostProcessActive(to: e)
+        syncSDRColorComposition(to: e)
     }
 
     private func afterStart(_ s: any PlaybackDriver, expectedToken: Int, expectedEpoch: UUID) async {
@@ -559,8 +780,11 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         let capturedEpoch = expectedEpoch
         let capturedToken = expectedToken
         let e = s.engine
-        e.videoDecoder?.deinterlaceMode = deinterlace
+        if e.videoDecoder?.deinterlaceMode != deinterlace {
+            e.videoDecoder?.deinterlaceMode = deinterlace
+        }
         mediaInfo = e.info
+        updateDisplayRefreshRate()
         chapters = e.info?.chapters ?? []
         discMenu = e.discMenu
         syncDiscOverlayTransform()
@@ -568,35 +792,51 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         isUsingSystemVideoLayer = (e.systemVideo != nil)
         PluginManager.shared.registerSession(sessionID: sessionID, playbackEpoch: capturedEpoch, player: self)
         PluginManager.shared.activePlayer = self
-        let serverSegments = await s.mediaSegments()
+        async let serverSegmentsTask = s.mediaSegments()
+        async let snapshotTask = s.playbackSnapshot()
+        async let openRequestTask = s.currentPlayable.openRequest()
+        async let serverPreviewTask = s.makeTimelinePreview()
+        let (serverSegments, snapshot, req, serverPreview) = await (
+            serverSegmentsTask, snapshotTask, openRequestTask, serverPreviewTask
+        )
         guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
         skipCandidates = SkipCandidate.build(server: serverSegments, chapters: chapters)
-        let method = await s.playbackSnapshot().playMethod
-        guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
-        playMethod = method
+        playMethod = snapshot.playMethod
         // Preview thumbnails from an independent demuxer (Infuse FCLivePreviewGenerator).
-        let req = await s.currentPlayable.openRequest()
-        guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
+        serverTimelinePreview = serverPreview
         preview = PreviewGenerator(url: req.url, options: req.options)
         buildTrackLists()
         restoreViewMemory()
+        refreshWirelessAudioCompensation()
         if let item = current {
-            bookmarks = PlaybackMemory.shared.bookmarks(forKey: PlaybackMemory.shared.itemKey(for: item))
-            if case .url(let u) = item, u.isFileURL {
+            bookmarks = PlaybackMemory.shared.bookmarks(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID))
+            if case .url(let u, _) = item, u.isFileURL {
                 let xml = u.deletingPathExtension().appendingPathExtension("xml")
-                if FileManager.default.fileExists(atPath: xml.path) { availableSidecarDanmaku = xml }
+                Task.detached(priority: .utility) { [weak self] in
+                    guard FileManager.default.fileExists(atPath: xml.path) else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.playbackEpoch == capturedEpoch, self.openToken == capturedToken else { return }
+                        self.availableSidecarDanmaku = xml
+                    }
+                }
             }
         }
         autoSelectTracks()
-        PluginManager.shared.emit("fileLoaded", payload: ["title": title, "duration": e.duration], player: self, expectedEpoch: capturedEpoch)
+        let loadedTitle = title
+        let loadedDuration = e.duration
+        Task { @MainActor [weak self] in
+            guard let self, self.playbackEpoch == capturedEpoch, self.openToken == capturedToken else { return }
+            PluginManager.shared.emit("fileLoaded", payload: ["title": loadedTitle, "duration": loadedDuration], player: self, expectedEpoch: capturedEpoch)
+        }
         if MacPiPVideoController.isSupported { pip = MacPiPVideoController(owner: self) }
         updateSkipButton()
         hasPrevious = !history.isEmpty; hasNext = !queue.isEmpty
         if case .external(let path)? = e.subtitleSource { externalSubtitlePath = path }
+        refreshAudioDevices()
+        applyVideoHiFiIfNeeded()
+        NowPlayingCoordinator.shared.activate(self)
+        NowPlayingCoordinator.shared.update(from: self, force: true)
         autoFetchSubtitlesIfNeeded()
-        let initial = !hasSizedForVideo
-        hasSizedForVideo = true
-        updateWindowAspect(resizeToFit: true, isInitialOpen: initial)
     }
 
     private func buildTrackLists() {
@@ -628,7 +868,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private func autoSelectTracks() {
         guard let e = engine, let info = e.info else { return }
         let prefs = self.prefs
-        let trackMem = current.flatMap { PlaybackMemory.shared.trackMemory(forKey: PlaybackMemory.shared.trackScopeKey(for: $0, seriesID: currentSeriesID)) }
+        let trackMem = current.flatMap { PlaybackMemory.shared.trackMemory(forKey: PlaybackMemory.shared.trackScopeKey(for: $0, seriesID: currentSeriesID, profileID: memoryProfileID)) }
 
         if let rememberedAudio = trackMem?.audio,
            let matched = PlaybackMemory.shared.matchAudio(rememberedAudio, in: info.audioStreams) {
@@ -683,7 +923,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func restoreViewMemory() {
         guard let item = current,
-              let vm = PlaybackMemory.shared.viewMemory(forKey: PlaybackMemory.shared.itemKey(for: item)) else { return }
+              let vm = PlaybackMemory.shared.viewMemory(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) else { return }
         applyingMemory = true
         defer { applyingMemory = false }
         if let aRaw = vm.aspect, let a = AspectOverride(rawValue: aRaw) {
@@ -700,16 +940,24 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             let clamped = min(1.0, max(-1.0, vs))
             verticalShift = clamped; videoView.verticalShift = clamped
         }
+        if let hs = vm.horizontalShift {
+            horizontalShift = min(1, max(-1, hs)); videoView.horizontalShift = horizontalShift
+            syncPostProcessActive()
+        }
         if let sd = vm.subtitleDelay {
             subtitleDelay = sd; engine?.subtitles.delay = sd
         }
         if let ad = vm.audioDelay {
-            audioDelay = ad; engine?.setAudioDelay(ad)
+            audioDelay = ad
         }
         if let rot = vm.userRotation { userRotation = ((rot % 360) + 360) % 360 }
         if let fh = vm.flipHorizontal { flipHorizontal = fh }
         if let fv = vm.flipVertical { flipVertical = fv }
-        if userRotation != 0 || flipHorizontal || flipVertical { syncRenderSettings() }
+        if let crop = vm.cropInsets { cropInsets = crop.normalized }
+        if let s3dRaw = vm.stereo3DMode, let s3d = Stereo3DMode(rawValue: s3dRaw) { stereo3DMode = s3d }
+        if userRotation != 0 || flipHorizontal || flipVertical || !cropInsets.isZero || stereo3DMode != (Stereo3DMode(rawValue: prefs.stereo3DMode) ?? .automatic) {
+            syncRenderSettings()
+        }
     }
 
     /// Forced flags often live only in the track title ("English forced PGS").
@@ -750,20 +998,31 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                 try? await s.updateExternalPlayback(id: id, position: p, duration: duration, paused: output.isPaused)
                 guard capturedEpoch == playbackEpoch && capturedToken == openToken && session === s else { return }
             }
-            updateSkipButton(); return
+            updateSkipButton()
+            NowPlayingCoordinator.shared.update(from: self, force: false)
+            return
         }
         position = snap.position; duration = snap.duration
         let st = e.state
         isPlaying = st == .playing
         isBuffering = st == .buffering || st == .opening
         if case .failed(let msg) = st { errorMessage = "播放失败：\(msg)" }
-        if showHUD { stats = e.stats }
         tickCount &+= 1
-        if tickCount % 25 == 0 {
-            let snapshot = e.stats
-            if let reason = snapshot.fallbackReason { LaunchMetrics.mark("decoder-fallback", detail: reason) }
-            if let audio = snapshot.audioOutput, let data = try? JSONEncoder().encode(audio), let json = String(data: data, encoding: .utf8) {
-                LaunchMetrics.mark("audio-output", once: false, detail: json)
+        let needMetrics = (tickCount % 25 == 0)
+        if showHUD || needMetrics {
+            Task.detached(priority: .utility) { [weak self, weak e] in
+                guard let e else { return }
+                let st = e.stats
+                if needMetrics {
+                    if let reason = st.fallbackReason { LaunchMetrics.mark("decoder-fallback", detail: reason) }
+                    if let audio = st.audioOutput, let data = try? JSONEncoder().encode(audio), let json = String(data: data, encoding: .utf8) {
+                        LaunchMetrics.mark("audio-output", once: false, detail: json)
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, self.playbackEpoch == capturedEpoch, self.openToken == capturedToken else { return }
+                    if self.showHUD { self.stats = st }
+                }
             }
         }
         updateSkipButton()
@@ -777,6 +1036,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             PluginManager.shared.emit("timeUpdate", payload: ["position": position, "duration": duration], player: self, expectedEpoch: capturedEpoch)
         }
         pip?.invalidatePlaybackState()
+        NowPlayingCoordinator.shared.update(from: self, force: false)
     }
 
     private func updateSkipButton() {
@@ -830,13 +1090,15 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func queueTitle(_ q: QueueItem) async -> String {
         switch q {
-        case .library(.episode(let id), _):
+        case .library(.episode(let id), _, _):
             let e = try? await model?.store.database.reader.read { try Episode.fetchOne($0, key: id) }
             return e.map { "\($0.code) · \($0.title ?? "")" } ?? "下一集"
-        case .library(.movie(let id), _): return (try? await model?.store.movieDetail(id: id))?.movie.title ?? "下一部"
+        case .library(.movie(let id), _, _): return (try? await model?.store.movieDetail(id: id))?.movie.title ?? "下一部"
         case .server(_, let si): return si.title
         case .entry(_, let e): return e.name
-        case .url(let u): return u.lastPathComponent
+        case .plugin(_, let e): return e.name
+        case .url(let u, _): return u.lastPathComponent
+        case .download(let d): return d.fileName
         default: return "下一个"
         }
     }
@@ -866,8 +1128,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             return
         }
         if prefs.continuousPlay, !queue.isEmpty { next(); return }
-        if case .library(.episode(let id), _)? = current, prefs.continuousPlay, prefs.autoSelectNext, let model {
-            let following = await model.followingEpisodes(after: id)
+        if case .library(.episode(let id), _, let preferredSourceID)? = current, prefs.continuousPlay, prefs.autoSelectNext, let model {
+            let following = await model.followingEpisodes(after: id, preferredSourceID: preferredSourceID)
             guard capturedToken == openToken && capturedEpoch == playbackEpoch else { return }
             if !following.isEmpty { queue = following; next(); return }
         }
@@ -888,13 +1150,56 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     // MARK: Controls
 
+    func play() {
+        if let output = externalOutput {
+            if output.isPaused {
+                output.togglePlay()
+                isPlaying = output.isPlaying
+                flashControls()
+            }
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+            return
+        }
+        guard let s = session else { return }
+        guard !s.engine.playbackRequested else {
+            if !isPlaying { isPlaying = true }
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+            return
+        }
+        Task { try? await s.play(); await tick() }
+        PluginManager.shared.emit("play", player: self)
+        flashControls()
+        NowPlayingCoordinator.shared.update(from: self, force: true)
+    }
+
+    func pause() {
+        if let output = externalOutput {
+            if !output.isPaused {
+                output.togglePlay()
+                isPlaying = output.isPlaying
+            }
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+            return
+        }
+        guard let s = session else { return }
+        guard s.engine.playbackRequested else {
+            if isPlaying { isPlaying = false }
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+            return
+        }
+        Task { try? await s.pause(); await tick() }
+        PluginManager.shared.emit("pause", player: self)
+        NowPlayingCoordinator.shared.update(from: self, force: true)
+    }
+
     func togglePlay() {
-        if let output = externalOutput { output.togglePlay(); isPlaying = output.isPlaying; flashControls(); return }
+        if let output = externalOutput { output.togglePlay(); isPlaying = output.isPlaying; flashControls(); NowPlayingCoordinator.shared.update(from: self, force: true); return }
         guard let s = session else { return }
         let willPlay = !s.engine.playbackRequested
         Task { if willPlay { try? await s.play() } else { try? await s.pause() }; await tick() }
         PluginManager.shared.emit(willPlay ? "play" : "pause", player: self)
         flashControls()
+        NowPlayingCoordinator.shared.update(from: self, force: true)
     }
 
     func seek(to t: Double, showOSD: Bool = false) {
@@ -911,6 +1216,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             Task { try? await s.seek(to: target) }
         }
         PluginManager.shared.emit("seek", payload: ["position": target], player: self)
+        NowPlayingCoordinator.shared.update(from: self, force: true)
     }
 
     func skip(_ forward: Bool) {
@@ -965,19 +1271,49 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func setRate(_ r: Double) {
-        rate = min(4, max(0.25, r))
-        externalOutput?.setRate(rate)
-        Task { await session?.setRate(Float(rate)) }
+        holdSpeed = nil
+        applyRate(r)
+    }
+
+    func beginHoldSpeed() -> UUID? {
+        guard let session, session.engine.playbackRequested, externalOutput == nil, !isInDiscMenu else { return nil }
+        let id = UUID()
+        holdSpeed = (id, playbackEpoch, rate)
+        applyRate(prefs.holdPlaybackSpeed == 3 ? 3 : 2)
+        return id
+    }
+
+    func endHoldSpeed(_ id: UUID) {
+        guard let holdSpeed, holdSpeed.id == id else { return }
+        self.holdSpeed = nil
+        guard holdSpeed.epoch == playbackEpoch else { return }
+        applyRate(holdSpeed.restoreRate)
+    }
+
+    private func applyRate(_ requestedRate: Double) {
+        let next = requestedRate.isFinite ? min(4, max(0.25, requestedRate)) : 1
+        rate = next
+        externalOutput?.setRate(next)
+        let previous = rateUpdate
+        let target = session
+        let epoch = playbackEpoch
+        rateUpdate = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let self, let target, self.session === target, self.playbackEpoch == epoch else { return }
+            await target.setRate(Float(next))
+        }
         showOSD(symbol: "gauge.with.needle", text: abs(rate - 1) < 0.01 ? "正常速度 (1×)" : String(format: "速度 %.2g×", rate))
+        NowPlayingCoordinator.shared.update(from: self, force: true)
     }
 
     func selectAudio(_ index: Int?) {
         engine?.selectAudio(index); selectedAudio = index
+        applyVideoHiFiIfNeeded()
         if !applyingMemory, let item = current, let index,
            let streams = engine?.info?.audioStreams,
            let relIdx = streams.firstIndex(where: { $0.index == index }) {
             let s = streams[relIdx]
-            let key = PlaybackMemory.shared.trackScopeKey(for: item, seriesID: currentSeriesID)
+            let key = PlaybackMemory.shared.trackScopeKey(for: item, seriesID: currentSeriesID, profileID: memoryProfileID)
             PlaybackMemory.shared.recordAudio(RememberedAudio(language: s.language, title: s.title, channels: s.channels, relativeIndex: relIdx), forKey: key)
         }
         let name = audioOptions.first { $0.audioIndex == index }?.title ?? "默认"
@@ -985,12 +1321,26 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         PluginManager.shared.emit("trackChanged", payload: ["kind": "audio", "title": name], player: self)
     }
     func selectSubtitle(_ src: SubtitleSource?) {
-        engine?.selectSubtitle(src); selectedSubtitle = src
-        if case .external(let path)? = src { externalSubtitlePath = path }
+        if src != selectedSubtitle {
+            primarySubtitleEncoding = .auto
+            selectedProviderSubtitleID = nil
+        }
+        engine?.selectSubtitle(src)
+        selectedSubtitle = engine?.subtitleSource
+        if selectedSecondarySubtitle != engine?.secondarySubtitleSource {
+            selectedSecondarySubtitle = engine?.secondarySubtitleSource
+            secondarySubtitleEncoding = .auto
+        }
+        if case .external(let path)? = selectedSubtitle { externalSubtitlePath = path }
+        else { externalSubtitlePath = nil }
         if src != nil { subtitlesVisible = true; engine?.subtitles.visible = true }
         refreshOverlays()
+        if let err = engine?.lastSubtitleError, src != nil {
+            showOSD(symbol: "exclamationmark.triangle", text: "字幕加载失败：\(err)")
+            return
+        }
         if !applyingMemory, let item = current {
-            let key = PlaybackMemory.shared.trackScopeKey(for: item, seriesID: currentSeriesID)
+            let key = PlaybackMemory.shared.trackScopeKey(for: item, seriesID: currentSeriesID, profileID: memoryProfileID)
             switch src {
             case nil:
                 PlaybackMemory.shared.recordSubtitle(.off, forKey: key)
@@ -1004,9 +1354,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                 }
             }
         }
-        if let err = engine?.lastSubtitleError, src != nil {
-            showOSD(symbol: "exclamationmark.triangle", text: "字幕加载失败：\(err)")
-        } else if let src {
+        if let src {
             let name = subtitleOptions.first { $0.source == src }?.title ?? "已开启"
             showOSD(symbol: "captions.bubble.fill", text: "字幕：\(name)")
             PluginManager.shared.emit("trackChanged", payload: ["kind": "subtitle", "title": name], player: self)
@@ -1016,12 +1364,18 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
-    /// The subtitle overlay makes the view redraw on every display refresh, so attach it only while subtitles/danmaku show.
     func refreshOverlays() {
         guard let e = engine, !presentationSuspended else { videoView.overlays = []; return }
         var list: [VideoOverlayRenderer] = []
         if e.subtitleSource != nil && subtitlesVisible { list.append(e.subtitles) }
         if e.secondarySubtitleSource != nil && subtitlesVisible { list.append(e.secondarySubtitles) }
+        e.secondarySubtitles.stackAbove = (prefs.secondarySubtitleAtBottom && e.subtitleSource != nil && subtitlesVisible) ? e.subtitles : nil
+        if prefs.closedCaptionSelection != .off && subtitlesVisible {
+            e.closedCaptions.stackAbove = prefs.secondarySubtitleAtBottom && e.secondarySubtitleSource != nil
+                ? e.secondarySubtitles : (e.subtitleSource != nil ? e.subtitles : nil)
+            list.append(e.closedCaptions)
+        }
+        e.danmakuOverlay.avoidDrawingOver = prefs.danmakuSettings.avoidSubtitles ? list.compactMap { $0 as? SubtitleOverlay } : []
         if e.danmakuPath != nil && danmakuVisible { list.append(e.danmakuOverlay) }
         if let dm = e.discMenu { list.append(dm.overlay) }
         videoView.overlays = list
@@ -1049,22 +1403,96 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func setSubtitleDelay(_ d: Double) {
         subtitleDelay = d; engine?.subtitles.delay = d
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.subtitleDelay = d }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.subtitleDelay = d }
         }
         showOSD(symbol: "captions.bubble", text: String(format: "字幕延迟：%+.1f 秒", d))
     }
     func setAudioDelay(_ d: Double) {
-        audioDelay = d; engine?.setAudioDelay(d)
+        audioDelay = d
+        refreshWirelessAudioCompensation()
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.audioDelay = d }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.audioDelay = d }
         }
+    }
+
+    func setCompensateWirelessAudioLatency(_ enabled: Bool) {
+        prefs.compensateWirelessAudioLatency = enabled
+        refreshWirelessAudioCompensation()
+    }
+
+    func refreshWirelessAudioCompensation() {
+        let offset: Double
+        if prefs.compensateWirelessAudioLatency, !AppLaunchPolicy.isBackgroundTestMode, !usesExternalVideoOutput,
+           let device = audioHardwareControl.outputDeviceInfo(forUID: selectedAudioDeviceUID) {
+            offset = device.wirelessSyncCompensation
+        } else {
+            offset = 0
+        }
+        wirelessAudioCompensation = offset
+        engine?.setAudioDelay(audioDelay - offset)
+    }
+
+    func setDisplayRefreshMatching(_ enabled: Bool) {
+        prefs.matchDisplayRefreshRate = enabled
+        updateDisplayRefreshRate()
+    }
+
+    private func updateDisplayRefreshRate() {
+        guard prefs.matchDisplayRefreshRate, isFullScreen, !isWindowClosed,
+              !AppLaunchPolicy.isBackgroundTestMode, !usesExternalVideoOutput,
+              let fps = mediaInfo?.videoStreams.first(where: { !$0.isAttachedPic })?.frameRate,
+              fps.isFinite, fps > 0, let screen = window.screen,
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            displayRefreshMatcher.restore()
+            matchedDisplayRefreshHz = nil
+            videoView.preferredPlaybackCadence = nil
+            return
+        }
+        videoView.preferredPlaybackCadence = fps
+        matchedDisplayRefreshHz = displayRefreshMatcher.match(display: id.uint32Value, contentFPS: fps)
     }
     func setSubtitleStyle(_ style: SubtitleStyle) {
         prefs.subtitleStyle = style
-        engine?.subtitles.style = style
-        var sec = style
-        sec.topAligned = true
-        engine?.secondarySubtitles.style = sec
+        if let engine { applySubtitleStyles(to: engine, preferences: prefs) }
+        refreshOverlays()
+    }
+
+    func setClosedCaptionSelection(_ selection: ClosedCaptionSelection) {
+        prefs.closedCaptionSelection = selection
+        engine?.setClosedCaptions(selection)
+        if selection != .off && !subtitlesVisible { toggleSubtitles() }
+        refreshOverlays()
+    }
+
+    func setSecondarySubtitleLayout(atBottom: Bool? = nil, spacing: Double? = nil) {
+        var preferences = prefs
+        if let atBottom { preferences.secondarySubtitleAtBottom = atBottom }
+        if let spacing { preferences.secondarySubtitleSpacing = min(30, max(0, spacing)) }
+        prefs = preferences
+        if let engine { applySubtitleStyles(to: engine, preferences: preferences) }
+        refreshOverlays()
+    }
+
+    private func applySubtitleStyles(to engine: PlayerEngine, preferences: Preferences) {
+        engine.subtitles.style = preferences.subtitleStyle
+        var secondary = preferences.subtitleStyle
+        secondary.topAligned = !preferences.secondarySubtitleAtBottom
+        if !secondary.topAligned {
+            secondary.verticalPosition = max(0, secondary.verticalPosition - preferences.secondarySubtitleSpacing)
+            secondary.bitmapVerticalOffset += preferences.secondarySubtitleSpacing / 100
+        }
+        engine.secondarySubtitles.style = secondary
+    }
+
+    func setExternalSubtitleEncoding(_ encoding: SubtitleTextEncoding, secondary: Bool) {
+        do {
+            guard let engine else { return }
+            try engine.setExternalSubtitleEncoding(encoding, secondary: secondary)
+            if secondary { secondarySubtitleEncoding = encoding } else { primarySubtitleEncoding = encoding }
+            refreshOverlays()
+        } catch {
+            showToast("字幕编码切换失败：\(AppModel.describe(error))")
+        }
     }
 
     func selectSecondarySubtitle(_ src: SubtitleSource?) {
@@ -1072,8 +1500,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             showToast("第二字幕不能与主字幕相同")
             return
         }
+        if src != selectedSecondarySubtitle { secondarySubtitleEncoding = .auto }
         engine?.selectSecondarySubtitle(src)
-        selectedSecondarySubtitle = src
+        selectedSecondarySubtitle = engine?.secondarySubtitleSource
         if src != nil {
             subtitlesVisible = true
             engine?.subtitles.visible = true
@@ -1184,6 +1613,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
             selectedAudio = -1
             audioOptions.removeAll { $0.audioIndex == -1 }
             audioOptions.append(TrackOption(id: "ext\(url.path)", title: url.lastPathComponent, detail: "外挂音轨", source: nil, audioIndex: -1))
+            applyVideoHiFiIfNeeded()
             showOSD(symbol: "waveform", text: "外挂音轨：\(url.lastPathComponent)")
         } catch {
             errorMessage = "外挂音轨无法打开：\(AppModel.describe(error))"
@@ -1193,13 +1623,13 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func setGravity(_ g: VideoGravity) {
         gravity = g; videoView.gravity = g
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.gravity = g.rawValue }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.gravity = g.rawValue }
         }
     }
     func setAspect(_ a: AspectOverride) {
         aspect = a; videoView.aspect = a
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.aspect = a.rawValue }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.aspect = a.rawValue }
         }
         updateWindowAspect(resizeToFit: true)
         showOSD(symbol: "aspectratio", text: "宽高比：\(a == .auto ? "自动" : a.rawValue)")
@@ -1208,7 +1638,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         let clamped = min(2.5, max(1.0, z))
         zoom = clamped; videoView.zoom = clamped
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.zoom = clamped }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.zoom = clamped }
         }
         if osd {
             showOSD(symbol: "magnifyingglass", text: "缩放 \(Int((clamped * 100).rounded()))%", progress: (clamped - 1.0) / 1.5)
@@ -1218,8 +1648,23 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         let clamped = min(1.0, max(-1.0, v))
         verticalShift = clamped; videoView.verticalShift = clamped
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.verticalShift = clamped }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.verticalShift = clamped }
         }
+    }
+    func setHorizontalShift(_ value: Double) {
+        let next = value.isFinite ? min(1, max(-1, value)) : 0
+        horizontalShift = next
+        videoView.horizontalShift = next
+        syncPostProcessActive()
+        if !applyingMemory, let item = current {
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.horizontalShift = next }
+        }
+    }
+
+    func setAutoCrop(_ enabled: Bool) {
+        prefs.autoCropVideo = enabled
+        videoView.autoCrop = enabled
+        syncPostProcessActive()
     }
     func setUpscale(_ u: UpscaleMode) { upscale = u; videoView.upscale = u; syncPostProcessActive() }
     func setAmbient(_ a: AmbientMode) { ambient = a; videoView.ambient = a; syncPostProcessActive() }
@@ -1273,6 +1718,104 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         showOSD(symbol: "wand.and.stars", text: "已移除自定义着色器")
     }
 
+    func importColorLUT() {
+        guard !colorLUTImporting else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        if let type = UTType(filenameExtension: "cube") { panel.allowedContentTypes = [type] }
+        panel.message = "选择 SDR sRGB 调色用的 .cube 文件"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        colorLUTImporting = true
+        colorLUTError = nil
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try CubeLUTStore.applicationStore.importFile(at: file) }
+            }.value
+            guard let self, !self.isWindowClosed else { return }
+            self.colorLUTImporting = false
+            switch result {
+            case .success(let selection):
+                var next = self.prefs
+                next.colorLUT = selection
+                next.colorLUTAmount = 1
+                let unchanged = self.postProcess.colorLUT == selection
+                self.prefs = next
+                self.applyLUTPreferences(next)
+                if unchanged { self.videoView.reloadSelectedColorLUT() }
+            case .failure(let error):
+                self.colorLUTError = error.localizedDescription
+            }
+        }
+    }
+
+    func clearColorLUT() {
+        guard !colorLUTImporting else { return }
+        var next = prefs
+        next.colorLUT = nil
+        next.colorLUTAmount = 1
+        prefs = next
+        applyLUTPreferences(next)
+        colorLUTError = nil
+    }
+
+    func setColorLUTAmount(_ amount: Double) {
+        guard amount.isFinite else { return }
+        var next = prefs
+        next.colorLUTAmount = min(1, max(0, amount))
+        prefs = next
+        applyLUTPreferences(next)
+    }
+
+    private func applyLUTPreferences(_ preferences: Preferences) {
+        let selection = preferences.postProcessSettings
+        guard postProcess.colorLUT != selection.colorLUT || postProcess.colorLUTAmount != selection.colorLUTAmount ||
+              videoView.postProcess.colorLUT != selection.colorLUT else { return }
+        postProcess.colorLUT = selection.colorLUT
+        postProcess.colorLUTAmount = selection.colorLUTAmount
+        videoView.postProcess = postProcess
+    }
+
+    private func syncSDRColorComposition(to target: PlayerEngine? = nil) {
+        (target ?? engine)?.setSDRColorCompositionActive(videoView.hasActiveColorLUT || videoView.hasActiveDisplayProfile)
+    }
+
+    func importSDRDisplayProfile() {
+        guard !displayProfileImporting else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        let allowed = ["icc", "icm"].compactMap { UTType(filenameExtension: $0) }
+        if !allowed.isEmpty { panel.allowedContentTypes = allowed }
+        panel.message = "选择 RGB 显示设备的 ICC/ICM 配置"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        displayProfileImporting = true
+        displayProfileError = nil
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try SDRDisplayProfileStore.applicationStore.importFile(at: file) }
+            }.value
+            guard let self, !self.isWindowClosed else { return }
+            displayProfileImporting = false
+            switch result {
+            case .success(let profile):
+                let unchanged = videoView.displayProfile == profile
+                prefs.sdrDisplayProfile = profile
+                videoView.displayProfile = profile
+                if unchanged { videoView.reloadSelectedDisplayProfile() }
+            case .failure(let error):
+                displayProfileError = error.localizedDescription
+            }
+        }
+    }
+
+    func clearSDRDisplayProfile() {
+        guard !displayProfileImporting else { return }
+        prefs.sdrDisplayProfile = nil
+        videoView.displayProfile = nil
+        displayProfileError = nil
+    }
+
     // MARK: - Disc Interactive Menus (Blu-ray / DVD)
 
     func sendDiscMenuKey(_ key: DiscMenuKey) {
@@ -1321,23 +1864,107 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         )
     }
 
-    private func syncRenderSettings() {
+    func syncRenderSettings() {
         syncDiscOverlayTransform()
         guard let e = engine else { videoView.setNeedsRedraw(); return }
         var rs = prefs.renderSettings
         rs.userRotation = userRotation
         rs.flipHorizontal = flipHorizontal
         rs.flipVertical = flipVertical
+        rs.cropInsets = cropInsets
+        rs.stereo3DMode = stereo3DMode
         rs.equalizer = videoEqualizer
         e.setRenderSettings(rs)
         videoView.setNeedsRedraw()
+    }
+
+    func setCropInsets(_ insets: VideoCropInsets) {
+        let normalized = insets.normalized
+        cropInsets = normalized
+        syncRenderSettings()
+        if !applyingMemory, let item = current {
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) {
+                $0.cropInsets = normalized.isZero ? nil : normalized
+            }
+        }
+    }
+
+    func resetCropInsets() {
+        setCropInsets(.zero)
+        showOSD(symbol: "crop", text: "已重置裁切")
+    }
+
+    func setStereo3DMode(_ mode: Stereo3DMode) {
+        stereo3DMode = mode
+        var p = prefs; p.stereo3DMode = mode.rawValue; prefs = p
+        syncRenderSettings()
+        if !applyingMemory, let item = current {
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) {
+                $0.stereo3DMode = mode.rawValue
+            }
+        }
+        showOSD(symbol: "view.3d", text: "3D 转 2D：\(mode.title)")
+    }
+
+    func setDenoiseLevel(_ level: DenoiseLevel) {
+        postProcess.denoiseLevel = level
+        var p = prefs; p.denoiseLevel = level.rawValue; prefs = p
+        videoView.postProcess = postProcess
+        syncPostProcessActive()
+        showOSD(symbol: "sparkles", text: "轻量降噪：\(level.title)")
+    }
+
+    func setSpatialAudioMode(_ mode: SpatialAudioMode) {
+        var p = prefs; p.spatialAudioMode = mode.rawValue; prefs = p
+        engine?.setSpatialAudioMode(mode)
+        refreshSpatialAudioCapabilities()
+        showOSD(symbol: "spatial.audio", text: "空间音频：\(mode.title)")
+    }
+
+    func setHeadphoneSurround(_ mode: HeadphoneSurroundMode) {
+        var p = prefs; p.headphoneSurround = mode.rawValue; prefs = p
+        if let e = engine {
+            var a = e.audioFilters.settings
+            a.headphoneSurround = mode
+            e.setAudioProcessing(a)
+        }
+        refreshSpatialAudioCapabilities()
+        showOSD(symbol: "headphones", text: "耳机虚拟环绕：\(mode.title)")
+    }
+
+    func setChannelMixMode(_ mode: AudioChannelMixMode) {
+        var p = prefs; p.channelMixMode = mode.rawValue; prefs = p
+        if let e = engine {
+            var a = e.audioFilters.settings
+            a.channelMixMode = mode
+            e.setAudioProcessing(a)
+        }
+        showOSD(symbol: "speaker.wave.2", text: "声道模式：\(mode.title)")
+    }
+
+    func setDolbyAtmosEnabled(_ enabled: Bool) {
+        var p = prefs; p.dolbyAtmos = enabled; prefs = p
+        engine?.setDolbyAtmosEnabled(enabled)
+        showOSD(symbol: "hifispeaker.2.fill", text: enabled ? "杜比全景声：开" : "杜比全景声：关")
+    }
+
+    func setAudioPassthroughEnabled(_ enabled: Bool) {
+        var p = prefs; p.audioPassthrough = enabled; prefs = p
+        engine?.audioPassthrough = enabled
+        showOSD(symbol: "waveform.path", text: enabled ? "音频直通：开" : "音频直通：关")
+    }
+
+    func setHDMITrueHDPassthroughEnabled(_ enabled: Bool) {
+        var p = prefs; p.hdmiTrueHDPassthrough = enabled; prefs = p
+        engine?.setHDMITrueHDPassthrough(enabled && !p.videoHifiAutoSampleRate)
+        showOSD(symbol: "cable.connector", text: enabled ? "HDMI TrueHD / DTS-HD 直通：开" : "HDMI TrueHD / DTS-HD 直通：关")
     }
 
     func rotateVideoClockwise() {
         userRotation = (userRotation + 90) % 360
         syncRenderSettings()
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.userRotation = userRotation }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.userRotation = userRotation }
         }
         updateWindowAspect(resizeToFit: true)
         showOSD(symbol: "rotate.right", text: "画面旋转：\(userRotation)°")
@@ -1347,7 +1974,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         flipHorizontal.toggle()
         syncRenderSettings()
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.flipHorizontal = flipHorizontal }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.flipHorizontal = flipHorizontal }
         }
         showOSD(symbol: "arrow.left.and.right.righttriangle.left.righttriangle.right", text: flipHorizontal ? "水平翻转：开" : "水平翻转：关")
     }
@@ -1356,7 +1983,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         flipVertical.toggle()
         syncRenderSettings()
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) { $0.flipVertical = flipVertical }
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) { $0.flipVertical = flipVertical }
         }
         showOSD(symbol: "arrow.up.and.down.righttriangle.up.righttriangle.down", text: flipVertical ? "垂直翻转：开" : "垂直翻转：关")
     }
@@ -1365,7 +1992,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         userRotation = 0; flipHorizontal = false; flipVertical = false
         syncRenderSettings()
         if !applyingMemory, let item = current {
-            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item)) {
+            PlaybackMemory.shared.updateView(forKey: PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)) {
                 $0.userRotation = 0; $0.flipHorizontal = false; $0.flipVertical = false
             }
         }
@@ -1507,7 +2134,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     func addBookmark(note: String? = nil) {
         guard let item = current else { return }
-        let key = PlaybackMemory.shared.itemKey(for: item)
+        let key = PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)
         let defaultNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let label = (defaultNote?.isEmpty == false ? defaultNote! : "书签 \(formatTime(position))")
         let bm = PlaybackBookmark(time: position, note: label)
@@ -1518,14 +2145,14 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     func removeBookmark(id: UUID) {
         guard let item = current else { return }
-        let key = PlaybackMemory.shared.itemKey(for: item)
+        let key = PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)
         PlaybackMemory.shared.removeBookmark(id: id, forKey: key)
         bookmarks = PlaybackMemory.shared.bookmarks(forKey: key)
     }
 
     func renameBookmark(id: UUID, note: String) {
         guard let item = current else { return }
-        let key = PlaybackMemory.shared.itemKey(for: item)
+        let key = PlaybackMemory.shared.itemKey(for: item, profileID: memoryProfileID)
         PlaybackMemory.shared.updateBookmarkNote(id: id, note: note, forKey: key)
         bookmarks = PlaybackMemory.shared.bookmarks(forKey: key)
     }
@@ -1576,6 +2203,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     func togglePiP() {
         guard !airPlay.isActive, !airPlay.isStarting else { showToast("请先断开 AirPlay，再进入画中画"); return }
         guard let pip else { showToast("当前设备不支持画中画"); return }
+        if !pictureInPictureActive {
+            releaseVideoHiFi()
+            displayRefreshMatcher.restore()
+        }
         pip.toggle()
     }
     func toggleFullScreen() { window.toggleFullScreen(nil) }
@@ -1646,7 +2277,9 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         switch q {
         case .server(_, let si): return si.title
         case .entry(_, let e): return e.name
-        case .url(let u): return u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent
+        case .plugin(_, let e): return e.name
+        case .url(let u, _): return u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent
+        case .download(let d): return d.fileName
         case .library: return "媒体项目"
         }
     }
@@ -1726,7 +2359,10 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         newFrame.origin = NSPoint(x: oldFrame.midX - newFrame.width / 2, y: oldFrame.midY - newFrame.height / 2)
         newFrame.origin.x = min(max(newFrame.minX, visible.minX), visible.maxX - newFrame.width)
         newFrame.origin.y = min(max(newFrame.minY, visible.minY), visible.maxY - newFrame.height)
-        window.setFrame(newFrame, display: true, animate: !isInitialOpen)
+        if abs(newFrame.width - oldFrame.width) > 1.0 || abs(newFrame.height - oldFrame.height) > 1.0
+            || abs(newFrame.minX - oldFrame.minX) > 1.0 || abs(newFrame.minY - oldFrame.minY) > 1.0 {
+            window.setFrame(newFrame, display: true, animate: !isInitialOpen)
+        }
     }
 
     func resizeWindow(scale: Double) {
@@ -1756,22 +2392,62 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func applyPreferences(_ p: Preferences) {
+        applyLUTPreferences(p)
+        postProcess.denoiseLevel = DenoiseLevel(rawValue: p.denoiseLevel) ?? .off
+        postProcess.animeMode = AnimeEnhancementMode(rawValue: p.animeMode) ?? .off
+        postProcess.deband = p.deband
+        postProcess.debandStrength = Float(p.debandStrength)
+        postProcess.sharpenCAS = p.sharpenCAS
+        postProcess.casStrength = Float(p.casStrength)
+        videoView.postProcess = postProcess
+        videoView.displayProfile = p.sdrDisplayProfile
         upscale = UpscaleMode(rawValue: p.upscale) ?? .auto; videoView.upscale = upscale
         ambient = AmbientMode(rawValue: p.ambient) ?? .off; videoView.ambient = ambient
         deinterlace = DeinterlaceMode(rawValue: p.deinterlace) ?? .bwdif
+        let hasPerItemStereo = current.flatMap {
+            PlaybackMemory.shared.viewMemory(forKey: PlaybackMemory.shared.itemKey(for: $0, profileID: memoryProfileID))?.stereo3DMode
+        } != nil
+        if !hasPerItemStereo {
+            stereo3DMode = Stereo3DMode(rawValue: p.stereo3DMode) ?? .automatic
+        }
         syncPostProcessActive()
+        let normalizedUID = (p.audioOutputDeviceUID?.isEmpty == true) ? nil : p.audioOutputDeviceUID
+        selectedAudioDeviceUID = normalizedUID
         if let e = engine {
-            e.setRenderSettings(p.renderSettings)
+            var rs = p.renderSettings
+            rs.userRotation = userRotation
+            rs.flipHorizontal = flipHorizontal
+            rs.flipVertical = flipVertical
+            rs.cropInsets = cropInsets
+            rs.stereo3DMode = stereo3DMode
+            rs.equalizer = videoEqualizer
+            e.setRenderSettings(rs)
             e.setAudioOutputMode(AudioOutputMode(rawValue: p.audioOutputMode) ?? .automatic)
+            e.setSpatialAudioMode(SpatialAudioMode(rawValue: p.spatialAudioMode) ?? .automatic)
+            e.setAudioOutputDeviceUID(normalizedUID)
+            e.audioPassthrough = p.audioPassthrough
+            e.setDolbyAtmosEnabled(p.dolbyAtmos)
+            e.setHDMITrueHDPassthrough(p.hdmiTrueHDPassthrough && !p.videoHifiAutoSampleRate)
             var a = e.audioFilters.settings
             a.lfeMixLevel = p.lfeInDownmix ? 0.7071 : 0
-            a.normalize = p.downmixVolume == "normalized"
+            a.normalizeDownmix = p.downmixVolume == "normalized"
+            a.normalize = p.loudnessNormalize
+            a.replayGainMode = ReplayGainMode(rawValue: p.replayGainMode) ?? .off
             a.nightMode = p.nightMode
+            a.headphoneSurround = HeadphoneSurroundMode(rawValue: p.headphoneSurround) ?? .off
+            a.channelMixMode = AudioChannelMixMode(rawValue: p.channelMixMode) ?? .normal
+            a.equalizer = p.audioEqualizer
             e.setAudioProcessing(a)
-            e.subtitles.style = p.subtitleStyle
+            applySubtitleStyles(to: e, preferences: p)
+            e.setClosedCaptions(p.closedCaptionSelection)
+            refreshOverlays()
             e.videoDecoder?.deinterlaceMode = deinterlace
         }
+        refreshSpatialAudioCapabilities()
         if volume > p.volumeBoost { setVolume(p.volumeBoost) }
+        if session != nil {
+            applyVideoHiFiIfNeeded()
+        }
     }
 
     func exportPlaybackDiagnostics() {
@@ -1846,7 +2522,17 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         case .toggleDanmaku: toggleDanmaku()
         case .hud:
             showHUD.toggle()
-            if showHUD, let e = engine { stats = e.stats }
+            if showHUD, let e = engine {
+                let capturedEpoch = playbackEpoch
+                Task.detached(priority: .utility) { [weak self, weak e] in
+                    guard let e else { return }
+                    let st = e.stats
+                    await MainActor.run { [weak self] in
+                        guard let self, self.playbackEpoch == capturedEpoch, self.showHUD else { return }
+                        self.stats = st
+                    }
+                }
+            }
             showOSD(symbol: "info.circle", text: showHUD ? "播放统计：开" : "播放统计：关")
         }
     }
@@ -1911,33 +2597,60 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     func airPlayChanged(active: Bool, note: String?) {
         airPlayActive = active; airPlayNote = note
-        if active { showToast("正在通过 AirPlay 播放" + (note.map { "（\($0)）" } ?? "") + "。字幕与杜比视界处理在 AirPlay 下不可用。") }
+        updateDisplayRefreshRate()
+        if active {
+            releaseVideoHiFi()
+            showToast("正在通过 AirPlay 播放" + (note.map { "（\($0)）" } ?? "") + "。字幕与杜比视界处理在 AirPlay 下不可用。")
+        } else {
+            applyVideoHiFiIfNeeded()
+        }
+        NowPlayingCoordinator.shared.update(from: self, force: true)
     }
 
     func externalVideoEnded(at position: Double, finished: Bool, resume: Bool) {
         if finished { resumePiP = !queue.isEmpty; next(); return }
         guard let s = session else { return }
-        Task { try? await s.resumeLocalPlayback(at: position, autoplay: resume); guard session === s else { return }; await tick() }
+        Task {
+            try? await s.resumeLocalPlayback(at: position, autoplay: resume)
+            guard session === s else { return }
+            applyVideoHiFiIfNeeded()
+            updateDisplayRefreshRate()
+            await tick()
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+        }
     }
 
     func airPlayEnded(at position: Double, finished: Bool, resume: Bool = true) {
         airPlayActive = false; airPlayNote = nil
         guard let s = session else { return }
         if finished { resumeAirPlay = !queue.isEmpty; next(); return }
-        Task { try? await s.resumeLocalPlayback(at: position, autoplay: resume); guard session === s else { return }; await tick() }
+        Task {
+            try? await s.resumeLocalPlayback(at: position, autoplay: resume)
+            guard session === s else { return }
+            applyVideoHiFiIfNeeded()
+            updateDisplayRefreshRate()
+            await tick()
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+        }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         PluginManager.shared.activePlayer = self
+        NowPlayingCoordinator.shared.activate(self)
     }
 
     func windowWillClose(_ notification: Notification) {
+        isWindowClosed = true
+        updateDisplayRefreshRate()
+        NowPlayingCoordinator.shared.deactivate(self)
+        releaseVideoHiFi()
         PluginManager.shared.unregisterSession(sessionID: sessionID)
         if PluginManager.shared.activePlayer === self {
             PluginManager.shared.activePlayer = nil
         }
         host.playerDidClose(self)
         openToken += 1
+        endBackgroundActivity()
         timer?.invalidate(); timer = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
         let externalPosition = externalOutput?.position; let externalID = externalOutput?.externalPlaybackID; let externalDuration = duration; let externalPaused = externalOutput?.isPaused ?? true
@@ -1962,13 +2675,15 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         isFullScreen = true
+        updateDisplayRefreshRate()
         layoutChrome()
         syncWindowButtons()
         if prefs.blankOtherDisplays {
             for screen in NSScreen.screens where screen != window.screen {
                 let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: screen)
                 w.backgroundColor = .black; w.level = .statusBar; w.isReleasedWhenClosed = false
-                w.setFrame(screen.frame, display: true); w.orderFrontRegardless()
+                w.setFrame(screen.frame, display: true)
+                if AppLaunchPolicy.suppressesForegroundActivation { w.orderBack(nil) } else { w.orderFrontRegardless() }
                 blackouts.append(w)
             }
         }
@@ -1976,6 +2691,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowDidExitFullScreen(_ notification: Notification) {
         isFullScreen = false
+        updateDisplayRefreshRate()
         layoutChrome()
         removeBlackouts()
         syncWindowButtons()
@@ -2012,32 +2728,164 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     }
     private func removeBlackouts() { blackouts.forEach { $0.close() }; blackouts = [] }
 
-    func windowDidChangeScreen(_ notification: Notification) { videoView.setNeedsRedraw() }
+    func windowDidChangeScreen(_ notification: Notification) {
+        updateDisplayRefreshRate()
+        videoView.updateDisplayLinkCadence()
+        videoView.setNeedsRedraw()
+    }
 
     // MARK: Occlusion
 
     /// Covered, minimised or on another Space: stop drawing (the session keeps the clock/audio going).
     func windowDidChangeOcclusionState(_ notification: Notification) {
         let hidden = !window.occlusionState.contains(.visible)
-        guard hidden != presentationSuspended else { return }
-        presentationSuspended = hidden
-        Task { await applyPresentationSuspended() }
-        #if DEBUG
-        if let e = engine {
-            let before = e.stats.presentedFrames
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                LaunchMetrics.mark("occlusion", once: false, detail: "hidden=\(hidden) presented+2s=\(e.stats.presentedFrames - before) dropped=\(e.stats.droppedFrames)")
+        let effectiveSuspend = hidden && !AppLaunchPolicy.isBackgroundTestMode
+        if lastObservedOcclusionHidden != hidden {
+            lastObservedOcclusionHidden = hidden
+            let diag = videoView.diagnostics
+            LaunchMetrics.mark(
+                "occlusion",
+                once: false,
+                detail: String(
+                    format: "hidden=%@ visible=%@ occlusion=0x%lx suspended=%@ headroom=%.2f potential=%.2f ref=%.2f edr=%@",
+                    "\(hidden)", "\(window.isVisible)", window.occlusionState.rawValue, "\(effectiveSuspend)",
+                    diag.currentHeadroom, diag.potentialHeadroom, diag.referenceHeadroom,
+                    "\(diag.metalSurfaceRequestsEDR ?? false)"
+                )
+            )
+            #if DEBUG
+            if let e = engine {
+                Task.detached(priority: .utility) { [weak self, weak e] in
+                    guard let before = e?.stats.presentedFrames else { return }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, let st = e?.stats else { return }
+                    guard let snap = await MainActor.run(body: { [weak self] () -> (Bool, UInt, Double, Double, Double, Bool)? in
+                        guard let self else { return nil }
+                        let d2 = self.videoView.diagnostics
+                        return (
+                            self.window.isVisible,
+                            self.window.occlusionState.rawValue,
+                            d2.currentHeadroom,
+                            d2.potentialHeadroom,
+                            d2.referenceHeadroom,
+                            d2.metalSurfaceRequestsEDR ?? false
+                        )
+                    }) else { return }
+                    LaunchMetrics.mark(
+                        "occlusion-stats",
+                        once: false,
+                        detail: String(
+                            format: "hidden=%@ visible=%@ occlusion=0x%lx presented+2s=%d dropped=%d headroom=%.2f potential=%.2f ref=%.2f edr=%@",
+                            "\(hidden)", "\(snap.0)", snap.1, st.presentedFrames - before, st.droppedFrames,
+                            snap.2, snap.3, snap.4, "\(snap.5)"
+                        )
+                    )
+                }
             }
+            #endif
         }
-        #endif
+        guard effectiveSuspend != presentationSuspended else { return }
+        presentationSuspended = effectiveSuspend
+        Task { await applyPresentationSuspended() }
     }
 
     private func applyPresentationSuspended() async {
         guard let s = session else { return }
+        if AppLaunchPolicy.isBackgroundTestMode {
+            if presentationSuspended { presentationSuspended = false }
+            if videoView.engine !== s.engine { videoView.engine = s.engine }
+            refreshOverlays()
+            return
+        }
         let suspend = presentationSuspended
         guard await s.setPresentationSuspended(suspend), session === s, suspend == presentationSuspended else { return }
         videoView.engine = suspend ? nil : s.engine
         refreshOverlays()
+    }
+}
+
+extension PlayerController: NowPlayingControllable {
+    var isNowPlayingValid: Bool {
+        !isWindowClosed && current != nil && errorMessage == nil
+    }
+
+    func makeNowPlayingMetadata() -> NowPlayingMetadata? {
+        guard isNowPlayingValid, let item = current else { return nil }
+        let isEpisodeItem: Bool = {
+            if episodeBadge != nil { return true }
+            switch item {
+            case .library(.episode, _, _): return true
+            case .server(_, let si): return si.kind == .episode
+            default: return false
+            }
+        }()
+        let resolvedTitle = title.isEmpty ? (fileName ?? "FreeFuse") : title
+        return NowPlayingMetadata(
+            mediaType: .video,
+            isEpisode: isEpisodeItem,
+            title: resolvedTitle,
+            artist: subtitle.isEmpty ? nil : subtitle,
+            albumTitle: nil,
+            duration: duration,
+            elapsedTime: position,
+            playbackRate: rate,
+            defaultPlaybackRate: 1.0,
+            isPlaying: isPlaying,
+            canSeek: duration > 0 && session != nil,
+            canGoNext: hasNext || (loopMode == .all && !history.isEmpty),
+            canGoPrevious: hasPrevious || position > 5,
+            skipForwardInterval: prefs.forwardSkip,
+            skipBackwardInterval: prefs.backwardSkip,
+            supportedPlaybackRates: [0.5, 1.0, 1.25, 1.5, 2.0],
+            artworkImage: coverArtwork,
+            artworkKey: coverArtworkKey
+        )
+    }
+
+    func handleNowPlayingCommand(_ command: NowPlayingRemoteCommand) -> NowPlayingCommandResult {
+        switch command {
+        case .play:
+            guard session != nil else { return .noActionableItem }
+            play()
+            return .success
+        case .pause:
+            guard session != nil else { return .noActionableItem }
+            pause()
+            return .success
+        case .togglePlayPause:
+            guard session != nil else { return .noActionableItem }
+            togglePlay()
+            return .success
+        case .stop:
+            close()
+            return .success
+        case .nextTrack:
+            guard hasNext || (loopMode == .all && !history.isEmpty) else { return .noActionableItem }
+            next()
+            return .success
+        case .previousTrack:
+            guard hasPrevious || position > 5 || (session != nil && duration > 0) else { return .noActionableItem }
+            previous()
+            return .success
+        case .skipForward(let interval):
+            guard session != nil else { return .noActionableItem }
+            let step = interval > 0 ? interval : prefs.forwardSkip
+            seek(to: position + step, showOSD: true)
+            return .success
+        case .skipBackward(let interval):
+            guard session != nil else { return .noActionableItem }
+            let step = interval > 0 ? interval : prefs.backwardSkip
+            seek(to: position - step, showOSD: true)
+            return .success
+        case .changePlaybackPosition(let targetPosition):
+            guard session != nil else { return .noActionableItem }
+            seek(to: targetPosition, showOSD: false)
+            return .success
+        case .changePlaybackRate(let newRate):
+            guard session != nil, newRate.isFinite, newRate > 0 else { return .commandFailed }
+            setRate(newRate)
+            return .success
+        }
     }
 }
 

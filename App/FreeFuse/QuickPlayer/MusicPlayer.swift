@@ -140,7 +140,18 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
     @Published var cover: NSImage?
     @Published var position: Double = 0
     @Published var duration: Double = 0
-    @Published var isPlaying = false
+    @Published var isPlaying = false {
+        didSet {
+            if isPlaying != oldValue {
+                if isPlaying {
+                    ensureBackgroundActivity()
+                } else if !AppLaunchPolicy.isBackgroundTestMode {
+                    endBackgroundActivity()
+                }
+                NowPlayingCoordinator.shared.update(from: self, force: true)
+            }
+        }
+    }
     @Published var volume: Double = UserDefaults.standard.object(forKey: "quick.musicVolume") as? Double ?? 1
     @Published var muted = false
     @Published var hasPrevious = false
@@ -152,9 +163,9 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
 
     private let hardwareControl = CoreAudioHardwareControl()
     nonisolated(unsafe) private var defaultsObserver: NSObjectProtocol?
-    private var lastHiFiPrefs: (autoSampleRate: Bool, exclusiveMode: Bool) = {
+    private var lastHiFiPrefs: (autoSampleRate: Bool, exclusiveMode: Bool, replayGainMode: String, equalizer: AudioEqualizer, deviceUID: String?) = {
         let p = Preferences.load()
-        return (p.hifiAutoSampleRate, p.hifiExclusiveMode)
+        return (p.hifiAutoSampleRate, p.hifiExclusiveMode, p.replayGainMode, p.audioEqualizer, p.audioOutputDeviceUID)
     }()
 
     private(set) var current: URL?
@@ -165,6 +176,23 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
     private var keyMonitor: Any?
     private var token = 0
     private var opening = false
+    private var isWindowClosed = false
+    private var coverCGImage: CGImage?
+    nonisolated(unsafe) private var backgroundActivity: NSObjectProtocol?
+
+    private func ensureBackgroundActivity() {
+        guard backgroundActivity == nil else { return }
+        backgroundActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "FreeFuse music playback & background verification"
+        )
+    }
+
+    private func endBackgroundActivity() {
+        guard let activity = backgroundActivity else { return }
+        backgroundActivity = nil
+        ProcessInfo.processInfo.endActivity(activity)
+    }
 
     init(host: QuickPlayback) {
         self.host = host
@@ -189,6 +217,16 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 self?.refreshHiFiForCurrentSession()
             }
         }
+        hardwareControl.onOutputDevicesChange = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshHiFiForCurrentSession()
+            }
+        }
+        hardwareControl.onTargetDeviceUnavailable = { [weak self] missingUID in
+            Task { @MainActor [weak self] in
+                self?.handleMusicAudioDeviceFallback(missingUID: missingUID, fallbackName: self?.hardwareControl.defaultOutputDeviceInfo()?.name ?? "系统默认")
+            }
+        }
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
             object: UserDefaults.standard,
@@ -198,26 +236,34 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 self?.handlePreferencesChanged()
             }
         }
+        if AppLaunchPolicy.isBackgroundTestMode {
+            ensureBackgroundActivity()
+        }
     }
 
     deinit {
         if let defaultsObserver {
             NotificationCenter.default.removeObserver(defaultsObserver)
         }
+        if let activity = backgroundActivity {
+            backgroundActivity = nil
+            ProcessInfo.processInfo.endActivity(activity)
+        }
     }
 
     func open(_ url: URL, history newHistory: [URL], queue newQueue: [URL]) {
+        isWindowClosed = false
         history = newHistory; queue = newQueue
         load(url)
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NowPlayingCoordinator.shared.activate(self)
+        AppLaunchPolicy.presentWindow(window)
     }
 
     private func load(_ url: URL, autoplay: Bool = true) {
         token += 1; let token = token
         current = url; opening = true; errorMessage = nil
         hasPrevious = !history.isEmpty; hasNext = !queue.isEmpty
-        title = url.deletingPathExtension().lastPathComponent; artist = ""; album = ""; format = ""; cover = nil
+        title = url.deletingPathExtension().lastPathComponent; artist = ""; album = ""; format = ""; cover = nil; coverCGImage = nil
         position = 0; duration = 0
         window.title = title
         let old = session; session = nil
@@ -235,21 +281,38 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             // Resume only long files (audiobooks, podcasts, live sets); songs start from the top.
             let saved = tags.duration >= 600 ? QuickProgressStore.shared.position(for: url) ?? 0 : 0
             let fallbackSampleRate = tags.sampleRate
+            let initialPrefs = Preferences.load()
             let s = LocalPlaybackSession(url: url, start: saved, sidecar: nil, rememberProgress: tags.duration >= 600, drainsFrames: true)
             do {
-                try await s.start(headless: true, muted: false) { [weak self] engine in
+                try await s.start(headless: true, muted: false, beforeOpen: { [weak self] engine in
+                    var ap = engine.audioFilters.settings
+                    ap.replayGainMode = ReplayGainMode(rawValue: initialPrefs.replayGainMode) ?? .off
+                    ap.equalizer = initialPrefs.audioEqualizer
+                    engine.setAudioProcessing(ap)
+                    engine.onAudioDeviceFallback = { missingUID, fallbackName in
+                        Task { @MainActor [weak self] in
+                            self?.handleMusicAudioDeviceFallback(missingUID: missingUID, fallbackName: fallbackName)
+                        }
+                    }
+                    engine.setAudioOutputDeviceUID(initialPrefs.audioOutputDeviceUID)
+                }) { [weak self] engine in
                     guard let self, token == self.token else { return }
                     let prefs = Preferences.load()
-                    self.lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
+                    self.lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode, prefs.replayGainMode, prefs.audioEqualizer, prefs.audioOutputDeviceUID)
                     let selectedIdx = engine.tracks.audio
                     let streamRate = engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
                         ?? engine.info?.audioStreams.first?.sampleRate
                     let actualRate = streamRate.map { Int($0) } ?? Int(fallbackSampleRate)
                     if prefs.hifiAutoSampleRate, actualRate > 0 {
-                        self.hifiStatus = self.hardwareControl.matchSampleRate(
+                        let status = self.hardwareControl.matchSampleRate(
                             Double(actualRate),
+                            deviceUID: prefs.audioOutputDeviceUID,
                             exclusive: prefs.hifiExclusiveMode
                         )
+                        self.hifiStatus = status
+                        if status.fellBackToDefault, let requestedUID = prefs.audioOutputDeviceUID {
+                            self.handleMusicAudioDeviceFallback(missingUID: requestedUID, fallbackName: status.deviceName)
+                        }
                     } else {
                         self.hardwareControl.restore()
                         self.hifiStatus = nil
@@ -260,7 +323,10 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 self.updateAudioRouteDisplay(for: s)
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
                 if !autoplay { try? await s.pause() }
+                self.isPlaying = s.engine.playbackRequested
                 self.startTimer()
+                NowPlayingCoordinator.shared.activate(self)
+                NowPlayingCoordinator.shared.update(from: self, force: true)
                 LaunchMetrics.mark("audio-playing")
             } catch {
                 guard token == self.token else { return }
@@ -268,7 +334,9 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 self.hifiStatus = nil
                 self.audioRouteLabel = ""
                 self.audioRouteDetail = ""
+                self.isPlaying = false
                 self.errorMessage = "无法播放：\(AppModel.describe(error))"
+                NowPlayingCoordinator.shared.update(from: self, force: true)
             }
             self.opening = false
     }
@@ -279,8 +347,11 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         album = [tags.album, tags.year].compactMap { $0 }.joined(separator: " · ")
         format = tags.format
         duration = tags.duration
-        cover = tags.cover.flatMap(NSImage.init(data:))
+        let img = tags.cover.flatMap(NSImage.init(data:))
+        cover = img
+        coverCGImage = img?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         window.title = artist.isEmpty ? title : "\(title) — \(artist)"
+        NowPlayingCoordinator.shared.update(from: self, force: true)
     }
 
     private func startTimer() {
@@ -304,7 +375,9 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 audioRouteLabel = ""
                 audioRouteDetail = ""
                 errorMessage = "播放失败：\(failure)"; isPlaying = false; position = final.position
-                timer?.invalidate(); timer = nil; return
+                timer?.invalidate(); timer = nil
+                NowPlayingCoordinator.shared.update(from: self, force: true)
+                return
             }
             if !queue.isEmpty {
                 next()
@@ -314,16 +387,20 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
                 audioRouteLabel = ""
                 audioRouteDetail = ""
                 isPlaying = false; position = 0; timer?.invalidate(); timer = nil
+                NowPlayingCoordinator.shared.update(from: self, force: true)
             }
             return
         }
-        // No UI work while the window is hidden; playback runs on its own.
-        guard window.occlusionState.contains(.visible) else { return }
+        // Keep position, playing state, Now Playing and debug telemetry synced even while occluded or minimized.
         let snap = await s.playbackSnapshot()
+        guard session === s else { return }
         position = snap.position
         if snap.duration > 0 { duration = snap.duration }
         isPlaying = s.engine.playbackRequested
-        updateAudioRouteDisplay(for: s)
+        if window.occlusionState.contains(.visible) {
+            updateAudioRouteDisplay(for: s)
+        }
+        NowPlayingCoordinator.shared.update(from: self, force: false)
         #if DEBUG
         if position > 3 { LaunchMetrics.mark("music-position-3s", detail: "playing=\(isPlaying) \(s.engine.stats.audioInfo) route=\(s.engine.stats.audioRouteReason)") }
         #endif
@@ -331,11 +408,43 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
 
     // MARK: Controls
 
+    func play() {
+        guard let s = session else {
+            if let current { load(current, autoplay: true) }
+            return
+        }
+        guard !s.engine.playbackRequested else {
+            if !isPlaying { isPlaying = true }
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+            return
+        }
+        Task<Void, Never> { @MainActor in
+            try? await s.play()
+            isPlaying = s.engine.playbackRequested
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+        }
+    }
+
+    func pause() {
+        guard let s = session else { return }
+        guard s.engine.playbackRequested else {
+            if isPlaying { isPlaying = false }
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+            return
+        }
+        Task<Void, Never> { @MainActor in
+            try? await s.pause()
+            isPlaying = s.engine.playbackRequested
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+        }
+    }
+
     func togglePlay() {
         guard let s = session else { if let current { load(current) }; return }
         Task<Void, Never> { @MainActor in
             if s.engine.playbackRequested { try? await s.pause() } else { try? await s.play() }
             isPlaying = s.engine.playbackRequested
+            NowPlayingCoordinator.shared.update(from: self, force: true)
         }
     }
 
@@ -343,7 +452,11 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         guard let s = session else { return }
         let target = min(max(0, t), max(0, duration - 0.25))
         position = target
-        Task<Void, Never> { @MainActor in try? await s.seek(to: target) }
+        NowPlayingCoordinator.shared.update(from: self, force: true)
+        Task<Void, Never> { @MainActor in
+            try? await s.seek(to: target)
+            NowPlayingCoordinator.shared.update(from: self, force: true)
+        }
     }
 
     func next() {
@@ -353,7 +466,8 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
     }
 
     func previous() {
-        if position > 3 || history.isEmpty { seek(to: 0); return }
+        let livePosition = max(position, session?.engine.currentTime ?? 0)
+        if livePosition > 3 || history.isEmpty { seek(to: 0); return }
         if let current { queue.insert(current, at: 0) }
         load(history.removeLast())
     }
@@ -395,9 +509,19 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
 
     private func handlePreferencesChanged() {
         let prefs = Preferences.load()
-        let current = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
+        let current = (autoSampleRate: prefs.hifiAutoSampleRate, exclusiveMode: prefs.hifiExclusiveMode, replayGainMode: prefs.replayGainMode, equalizer: prefs.audioEqualizer, deviceUID: prefs.audioOutputDeviceUID)
         guard current != lastHiFiPrefs else { return }
+        let deviceChanged = current.deviceUID != lastHiFiPrefs.deviceUID
         lastHiFiPrefs = current
+        if let s = session {
+            var ap = s.engine.audioFilters.settings
+            ap.replayGainMode = ReplayGainMode(rawValue: prefs.replayGainMode) ?? .off
+            ap.equalizer = prefs.audioEqualizer
+            s.engine.setAudioProcessing(ap)
+            if deviceChanged {
+                s.engine.setAudioOutputDeviceUID(prefs.audioOutputDeviceUID)
+            }
+        }
         refreshHiFiForCurrentSession()
     }
 
@@ -410,12 +534,20 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             return
         }
         let prefs = Preferences.load()
-        lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode)
+        lastHiFiPrefs = (prefs.hifiAutoSampleRate, prefs.hifiExclusiveMode, prefs.replayGainMode, prefs.audioEqualizer, prefs.audioOutputDeviceUID)
         let selectedIdx = s.engine.tracks.audio
         let actualRate = s.engine.info?.audioStreams.first(where: { $0.index == selectedIdx })?.sampleRate
             ?? s.engine.info?.audioStreams.first?.sampleRate
         if prefs.hifiAutoSampleRate, let rate = actualRate, rate > 0 {
-            hifiStatus = hardwareControl.matchSampleRate(Double(rate), exclusive: prefs.hifiExclusiveMode)
+            let status = hardwareControl.matchSampleRate(
+                Double(rate),
+                deviceUID: prefs.audioOutputDeviceUID,
+                exclusive: prefs.hifiExclusiveMode
+            )
+            hifiStatus = status
+            if status.fellBackToDefault, let requestedUID = prefs.audioOutputDeviceUID {
+                handleMusicAudioDeviceFallback(missingUID: requestedUID, fallbackName: status.deviceName)
+            }
         } else {
             hardwareControl.restore()
             hifiStatus = nil
@@ -423,9 +555,23 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         updateAudioRouteDisplay(for: s)
     }
 
+    private func handleMusicAudioDeviceFallback(missingUID: String, fallbackName: String) {
+        var prefs = Preferences.load()
+        guard prefs.audioOutputDeviceUID == missingUID else { return }
+        prefs.audioOutputDeviceUID = nil
+        prefs.save()
+        lastHiFiPrefs.deviceUID = nil
+        session?.engine.setAudioOutputDeviceUID(nil)
+        refreshHiFiForCurrentSession()
+    }
+
     private func updateAudioRouteDisplay(for session: LocalPlaybackSession) {
         let reason = session.engine.stats.audioRouteReason
-        let deviceName = hifiStatus?.deviceName ?? hardwareControl.defaultOutputDeviceInfo()?.name ?? "默认输出"
+        let prefs = Preferences.load()
+        let deviceName = hifiStatus?.deviceName
+            ?? hardwareControl.outputDeviceInfo(forUID: prefs.audioOutputDeviceUID)?.name
+            ?? hardwareControl.defaultOutputDeviceInfo()?.name
+            ?? "默认输出"
         let routeKind: String
         if reason.contains("system-compressed-decoder") {
             routeKind = "系统压缩直通"
@@ -433,13 +579,20 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
             routeKind = "系统 PCM"
         }
         let nextLabel = "\(deviceName) · \(routeKind)"
-        let nextDetail = reason.isEmpty ? "当前系统音频输出设备：\(deviceName)" : "\(deviceName)（\(reason)）"
+        let nextDetail = reason.isEmpty ? "当前音频输出设备：\(deviceName)" : "\(deviceName)（\(reason)）"
         if audioRouteLabel != nextLabel { audioRouteLabel = nextLabel }
         if audioRouteDetail != nextDetail { audioRouteDetail = nextDetail }
     }
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        NowPlayingCoordinator.shared.activate(self)
+    }
+
     func windowWillClose(_ notification: Notification) {
+        isWindowClosed = true
+        NowPlayingCoordinator.shared.deactivate(self)
         token += 1
+        endBackgroundActivity()
         timer?.invalidate(); timer = nil
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }; keyMonitor = nil
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }; defaultsObserver = nil
@@ -451,6 +604,82 @@ final class MusicPlayerController: NSObject, ObservableObject, NSWindowDelegate 
         audioRouteDetail = ""
         Task<Void, Never> { @MainActor in await s?.close() }
         host.musicDidClose()
+    }
+}
+
+extension MusicPlayerController: NowPlayingControllable {
+    var isNowPlayingValid: Bool {
+        !isWindowClosed && current != nil && errorMessage == nil
+    }
+
+    func makeNowPlayingMetadata() -> NowPlayingMetadata? {
+        guard isNowPlayingValid, let current else { return nil }
+        let resolvedTitle = title.isEmpty ? current.deletingPathExtension().lastPathComponent : title
+        return NowPlayingMetadata(
+            mediaType: .music,
+            isEpisode: false,
+            title: resolvedTitle,
+            artist: artist.isEmpty ? nil : artist,
+            albumTitle: album.isEmpty ? nil : album,
+            duration: duration,
+            elapsedTime: position,
+            playbackRate: 1.0,
+            defaultPlaybackRate: 1.0,
+            isPlaying: isPlaying,
+            canSeek: duration > 0 && session != nil,
+            canGoNext: !queue.isEmpty,
+            canGoPrevious: !history.isEmpty || position > 3,
+            skipForwardInterval: 10,
+            skipBackwardInterval: 10,
+            supportedPlaybackRates: [1.0],
+            artworkImage: coverCGImage,
+            artworkKey: current.standardizedFileURL.path
+        )
+    }
+
+    func handleNowPlayingCommand(_ command: NowPlayingRemoteCommand) -> NowPlayingCommandResult {
+        switch command {
+        case .play:
+            guard current != nil else { return .noActionableItem }
+            play()
+            return .success
+        case .pause:
+            guard session != nil else { return .noActionableItem }
+            pause()
+            return .success
+        case .togglePlayPause:
+            guard current != nil else { return .noActionableItem }
+            togglePlay()
+            return .success
+        case .stop:
+            window.close()
+            return .success
+        case .nextTrack:
+            guard !queue.isEmpty else { return .noActionableItem }
+            next()
+            return .success
+        case .previousTrack:
+            let livePosition = max(position, session?.engine.currentTime ?? 0)
+            guard !history.isEmpty || livePosition > 3 || (session != nil && duration > 0) else { return .noActionableItem }
+            previous()
+            return .success
+        case .skipForward(let interval):
+            guard session != nil else { return .noActionableItem }
+            let step = interval > 0 ? interval : 10
+            seek(to: position + step)
+            return .success
+        case .skipBackward(let interval):
+            guard session != nil else { return .noActionableItem }
+            let step = interval > 0 ? interval : 10
+            seek(to: position - step)
+            return .success
+        case .changePlaybackPosition(let targetPosition):
+            guard session != nil else { return .noActionableItem }
+            seek(to: targetPosition)
+            return .success
+        case .changePlaybackRate:
+            return .commandFailed
+        }
     }
 }
 

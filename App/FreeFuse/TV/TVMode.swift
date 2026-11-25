@@ -126,10 +126,15 @@ final class TVMode: ObservableObject {
         }
         window?.setFrame(NSScreen.main?.frame ?? .zero, display: true)
         isActive = true
-        NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-        NSCursor.setHiddenUntilMouseMoves(true)
+        if AppLaunchPolicy.suppressesForegroundActivation {
+            NSApp.presentationOptions = []
+            window?.orderBack(nil)
+        } else {
+            NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKeyAndOrderFront(nil)
+            NSCursor.setHiddenUntilMouseMoves(true)
+        }
         if rows.isEmpty { Task { await reload() } }
     }
 
@@ -186,7 +191,11 @@ final class TVMode: ObservableObject {
     }
 
     func playerClosed() {
-        window?.makeKeyAndOrderFront(nil)
+        if AppLaunchPolicy.suppressesForegroundActivation {
+            window?.orderBack(nil)
+        } else {
+            window?.makeKeyAndOrderFront(nil)
+        }
         Task { await reload(restoreFocus: true) }
     }
 
@@ -438,7 +447,7 @@ final class TVMode: ObservableObject {
         nc.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                guard let self, self.isActive else { return }
+                guard let self, self.isActive, !AppLaunchPolicy.suppressesForegroundActivation else { return }
                 NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]
             }
             .store(in: &modelObservers)

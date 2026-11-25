@@ -69,6 +69,11 @@ private final class PluginHostProcess: @unchecked Sendable {
     private var pendingMenuUpdateWork: DispatchWorkItem?
 
     private var httpClient: PinnedHTTPSClient?
+    private var rpcHandlers: [String: JSValue] = [:]
+    private var incomingRPC: [String: UUID] = [:]
+    private var outgoingRPC: [String: JSValue] = [:]
+    private var registeredExtensions: [PluginExtensionDescriptor] = []
+    private var stringify: JSValue?
     private var sigtermSource: DispatchSourceSignal?
 
     private static let maxEventListeners = 32
@@ -207,6 +212,12 @@ private final class PluginHostProcess: @unchecked Sendable {
             jsQueue.async { [weak self] in
                 self?.performInvokeMenuItem(payload)
             }
+        case .rpcRequest(let request):
+            jsQueue.async { [weak self] in self?.performRPC(request) }
+        case .rpcResponse(let response):
+            jsQueue.async { [weak self] in self?.completeOutgoingRPC(response) }
+        case .rpcCancel(let requestID):
+            jsQueue.async { [weak self] in self?.incomingRPC.removeValue(forKey: requestID) }
         }
     }
 
@@ -243,6 +254,11 @@ private final class PluginHostProcess: @unchecked Sendable {
         writeLock.unlock()
 
         httpCallbacks.removeAll()
+        rpcHandlers.removeAll()
+        incomingRPC.removeAll()
+        outgoingRPC.removeAll()
+        registeredExtensions.removeAll()
+        stringify = nil
         httpClient?.cancelAll()
         httpClient = nil
 
@@ -259,6 +275,10 @@ private final class PluginHostProcess: @unchecked Sendable {
 
     private func performInitialize(_ payload: PluginHostRequest.InitializePayload) {
         guard !isShutDown else { return }
+        guard context == nil else {
+            send(.initialized(.init(ok: false, menuItems: [], error: "插件已经初始化")))
+            return
+        }
         pluginID = payload.pluginID
         instanceID = payload.instanceID
         approvedPermissions = Set(payload.approvedPermissions)
@@ -289,6 +309,7 @@ private final class PluginHostProcess: @unchecked Sendable {
         virtualMachine = vm
         context = ctx
         isFunctionHelper = ctx.evaluateScript("(function(v){return typeof v === 'function'})")
+        stringify = ctx.evaluateScript("JSON.stringify.bind(JSON)")
 
         ctx.exceptionHandler = { [weak self] _, exception in
             guard let self, !self.isShutDown else { return }
@@ -297,8 +318,9 @@ private final class PluginHostProcess: @unchecked Sendable {
             self.send(.log(.init(level: "error", message: msg)))
         }
 
-        if approvedPermissions.contains("network") {
-            httpClient = PinnedHTTPSClient()
+        if hasPermission("network") || hasPermission("network.lan") {
+            let lan = hasPermission("network.lan") ? payload.approvedLANEndpoints ?? [] : []
+            httpClient = PinnedHTTPSClient(allowsPublicHTTPS: hasPermission("network"), lanEndpoints: lan)
         }
 
         injectTimers(into: ctx)
@@ -315,6 +337,69 @@ private final class PluginHostProcess: @unchecked Sendable {
         }
 
         send(.initialized(.init(ok: true, menuItems: registeredMenuItems, error: nil)))
+    }
+
+    private func boundedJSON(_ value: JSValue) -> Data? {
+        guard let result = stringify?.call(withArguments: [value]), result.isString, let string = result.toString(),
+              string.utf8.count <= PluginRPCRequest.maxBytes else { return nil }
+        return Data(string.utf8)
+    }
+
+    private func performRPC(_ request: PluginRPCRequest) {
+        guard !isShutDown, request.valid, incomingRPC[request.requestID] == nil else { return }
+        guard let handler = rpcHandlers[request.method] else {
+            send(.rpcResponse(.init(requestID: request.requestID, error: "未知 RPC 方法"))); return
+        }
+        guard incomingRPC.count < PluginRPCRequest.maxPending else {
+            send(.rpcResponse(.init(requestID: request.requestID, error: "并发 RPC 已达上限"))); return
+        }
+        let requestID = request.requestID
+        let generation = UUID()
+        incomingRPC[requestID] = generation
+        let respond: @convention(block) (JSValue) -> Void = { [weak self] value in
+            guard let self, self.incomingRPC[requestID] == generation else { return }
+            self.incomingRPC[requestID] = nil
+            guard let json = self.boundedJSON(value), let result = try? self.decoder.decode(PluginIPCValue.self, from: json) else {
+                self.send(.rpcResponse(.init(requestID: requestID, error: "无效或过大的 RPC 结果"))); return
+            }
+            self.send(.rpcResponse(.init(requestID: requestID, result: result)))
+        }
+        let operation = "rpc:\(requestID)"
+        send(.timerBusy(operation: operation))
+        defer { send(.timerIdle(operation: operation)) }
+        lastException = nil
+        let result = handler.call(withArguments: [request.params.mapValues(\.foundationObject), unsafeBitCast(respond, to: AnyObject.self)])
+        if let result, !result.isUndefined {
+            if result.isObject, let then = result.forProperty("then"), isCallable(then) {
+                let reject: @convention(block) (JSValue) -> Void = { [weak self] _ in
+                    guard let self, self.incomingRPC[requestID] == generation else { return }
+                    self.incomingRPC[requestID] = nil
+                    self.send(.rpcResponse(.init(requestID: requestID, error: "插件执行 RPC 失败")))
+                }
+                _ = result.invokeMethod("then", withArguments: [unsafeBitCast(respond, to: AnyObject.self), unsafeBitCast(reject, to: AnyObject.self)])
+            } else {
+                respond(result)
+            }
+        }
+        if lastException != nil, incomingRPC[requestID] == generation {
+            incomingRPC[requestID] = nil
+            send(.rpcResponse(.init(requestID: requestID, error: "插件执行 RPC 失败")))
+        }
+        if incomingRPC[requestID] == generation {
+            jsQueue.asyncAfter(deadline: .now() + PluginRPCRequest.deadline) { [weak self] in
+                guard let self, self.incomingRPC[requestID] == generation else { return }
+                self.incomingRPC[requestID] = nil
+                self.send(.rpcResponse(.init(requestID: requestID, error: "RPC 超时")))
+            }
+        }
+    }
+
+    private func completeOutgoingRPC(_ response: PluginRPCResponse) {
+        guard !isShutDown, let callback = outgoingRPC.removeValue(forKey: response.requestID) else { return }
+        let operation = "rpcReply:\(response.requestID)"
+        send(.timerBusy(operation: operation))
+        defer { send(.timerIdle(operation: operation)) }
+        _ = callback.call(withArguments: [response.result?.foundationObject ?? NSNull(), response.error as Any? ?? NSNull()])
     }
 
     private func performDispatchEvent(_ payload: PluginHostRequest.EventPayload) {
@@ -385,10 +470,69 @@ private final class PluginHostProcess: @unchecked Sendable {
         ff.setObject(makeMenuObject(in: ctx), forKeyedSubscript: "menu" as NSString)
         ff.setObject(makePreferencesObject(in: ctx), forKeyedSubscript: "preferences" as NSString)
         ff.setObject(makeConsoleObject(in: ctx), forKeyedSubscript: "console" as NSString)
-        if hasPermission("network") {
+        ff.setObject(makeRPCObject(in: ctx), forKeyedSubscript: "rpc" as NSString)
+        for kind in PluginExtensionKind.allCases where hasPermission(kind.permission) {
+            ff.setObject(makeRegistrationObject(kind: kind, in: ctx), forKeyedSubscript: (kind == .panel ? "ui" : kind.rawValue) as NSString)
+        }
+        if hasPermission("network") || hasPermission("network.lan") {
             ff.setObject(makeHTTPObject(in: ctx), forKeyedSubscript: "http" as NSString)
         }
         ctx.setObject(ff, forKeyedSubscript: "ff" as NSString)
+    }
+
+    private func makeRPCObject(in ctx: JSContext) -> JSValue? {
+        guard let object = JSValue(newObjectIn: ctx) else { return nil }
+        let handle: @convention(block) (String, JSValue) -> Bool = { [weak self] method, handler in
+            guard let self, self.rpcHandlers.count < 64, !method.hasPrefix("ext."),
+                  PluginRPCRequest.validIdentifier(method), self.rpcHandlers[method] == nil, self.isCallable(handler) else { return false }
+            self.rpcHandlers[method] = handler
+            return true
+        }
+        let call: @convention(block) (String, JSValue, JSValue) -> Bool = { [weak self] method, params, callback in
+            guard let self, self.outgoingRPC.count < PluginRPCRequest.maxPending, self.isCallable(callback),
+                  let json = self.boundedJSON(params), let object = try? self.decoder.decode([String: PluginIPCValue].self, from: json) else { return false }
+            let id = UUID().uuidString
+            let request = PluginRPCRequest(requestID: id, method: method, params: object)
+            guard request.valid else { return false }
+            self.outgoingRPC[id] = callback
+            self.send(.rpcRequest(request))
+            self.jsQueue.asyncAfter(deadline: .now() + PluginRPCRequest.deadline) { [weak self] in
+                self?.completeOutgoingRPC(.init(requestID: id, error: "宿主 RPC 超时"))
+            }
+            return true
+        }
+        object.setObject(unsafeBitCast(handle, to: AnyObject.self), forKeyedSubscript: "handle" as NSString)
+        object.setObject(unsafeBitCast(call, to: AnyObject.self), forKeyedSubscript: "call" as NSString)
+        return object
+    }
+
+    private func makeRegistrationObject(kind: PluginExtensionKind, in ctx: JSContext) -> JSValue? {
+        guard let object = JSValue(newObjectIn: ctx) else { return nil }
+        let register: @convention(block) (JSValue) -> Bool = { [weak self] value in
+            guard let self, self.registeredExtensions.count < 16,
+                  let id = value.forProperty("id"), id.isString, let identifier = id.toString(),
+                  let title = value.forProperty(kind == .panel ? "title" : "name"), title.isString,
+                  let name = title.toString() else { return false }
+            let handlers: [String: JSValue] = Dictionary(uniqueKeysWithValues: kind.operations.compactMap { key in
+                guard let handler = value.forProperty(key), self.isCallable(handler) else { return nil }
+                return (key, handler)
+            })
+            var fields: [PluginExtensionDescriptor.Field] = []
+            if kind == .panel, let value = value.forProperty("fields"), !value.isUndefined {
+                guard let data = self.boundedJSON(value),
+                      let parsed = try? self.decoder.decode([PluginExtensionDescriptor.Field].self, from: data) else { return false }
+                fields = parsed
+            }
+            let descriptor = PluginExtensionDescriptor(kind: kind, id: identifier, title: name,
+                                                        operations: handlers.keys.sorted(), fields: fields)
+            guard descriptor.valid, !self.registeredExtensions.contains(where: { $0.kind == kind && $0.id == identifier }) else { return false }
+            for (operation, handler) in handlers { self.rpcHandlers[descriptor.method(operation)] = handler }
+            self.registeredExtensions.append(descriptor)
+            self.send(.extensions(self.registeredExtensions))
+            return true
+        }
+        object.setObject(unsafeBitCast(register, to: AnyObject.self), forKeyedSubscript: (kind == .panel ? "registerPanel" : "register") as NSString)
+        return object
     }
 
     private func makeCoreObject(in ctx: JSContext) -> JSValue? {
@@ -498,6 +642,12 @@ private final class PluginHostProcess: @unchecked Sendable {
         obj.setObject(unsafeBitCast(rate, to: AnyObject.self), forKeyedSubscript: "rate" as NSString)
         obj.setObject(unsafeBitCast(volume, to: AnyObject.self), forKeyedSubscript: "volume" as NSString)
         obj.setObject(unsafeBitCast(title, to: AnyObject.self), forKeyedSubscript: "title" as NSString)
+        let mediaInfo: @convention(block) () -> [String: Any] = { [weak self] in
+            guard let self, self.hasPermission("playback.read") else { return [:] }
+            return ["title": self.playerSnapshot.title, "duration": self.playerSnapshot.duration,
+                    "audioTrackCount": self.playerSnapshot.audioTracks.count, "subtitleTrackCount": self.playerSnapshot.subtitleTracks.count]
+        }
+        obj.setObject(unsafeBitCast(mediaInfo, to: AnyObject.self), forKeyedSubscript: "mediaInfo" as NSString)
         obj.setObject(unsafeBitCast(audioTracks, to: AnyObject.self), forKeyedSubscript: "audioTracks" as NSString)
         obj.setObject(unsafeBitCast(subtitleTracks, to: AnyObject.self), forKeyedSubscript: "subtitleTracks" as NSString)
         obj.setObject(unsafeBitCast(playPause, to: AnyObject.self), forKeyedSubscript: "playPause" as NSString)
@@ -634,15 +784,40 @@ private final class PluginHostProcess: @unchecked Sendable {
         guard let obj = JSValue(newObjectIn: ctx) else { return nil }
 
         let get: @convention(block) (String, JSValue) -> Void = { [weak self] urlString, callback in
-            guard let self, !self.isShutDown, self.requirePermission("network", action: "发起 GET 请求") else { return }
+            guard let self, !self.isShutDown else { return }
             self.performHTTP(method: "GET", urlString: urlString, body: nil, callback: callback)
         }
         let post: @convention(block) (String, JSValue, JSValue) -> Void = { [weak self] urlString, body, callback in
-            guard let self, !self.isShutDown, self.requirePermission("network", action: "发起 POST 请求") else { return }
+            guard let self, !self.isShutDown else { return }
             let bodyString = (body.isNull || body.isUndefined) ? nil : body.toString()
             self.performHTTP(method: "POST", urlString: urlString, body: bodyString, callback: callback)
         }
 
+        let request: @convention(block) (JSValue, JSValue) -> Void = { [weak self] options, callback in
+            guard let self, !self.isShutDown else { return }
+            guard let url = options.forProperty("url"), url.isString, let urlString = url.toString() else {
+                self.deliverHTTPError("缺少有效的请求 URL", callback: callback)
+                return
+            }
+            var headers: [String: String] = [:]
+            if let value = options.forProperty("headers"), !value.isUndefined, !value.isNull {
+                guard let supplied = value.toDictionary() as? [String: String] else {
+                    self.deliverHTTPError("请求头必须由字符串键值组成", callback: callback)
+                    return
+                }
+                headers = supplied
+            }
+            let methodOption = options.forProperty("method")
+            let method = methodOption?.isString == true ? methodOption?.toString() ?? "GET" : "GET"
+            let responseOption = options.forProperty("responseType")
+            let base64 = responseOption?.isString == true && responseOption?.toString() == "base64"
+            let bodyOption = options.forProperty("body")
+            let body = bodyOption?.isUndefined == false && bodyOption?.isNull == false ? bodyOption?.toString() : nil
+            self.performHTTP(method: method, urlString: urlString, body: body, headers: headers,
+                             base64: base64, callback: callback)
+        }
+
+        obj.setObject(unsafeBitCast(request, to: AnyObject.self), forKeyedSubscript: "request" as NSString)
         obj.setObject(unsafeBitCast(get, to: AnyObject.self), forKeyedSubscript: "get" as NSString)
         obj.setObject(unsafeBitCast(post, to: AnyObject.self), forKeyedSubscript: "post" as NSString)
         return obj
@@ -752,12 +927,16 @@ private final class PluginHostProcess: @unchecked Sendable {
 
     // MARK: - HTTP Bridge
 
-    private func performHTTP(method: String, urlString: String, body: String?, callback: JSValue) {
+    private func deliverHTTPError(_ error: String, callback: JSValue) {
+        guard isCallable(callback) else { return }
+        _ = callback.call(withArguments: [["ok": false, "status": 0, "body": "", "error": error]])
+    }
+
+    private func performHTTP(method: String, urlString: String, body: String?, headers: [String: String] = [:],
+                             base64: Bool = false, callback: JSValue) {
         guard !isShutDown else { return }
         guard let client = httpClient else {
-            if isCallable(callback) {
-                _ = callback.call(withArguments: [["ok": false, "status": 0, "body": "", "error": "网络客户端未初始化"]])
-            }
+            deliverHTTPError("网络客户端未初始化", callback: callback)
             return
         }
 
@@ -775,19 +954,23 @@ private final class PluginHostProcess: @unchecked Sendable {
         let capturedEpoch = activePlaybackEpoch
         let capturedWindow = activeWindowID
 
-        client.perform(method: method, urlString: urlString, body: body) { [weak self] response in
+        client.perform(method: method, urlString: urlString, body: body, headers: headers) { [weak self] response in
             guard let self else { return }
             self.jsQueue.async { [weak self] in
                 guard let self, !self.isShutDown else { return }
                 guard let callbackID, let cb = self.httpCallbacks.removeValue(forKey: callbackID) else { return }
 
+                let invalidText = !base64 && response.rawBody.map { !$0.isEmpty && response.body.isEmpty } == true
                 var dict: [String: Any] = [
-                    "ok": response.ok,
+                    "ok": response.ok && !invalidText,
                     "status": response.status,
-                    "body": response.body
+                    "body": base64 ? "" : response.body
                 ]
+                if base64, let raw = response.rawBody { dict["bodyBase64"] = raw.base64EncodedString() }
                 if let err = response.error {
                     dict["error"] = err
+                } else if invalidText {
+                    dict["error"] = "响应不是 UTF-8 文本，请显式请求 Base64"
                 }
 
                 let op = "httpCallback:\(callbackID)"
@@ -915,7 +1098,7 @@ private final class PluginHostProcess: @unchecked Sendable {
             if payload.ok {
                 lastSentMenuItems = payload.menuItems
             }
-        case .ack, .timerBusy, .timerIdle:
+        case .ack, .timerBusy, .timerIdle, .rpcRequest, .rpcResponse, .extensions:
             break
         }
 

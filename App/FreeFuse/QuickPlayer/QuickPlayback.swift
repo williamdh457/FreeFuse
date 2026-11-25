@@ -58,7 +58,8 @@ final class QuickPlayback: PlayerHost {
 
     private func openVideo(_ url: URL, history: [URL], queue: [URL]) {
         if let existing = players.first(where: { $0.current == .url(url) }) {
-            existing.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return
+            AppLaunchPolicy.presentWindow(existing.window)
+            return
         }
         let c = PlayerController(host: self)
         if let last = players.last?.window.frame { c.window.setFrameOrigin(NSPoint(x: last.minX + 28, y: last.minY - 28)) }
@@ -153,23 +154,21 @@ final class QuickPlayback: PlayerHost {
         for c in players { c.applyPreferences(p) }
     }
 
-    func makeSession(_ item: QueueItem, start: Double?, options: ServerPlaybackOptions) async throws -> any PlaybackDriver {
-        guard case .url(let url) = item else { throw BackendError.invalidResource }
+    func makeSession(_ item: QueueItem, start: Double?, options: ServerPlaybackOptions, profileID: Int64) async throws -> any PlaybackDriver {
+        guard case .url(let url, _) = item else { throw BackendError.invalidResource }
         var position = start ?? 0
-        if start == nil, prefs.resumeMode != .restart, let saved = QuickProgressStore.shared.position(for: url) { position = saved }
-        return LocalPlaybackSession(url: url, start: position, sidecar: autoSidecar(for: url), rememberProgress: true)
+        if start == nil, prefs.resumeMode != .restart, let saved = QuickProgressStore.shared.position(for: url, profileID: profileID) { position = saved }
+        return LocalPlaybackSession(url: url, start: position, sidecar: autoSidecar(for: url), rememberProgress: true, profileID: profileID)
     }
 
     func sidecarSubtitles(for item: QueueItem) -> [URL] {
-        guard case .url(let url) = item else { return [] }
+        guard case .url(let url, _) = item else { return [] }
         return Self.sidecars(for: url)
     }
 
     func openSubtitlesClient() -> OpenSubtitlesClient? {
         if let m = AppModel.loaded { return m.backend.openSubtitlesClient() }
-        guard let c = BackendSecrets().openSubtitles() else { return nil }
-        let cache = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/FreeFuse/QuickPlayer")
-        return OpenSubtitlesClient(apiKey: c.apiKey, username: c.username, password: c.password, cacheDirectory: cache)
+        return BackendSecrets().makeOpenSubtitlesClient(cacheDirectory: CacheGovernance.defaultL3Directory)
     }
 
     func playerDidClose(_ player: PlayerController) {

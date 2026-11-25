@@ -376,11 +376,13 @@ struct PillPicker<T: Hashable>: View {
     }
 }
 
-/// Episode tile for the season shelf: still with progress, "1. Title", runtime, short synopsis.
-struct EpisodeCard: View {
+/// Episode tile for the season shelf: still with progress, "1. Title", runtime, short synopsis, and optional source footer.
+struct EpisodeCard<Footer: View>: View {
     let still: ArtworkSource
+    var fallbacks: [ArtworkSource] = []
     let number: Int?
     let title: String
+    var placeholderTitle: String? = nil
     var meta: String? = nil
     var overview: String? = nil
     var progress: Double? = nil
@@ -388,56 +390,104 @@ struct EpisodeCard: View {
     var available = true
     /// Present, but its only copies are on offline sources.
     var offline = false
+    /// Missing in the currently focused single source (still available in other sources).
+    var missingInSource = false
     var spoiler = false
     var isNext = false
     var width: CGFloat = 300
     /// Infuse: tapping the still plays, tapping the text below opens the episode page.
     var onPlay: (() -> Void)? = nil
     var onInfo: (() -> Void)? = nil
+    @ViewBuilder var footer: () -> Footer
     @EnvironmentObject var model: AppModel
     @State private var hover = false
     @State private var hoverText = false
 
+    init(still: ArtworkSource, fallbacks: [ArtworkSource] = [], number: Int?, title: String,
+         placeholderTitle: String? = nil, meta: String? = nil, overview: String? = nil,
+         progress: Double? = nil, watched: Bool = false, available: Bool = true,
+         offline: Bool = false, missingInSource: Bool = false, spoiler: Bool = false,
+         isNext: Bool = false, width: CGFloat = 300,
+         onPlay: (() -> Void)? = nil, onInfo: (() -> Void)? = nil,
+         @ViewBuilder footer: @escaping () -> Footer) {
+        self.still = still; self.fallbacks = fallbacks; self.number = number; self.title = title
+        self.placeholderTitle = placeholderTitle; self.meta = meta; self.overview = overview
+        self.progress = progress; self.watched = watched; self.available = available
+        self.offline = offline; self.missingInSource = missingInSource; self.spoiler = spoiler
+        self.isNext = isNext; self.width = width; self.onPlay = onPlay; self.onInfo = onInfo
+        self.footer = footer
+    }
+
     var body: some View {
+        let dimmed = !available || offline || missingInSource
         VStack(alignment: .leading, spacing: 6) {
-            ArtworkImage(source: still, placeholderSymbol: "play.rectangle", blur: spoiler)
+            ArtworkImage(source: still, fallbacks: fallbacks, placeholderSymbol: "play.rectangle",
+                         placeholderTitle: placeholderTitle ?? title, blur: spoiler, isOffline: dimmed)
                 .frame(width: width, height: width * 9 / 16)
                 .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
                 .overlay(alignment: .topTrailing) { if model.prefs.watchedIndicators && watched { WatchBadge(watched: true) } }
                 .overlay { if hover && playable { Image(systemName: "play.fill").font(.system(size: 26)).foregroundStyle(.white).shadow(radius: 6) } }
-                .grayscale(offline ? 1 : 0)
-                .opacity(playable ? 1 : 0.45)
-                .overlay(alignment: .topLeading) { if offline { OfflineBadge() } }
+                .offlineStyle(dimmed, badgeText: badgeText, badgeSymbol: badgeSymbol)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.accent, lineWidth: isNext ? 2.5 : 0))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.accent, lineWidth: isNext && playable ? 2.5 : 0))
                 .shadow(color: .black.opacity(hover ? 0.25 : 0.1), radius: hover ? 10 : 4, y: 2)
                 .scaleEffect(hover ? 1.02 : 1).animation(.easeOut(duration: 0.15), value: hover)
                 .contentShape(Rectangle())
                 .onHover { hover = $0 }
-                .onTapGesture { if playable { onPlay?() } }
-            VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text([number.map { "\($0)." }, title].compactMap { $0 }.joined(separator: " "))
-                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                if !available { Text("不可用").font(.system(size: 10, weight: .semibold)).foregroundStyle(.red) }
-                else if offline { Text("离线").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
-            }
-            if let meta, !meta.isEmpty { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
-            if let overview, !overview.isEmpty {
-                Text(spoiler ? "简介已隐藏（防剧透）" : overview).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            }
+                .onTapGesture {
+                    if playable { onPlay?() }
+                    else { onInfo?() }
+                }
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text([number.map { "\($0)." }, title].compactMap { $0 }.joined(separator: " "))
+                        .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    if !available { Text("不可用").font(.system(size: 10, weight: .semibold)).foregroundStyle(.red) }
+                    else if missingInSource { Text("此源无").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
+                    else if offline { Text("离线").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
+                }
+                if let meta, !meta.isEmpty { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+                if let overview, !overview.isEmpty {
+                    Text(spoiler ? "简介已隐藏（防剧透）" : overview).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                }
             }
             .frame(width: width, alignment: .leading)
             .contentShape(Rectangle())
             .opacity(hoverText && onInfo != nil ? 0.7 : 1)
             .onHover { hoverText = $0 }
             .onTapGesture { onInfo?() }
+            footer()
         }
         .frame(width: width, alignment: .leading)
     }
 
-    private var playable: Bool { available && !offline }
+    private var playable: Bool { available && !offline && !missingInSource }
+    private var badgeText: String {
+        if !available { "不可用" }
+        else if missingInSource { "此源无" }
+        else { "离线" }
+    }
+    private var badgeSymbol: String {
+        if !available { "exclamationmark.triangle" }
+        else if missingInSource { "tray" }
+        else { "wifi.slash" }
+    }
+}
+
+extension EpisodeCard where Footer == EmptyView {
+    init(still: ArtworkSource, fallbacks: [ArtworkSource] = [], number: Int?, title: String,
+         placeholderTitle: String? = nil, meta: String? = nil, overview: String? = nil,
+         progress: Double? = nil, watched: Bool = false, available: Bool = true,
+         offline: Bool = false, missingInSource: Bool = false, spoiler: Bool = false,
+         isNext: Bool = false, width: CGFloat = 300,
+         onPlay: (() -> Void)? = nil, onInfo: (() -> Void)? = nil) {
+        self.init(still: still, fallbacks: fallbacks, number: number, title: title,
+                  placeholderTitle: placeholderTitle, meta: meta, overview: overview,
+                  progress: progress, watched: watched, available: available,
+                  offline: offline, missingInSource: missingInSource, spoiler: spoiler,
+                  isNext: isNext, width: width, onPlay: onPlay, onInfo: onInfo) { EmptyView() }
+    }
 }
 
 /// Full-width orange bar flush with the bottom edge of a card (Infuse continue-watching style).

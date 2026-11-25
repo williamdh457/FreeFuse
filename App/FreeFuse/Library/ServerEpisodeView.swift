@@ -16,12 +16,12 @@ struct ServerEpisodeView: View {
     @State private var isFavorite = false
 
     var body: some View {
-        let e = current ?? item
+        let e = model.serverItemForProfile(current ?? item)
         let resuming = !e.isPlayed && e.playbackPosition > 5
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                PrePlayHero(backdrop: e.backdropURL.map { .remote($0) } ?? show?.backdropURL.map { .remote($0) },
-                            wash: .remote(show?.posterURL ?? e.posterURL),
+                PrePlayHero(backdrop: e.backdropURL.map { .server($0, connectionID: connectionID) } ?? show?.backdropURL.map { .server($0, connectionID: connectionID) },
+                            wash: .server(show?.posterURL ?? e.posterURL, connectionID: connectionID),
                             title: e.seriesTitle ?? show?.title ?? e.title,
                             heading: heading(e), facts: facts(e), badges: badges(e), overview: e.overview,
                             ratings: (model.prefs.showsRatings(series: true) && model.prefs.allowsRating("tmdb")) ? (e.rating.map { [HeroRating(source: "评分", value: String(format: "%.1f", $0))] } ?? []) : [],
@@ -30,10 +30,17 @@ struct ServerEpisodeView: View {
                             spoiler: model.prefs.hideSpoilers && !e.isPlayed && !resuming,
                             restart: resuming ? { play(e, start: 0) } : nil,
                             play: { play(e, start: nil) }) {
-                    CircleButton(symbol: "eye", help: e.isPlayed ? "标为未观看" : "标为已观看", active: e.isPlayed) {
-                        Task {
-                            try? await model.backend.server(connectionID: connectionID).setPlayed(!e.isPlayed, itemID: e.id)
-                            await reload()
+                    if e.isPlayable {
+                        CircleButton(symbol: "arrow.down.circle", help: "下载到本机") {
+                            model.downloadServer(connectionID, e, versionID: version)
+                        }
+                    }
+                    if model.usesServerWatchState {
+                        CircleButton(symbol: "eye", help: e.isPlayed ? "标为未观看" : "标为已观看", active: e.isPlayed) {
+                            Task {
+                                await model.markServerPlayed(e, connectionID: connectionID)
+                                await reload()
+                            }
                         }
                     }
                     if let libraryRef {

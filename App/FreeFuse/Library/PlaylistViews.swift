@@ -39,6 +39,17 @@ extension PlaylistEntry {
         }
     }
 
+    /// Ordered fallback chain for 16:9 landscape cards (still → backdrop → poster).
+    var landscapeFallbacks: [ArtworkSource] {
+        var out: [ArtworkSource] = []
+        if backdropURL != nil || backdropPath != nil {
+            let bd: ArtworkSource = .backdrop(url: backdropURL, path: backdropPath)
+            if bd != landscapeSource { out.append(bd) }
+        }
+        if cardSource != landscapeSource { out.append(cardSource) }
+        return out
+    }
+
     /// Full-bleed hero art. A movie without a real backdrop uses its poster as the blurred wash instead.
     var heroBackdrop: ArtworkSource? {
         switch ref {
@@ -387,8 +398,8 @@ struct PlaylistDetailView: View {
 
     /// Most recent playable in-progress entry; otherwise the first playable entry; otherwise the first entry.
     private var heroFeatured: PlaylistEntry? {
-        if let firstPlayable = entries.first(where: { $0.isAvailable && !$0.isOffline }) {
-            let inProgress = entries.filter { $0.isAvailable && !$0.isOffline && $0.isInProgress }.sorted {
+        if let firstPlayable = entries.first(where: { model.isPlayable($0) }) {
+            let inProgress = entries.filter { model.isPlayable($0) && $0.isInProgress }.sorted {
                 let a = $0.lastPlayedAt ?? .distantPast
                 let b = $1.lastPlayedAt ?? .distantPast
                 return a == b ? $0.item.position < $1.item.position : a > b
@@ -434,7 +445,7 @@ struct PlaylistDetailView: View {
     @ViewBuilder private var hero: some View {
         if let featured = heroFeatured {
             let resuming = featured.isInProgress
-            let playable = featured.isAvailable && !featured.isOffline
+            let playable = model.isPlayable(featured)
             let resumeDetail: String? = (playable && resuming && featured.position > 0) ? formatTime(featured.position) : nil
             let heroProgress: Double? = (playable && resuming) ? (featured.progress ?? 0.06) : nil
             let restart: (() -> Void)? = (playable && resuming)
@@ -612,7 +623,7 @@ struct PlaylistDetailView: View {
     }
 
     private func play(_ entry: PlaylistEntry) {
-        guard entry.isAvailable, !entry.isOffline else {
+        guard model.isPlayable(entry) else {
             model.lastError = "此项当前不可播放。"
             return
         }
@@ -668,21 +679,23 @@ private struct PlaylistContinueCard: View {
     }
 
     var body: some View {
-        LandscapeCard(source: entry.landscapeSource, title: title, subtitle: subtitle,
-                      progress: entry.progress, offline: entry.isOffline, width: width,
+        let playable = model.isPlayable(entry)
+        let effectiveOffline = !playable
+        LandscapeCard(source: entry.landscapeSource, fallbacks: entry.landscapeFallbacks, title: title, subtitle: subtitle,
+                      progress: entry.progress, offline: effectiveOffline, width: width,
                       onPlay: { play() }, onInfo: { model.path.append(entry.page) })
             .contextMenu {
                 Button("从头播放") { model.playPlaylist(entries, from: entry, startOverride: 0) }
-                    .disabled(!entry.isAvailable || entry.isOffline)
+                    .disabled(effectiveOffline)
                 Button("从播放列表移除", role: .destructive, action: onRemove)
                 Divider()
                 LibraryItemMenu(ref: entry.ref, watched: entry.isWatched,
-                                isFavorite: entry.isFavorite, showsPlayback: false)
+                                isFavorite: entry.isFavorite, showsPlayback: false, isOffline: effectiveOffline)
             }
     }
 
     private func play() {
-        guard entry.isAvailable, !entry.isOffline else {
+        guard model.isPlayable(entry) else {
             model.lastError = "此项当前不可播放。"
             return
         }
@@ -757,23 +770,31 @@ private struct PlaylistEntryRow: View {
         .contextMenu { menu }
     }
 
+    private var playable: Bool {
+        model.isPlayable(entry)
+    }
+
     private var thumbnail: some View {
-        ArtworkImage(source: entry.landscapeSource, placeholderSymbol: "play.rectangle", blur: blur)
+        let effectiveOffline = !playable
+        return ArtworkImage(source: entry.landscapeSource, fallbacks: entry.landscapeFallbacks,
+                            placeholderSymbol: "play.rectangle", placeholderTitle: entry.seriesTitle ?? entry.rowTitle,
+                            blur: blur, isOffline: effectiveOffline)
             .frame(width: 176, height: 99)
             .overlay(alignment: .bottom) {
                 if let p = entry.progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) }
             }
             .overlay {
-                if hover && entry.isAvailable && !entry.isOffline {
+                if hover && playable {
                     Image(systemName: "play.fill").font(.system(size: 24))
                         .foregroundStyle(.white).shadow(color: .black.opacity(0.5), radius: 5)
                 }
             }
-            .offlineStyle(entry.isOffline)
-            .opacity(entry.isAvailable ? 1 : 0.45)
+            .offlineStyle(effectiveOffline,
+                          badgeText: entry.isAvailable ? "离线" : "不可用",
+                          badgeSymbol: entry.isAvailable ? "wifi.slash" : "exclamationmark.triangle")
             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
             .contentShape(Rectangle())
-            .onTapGesture { if entry.isAvailable && !entry.isOffline { onPlay() } }
+            .onTapGesture { if playable { onPlay() } }
     }
 
     private var dragHandle: some View {
@@ -787,8 +808,9 @@ private struct PlaylistEntryRow: View {
     }
 
     @ViewBuilder private var menu: some View {
-        Button("播放", action: onPlay).disabled(!entry.isAvailable || entry.isOffline)
-        Button("从头播放", action: onPlayFromStart).disabled(!entry.isAvailable || entry.isOffline)
+        let effectiveOffline = !playable
+        Button("播放", action: onPlay).disabled(effectiveOffline)
+        Button("从头播放", action: onPlayFromStart).disabled(effectiveOffline)
         Divider()
         Button("前往详情", action: onInfo)
         Divider()
@@ -797,7 +819,7 @@ private struct PlaylistEntryRow: View {
         if let onMoveDown { Button("下移", action: onMoveDown) }
         Divider()
         LibraryItemMenu(ref: entry.ref, watched: entry.isWatched,
-                        isFavorite: entry.isFavorite, showsPlayback: false)
+                        isFavorite: entry.isFavorite, showsPlayback: false, isOffline: effectiveOffline)
     }
 }
 

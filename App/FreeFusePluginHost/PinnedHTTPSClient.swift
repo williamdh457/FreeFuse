@@ -16,6 +16,7 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         let status: Int
         let body: String
         let error: String?
+        var rawBody: Data? = nil
     }
 
     enum ResolvedAddress: Equatable, Sendable {
@@ -31,13 +32,17 @@ final class PinnedHTTPSClient: @unchecked Sendable {
 
     private final class ActiveRequest: @unchecked Sendable {
         let id: Int
+        let origin: URL
+        let headers: [String: String]
         var connection: NWConnection?
         var deadlineWork: DispatchWorkItem?
         var completed = false
         let completion: @Sendable (Response) -> Void
 
-        init(id: Int, completion: @escaping @Sendable (Response) -> Void) {
+        init(id: Int, origin: URL, headers: [String: String], completion: @escaping @Sendable (Response) -> Void) {
             self.id = id
+            self.origin = origin
+            self.headers = headers
             self.completion = completion
         }
     }
@@ -60,6 +65,8 @@ final class PinnedHTTPSClient: @unchecked Sendable {
     let maxResponseBodyBytes: Int
     let maxRedirectHops: Int
     let requestTimeoutSeconds: TimeInterval
+    private let allowsPublicHTTPS: Bool
+    private let lanEndpoints: Set<String>
 
     #if FREEFUSE_PLUGIN_HOST_TESTING
     /// 仅测试构建可用：允许指定合成测试域名映射到指定测试 IP（其余所有域名与重定向目标仍走真实 SSRF 校验）。
@@ -76,7 +83,9 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         maxRequestBodyBytes: Int = PluginIPCLimits.maxRequestBodyBytes,
         maxResponseBodyBytes: Int = PluginIPCLimits.maxResponseBodyBytes,
         maxRedirectHops: Int = PluginIPCLimits.maxRedirectHops,
-        requestTimeoutSeconds: TimeInterval = PluginIPCLimits.requestTimeoutSeconds
+        requestTimeoutSeconds: TimeInterval = PluginIPCLimits.requestTimeoutSeconds,
+        allowsPublicHTTPS: Bool = true,
+        lanEndpoints: [String] = []
     ) {
         self.maxConcurrentRequests = maxConcurrentRequests
         self.maxConcurrentDNSLookups = max(1, maxConcurrentDNSLookups)
@@ -85,7 +94,10 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         self.maxResponseBodyBytes = maxResponseBodyBytes
         self.maxRedirectHops = maxRedirectHops
         self.requestTimeoutSeconds = requestTimeoutSeconds
+        self.allowsPublicHTTPS = allowsPublicHTTPS
+        self.lanEndpoints = Set(lanEndpoints.prefix(16).filter(PluginLANPolicy.isExactEndpoint))
     }
+
 
     deinit {
         cancelAll()
@@ -95,6 +107,7 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         method: String,
         urlString: String,
         body: String?,
+        headers: [String: String] = [:],
         completion: @escaping @Sendable (Response) -> Void
     ) {
         let normalizedMethod = method.uppercased()
@@ -103,10 +116,19 @@ final class PinnedHTTPSClient: @unchecked Sendable {
             return
         }
 
-        guard let url = URL(string: urlString),
-              url.scheme?.lowercased() == "https",
+        guard let url = URL(string: urlString), url.user == nil, url.password == nil, url.fragment == nil,
               let rawHost = url.host, !rawHost.isEmpty else {
-            completion(Response(ok: false, status: 0, body: "", error: "仅支持有效的 HTTPS URL"))
+            completion(Response(ok: false, status: 0, body: "", error: "无效的请求 URL"))
+            return
+        }
+        let local = url.scheme?.lowercased() == "http" && url.port.map { lanEndpoints.contains("\(rawHost):\($0)") } == true
+        guard local || (allowsPublicHTTPS && url.scheme?.lowercased() == "https") else {
+            completion(Response(ok: false, status: 0, body: "", error: "未授权的网络地址"))
+            return
+        }
+
+        guard let headers = Self.validatedHeaders(headers) else {
+            completion(Response(ok: false, status: 0, body: "", error: "自定义 HTTP 请求头无效或超过限制"))
             return
         }
 
@@ -136,7 +158,7 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         }
         let reqID = nextRequestID
         nextRequestID += 1
-        let active = ActiveRequest(id: reqID, completion: completion)
+        let active = ActiveRequest(id: reqID, origin: url, headers: headers, completion: completion)
         let deadlineWork = DispatchWorkItem { [weak self] in
             self?.finishRequest(id: reqID, response: Response(ok: false, status: 0, body: "", error: "网络请求超时"))
         }
@@ -146,6 +168,11 @@ final class PinnedHTTPSClient: @unchecked Sendable {
 
         networkQueue.asyncAfter(deadline: .now() + requestTimeoutSeconds, execute: deadlineWork)
 
+        if local, let port = url.port, let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) {
+            connectPinned(requestID: reqID, method: normalizedMethod, url: url, originalHost: rawHost,
+                          port: nwPort, portNumber: port, pinnedAddress: .ipv4(rawHost), bodyData: bodyData, redirectCount: 0)
+            return
+        }
         executeHop(
             requestID: reqID,
             method: normalizedMethod,
@@ -183,7 +210,7 @@ final class PinnedHTTPSClient: @unchecked Sendable {
     ) {
         guard isRequestActive(requestID) else { return }
 
-        guard url.scheme?.lowercased() == "https",
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               let rawHost = url.host, !rawHost.isEmpty else {
             finishRequest(id: requestID, response: Response(ok: false, status: 0, body: "", error: "仅允许 HTTPS 协议"))
             return
@@ -286,38 +313,43 @@ final class PinnedHTTPSClient: @unchecked Sendable {
             nwHost = .ipv6(addr)
         }
 
-        let tlsOptions = NWProtocolTLS.Options()
-        sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
-        // 显式设置 TLS SNI 为原始主机名
-        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, originalHost)
-
-        #if FREEFUSE_PLUGIN_HOST_TESTING
-        let testAnchors = self.testAnchorCertificates
-        #endif
-
-        // 显式绑定原始主机名执行 SSL 证书校验
-        sec_protocol_options_set_verify_block(
-            tlsOptions.securityProtocolOptions,
-            { _, secTrust, complete in
-                let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
-                let policy = SecPolicyCreateSSL(true, originalHost as CFString)
-                SecTrustSetPolicies(trust, policy)
-                #if FREEFUSE_PLUGIN_HOST_TESTING
-                if !testAnchors.isEmpty {
-                    SecTrustSetAnchorCertificates(trust, testAnchors as CFArray)
-                    SecTrustSetAnchorCertificatesOnly(trust, false)
-                }
-                #endif
-                var cfError: CFError?
-                let ok = SecTrustEvaluateWithError(trust, &cfError)
-                complete(ok)
-            },
-            verifyQueue
-        )
-
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = max(1, Int(ceil(requestTimeoutSeconds)))
-        let parameters = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        let parameters: NWParameters
+        if url.scheme?.lowercased() == "http" {
+            parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        } else {
+            let tlsOptions = NWProtocolTLS.Options()
+            sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+            // 显式设置 TLS SNI 为原始主机名
+            sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, originalHost)
+
+        #if FREEFUSE_PLUGIN_HOST_TESTING
+            let testAnchors = self.testAnchorCertificates
+        #endif
+
+            // 显式绑定原始主机名执行 SSL 证书校验
+            sec_protocol_options_set_verify_block(
+                tlsOptions.securityProtocolOptions,
+                { _, secTrust, complete in
+                    let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+                    let policy = SecPolicyCreateSSL(true, originalHost as CFString)
+                    SecTrustSetPolicies(trust, policy)
+                #if FREEFUSE_PLUGIN_HOST_TESTING
+                    if !testAnchors.isEmpty {
+                        SecTrustSetAnchorCertificates(trust, testAnchors as CFArray)
+                        SecTrustSetAnchorCertificatesOnly(trust, false)
+                    }
+                #endif
+                    var cfError: CFError?
+                    let ok = SecTrustEvaluateWithError(trust, &cfError)
+                    complete(ok)
+                },
+                verifyQueue
+            )
+
+            parameters = NWParameters(tls: tlsOptions, tcp: tcpOptions)
+        }
 
         let connection = NWConnection(to: .hostPort(host: nwHost, port: port), using: parameters)
         guard attachConnection(connection, to: requestID) else {
@@ -330,7 +362,8 @@ final class PinnedHTTPSClient: @unchecked Sendable {
             url: url,
             originalHost: originalHost,
             portNumber: portNumber,
-            bodyData: bodyData
+            bodyData: bodyData,
+            extraHeaders: headersForHop(requestID: requestID, url: url)
         )
 
         connection.stateUpdateHandler = { [weak self] state in
@@ -477,6 +510,10 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         bodyData: Data?,
         redirectCount: Int
     ) {
+        guard currentURL.scheme?.lowercased() == "https" else {
+            finishRequest(id: requestID, response: Response(ok: false, status: statusCode, body: "", error: "局域网请求不允许重定向"))
+            return
+        }
         let nextHop = redirectCount + 1
         guard nextHop <= maxRedirectHops else {
             finishRequest(id: requestID, response: Response(ok: false, status: 0, body: "", error: "重定向次数超过上限（最多 \(maxRedirectHops) 次）"))
@@ -516,7 +553,7 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         let status = parser.statusCode
         let bodyText = String(data: parser.bodyData, encoding: .utf8) ?? ""
         let ok = (200..<300).contains(status)
-        finishRequest(id: requestID, response: Response(ok: ok, status: status, body: bodyText, error: nil))
+        finishRequest(id: requestID, response: Response(ok: ok, status: status, body: bodyText, error: nil, rawBody: parser.bodyData))
     }
 
     private func buildHTTPRequest(
@@ -524,7 +561,8 @@ final class PinnedHTTPSClient: @unchecked Sendable {
         url: URL,
         originalHost: String,
         portNumber: Int,
-        bodyData: Data?
+        bodyData: Data?,
+        extraHeaders: [String: String]
     ) -> Data {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let rawPath = components?.percentEncodedPath ?? url.path
@@ -544,22 +582,55 @@ final class PinnedHTTPSClient: @unchecked Sendable {
             hostHeaderValue = "\(formattedHost):\(portNumber)"
         }
 
-        var lines = [
-            "\(method) \(target) HTTP/1.1",
-            "Host: \(hostHeaderValue)",
-            "User-Agent: FreeFusePlugin/1.0",
-            "Accept-Encoding: identity",
-            "Connection: close"
-        ]
+        var headers = extraHeaders
+        if headers["user-agent"] == nil { headers["user-agent"] = "FreeFusePlugin/1.0" }
+        headers["host"] = hostHeaderValue
+        headers["accept-encoding"] = "identity"
+        headers["connection"] = "close"
         if let bodyData {
-            lines.append("Content-Type: application/json; charset=utf-8")
-            lines.append("Content-Length: \(bodyData.count)")
+            if headers["content-type"] == nil { headers["content-type"] = "application/json; charset=utf-8" }
+            headers["content-length"] = String(bodyData.count)
+        }
+        let lines = ["\(method) \(target) HTTP/1.1"] + headers.keys.sorted().compactMap { key in
+            headers[key].map { "\(key): \($0)" }
         }
         var data = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
         if let bodyData {
             data.append(bodyData)
         }
         return data
+    }
+
+    static func validatedHeaders(_ values: [String: String]) -> [String: String]? {
+        guard values.count <= 24 else { return nil }
+        let reserved: Set<String> = [
+            "host", "connection", "keep-alive", "content-length", "transfer-encoding", "te", "trailer",
+            "upgrade", "expect", "accept-encoding", "proxy-connection", "proxy-authorization"
+        ]
+        let punctuation = Set("!#$%&'*+-.^_`|~".utf8)
+        var result: [String: String] = [:]
+        var total = 0
+        for (key, value) in values {
+            let normalized = key.lowercased()
+            guard !key.isEmpty, key.utf8.count <= 64, value.utf8.count <= 4096,
+                  key.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                                        (97...122).contains($0) || punctuation.contains($0) }),
+                  value.utf8.allSatisfy({ (32...126).contains($0) }),
+                  !reserved.contains(normalized), result[normalized] == nil else { return nil }
+            total += key.utf8.count + value.utf8.count + 4
+            guard total <= 8192 else { return nil }
+            result[normalized] = value
+        }
+        return result
+    }
+
+    private func headersForHop(requestID: Int, url: URL) -> [String: String] {
+        lock.withLock {
+            guard let active = activeRequests[requestID],
+                  active.origin.host?.lowercased() == url.host?.lowercased(),
+                  (active.origin.port ?? 443) == (url.port ?? 443) else { return [:] }
+            return active.headers
+        }
     }
 
     // MARK: - Request State Bookkeeping

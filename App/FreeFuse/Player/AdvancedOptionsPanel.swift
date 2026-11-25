@@ -7,11 +7,13 @@ typealias AdvancedOptionsPanel = PlayerSidebarView
 /// and Playlist / Chapters.
 struct PlayerSidebarView: View {
     @EnvironmentObject var player: PlayerController
+    @ObservedObject private var plugins = PluginManager.shared
 
     enum SettingsTab: String, CaseIterable {
         case video = "视频"
         case audio = "音频"
         case subtitles = "字幕"
+        case plugins = "插件"
     }
 
     enum PlaylistTab: String, CaseIterable {
@@ -25,6 +27,7 @@ struct PlayerSidebarView: View {
     @State private var showMediaInfo = false
     @State private var showOnlineSubs = false
     @State private var showVideoEQ = false
+    @State private var showCrop = false
     @State private var showAudioEQ = false
 
     var body: some View {
@@ -46,6 +49,10 @@ struct PlayerSidebarView: View {
                         case .video: videoSettings
                         case .audio: audioSettings
                         case .subtitles: subtitleSettings
+                        case .plugins:
+                            ForEach(plugins.extensions.filter { [.subtitle, .danmaku, .panel].contains($0.descriptor.kind) }) { plugin in
+                                section(plugin.title) { PluginPlaybackExtensions(plugin: plugin).id(player.playbackEpoch) }
+                            }
                         }
                     } else if player.sidebar == .playlist {
                         switch playlistTab {
@@ -75,7 +82,9 @@ struct PlayerSidebarView: View {
         HStack(spacing: 8) {
             if player.sidebar == .settings {
                 Picker("", selection: $settingsTab) {
-                    ForEach(SettingsTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(SettingsTab.allCases.filter { tab in
+                        tab != .plugins || settingsTab == .plugins || plugins.extensions.contains { [.subtitle, .danmaku, .panel].contains($0.descriptor.kind) }
+                    }, id: \.self) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -119,6 +128,14 @@ struct PlayerSidebarView: View {
                     player.setRate(r)
                 }
             }
+            Picker("长按画面", selection: Binding(
+                get: { player.prefs.holdPlaybackSpeed == 3 ? 3 : 2 },
+                set: { player.prefs.holdPlaybackSpeed = $0 }
+            )) {
+                Text("2×").tag(2)
+                Text("3×").tag(3)
+            }
+            .pickerStyle(.segmented)
         }
 
         section("宽高比") {
@@ -128,6 +145,13 @@ struct PlayerSidebarView: View {
         }
 
         section("画面填充与几何") {
+            Toggle("自动裁切黑边", isOn: Binding(get: { player.prefs.autoCropVideo }, set: { player.setAutoCrop($0) }))
+            Toggle("全屏匹配刷新率", isOn: Binding(get: { player.prefs.matchDisplayRefreshRate },
+                                                      set: { player.setDisplayRefreshMatching($0) }))
+                .help("外接显示器使用支持的刷新率，退出全屏后恢复")
+            if let hz = player.matchedDisplayRefreshHz {
+                Text(String(format: "当前匹配 %.3f Hz", hz)).font(.caption).foregroundStyle(.secondary)
+            }
             pillGrid(VideoGravity.allCases, columns: 3) { g in
                 pill(gravityTitle(g), selected: player.gravity == g) { player.setGravity(g) }
             }
@@ -147,6 +171,13 @@ struct PlayerSidebarView: View {
                 step: 0.05,
                 reset: player.verticalShift != 0 ? { player.setVerticalShift(0) } : nil
             )
+            sliderRow(
+                title: "水平偏移",
+                valueText: String(format: "%+.0f%%", player.horizontalShift * 100),
+                value: Binding(get: { player.horizontalShift }, set: { player.setHorizontalShift($0) }),
+                range: -1...1, step: 0.05,
+                reset: player.horizontalShift != 0 ? { player.setHorizontalShift(0) } : nil
+            )
             HStack(spacing: 5) {
                 pill("旋转 \(player.userRotation)°", selected: player.userRotation != 0) { player.rotateVideoClockwise() }
                 pill("水平翻转", selected: player.flipHorizontal) { player.toggleFlipHorizontal() }
@@ -155,6 +186,33 @@ struct PlayerSidebarView: View {
                     pill("重置", selected: false) { player.resetVideoGeometry() }
                 }
             }
+            DisclosureGroup("自由裁切（上 / 下 / 左 / 右）", isExpanded: $showCrop) {
+                VStack(spacing: 8) {
+                    cropSlider(title: "上边缘", value: Binding(
+                        get: { player.cropInsets.top },
+                        set: { var c = player.cropInsets; c.top = $0; player.setCropInsets(c) }
+                    ))
+                    cropSlider(title: "下边缘", value: Binding(
+                        get: { player.cropInsets.bottom },
+                        set: { var c = player.cropInsets; c.bottom = $0; player.setCropInsets(c) }
+                    ))
+                    cropSlider(title: "左边缘", value: Binding(
+                        get: { player.cropInsets.left },
+                        set: { var c = player.cropInsets; c.left = $0; player.setCropInsets(c) }
+                    ))
+                    cropSlider(title: "右边缘", value: Binding(
+                        get: { player.cropInsets.right },
+                        set: { var c = player.cropInsets; c.right = $0; player.setCropInsets(c) }
+                    ))
+                    if !player.cropInsets.isZero {
+                        Button("重置自由裁切") { player.resetCropInsets() }
+                            .buttonStyle(.bordered).controlSize(.small)
+                    }
+                }
+                .padding(.top, 6)
+            }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
         }
 
         DisclosureGroup("画面调色", isExpanded: $showVideoEQ) {
@@ -214,20 +272,30 @@ struct PlayerSidebarView: View {
         section("色彩与画质") {
             VStack(alignment: .leading, spacing: 6) {
                 Text("色调映射").font(.caption).foregroundStyle(.secondary)
-                pillGrid(["bt2390", "hable", "reinhard", "clip"], columns: 4) { mode in
+                pillGrid(["bt2390", "spline", "hable", "reinhard", "clip"], columns: 3) { mode in
                     pill(toneMappingTitle(mode), selected: player.prefs.toneMapping == mode) {
                         var p = player.prefs
                         p.toneMapping = mode
                         player.prefs = p
-                        player.engine?.setRenderSettings(p.renderSettings)
+                        player.syncRenderSettings()
                     }
                 }
             }
+            Toggle("动态峰值检测", isOn: Binding(
+                get: { player.prefs.dynamicPeakDetection },
+                set: {
+                    var p = player.prefs; p.dynamicPeakDetection = $0; player.prefs = p
+                    player.syncRenderSettings()
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
             Toggle("启用 HDR 输出", isOn: Binding(
                 get: { player.prefs.hdrEnabled },
                 set: {
                     var p = player.prefs; p.hdrEnabled = $0; player.prefs = p
-                    player.engine?.setRenderSettings(p.renderSettings)
+                    player.syncRenderSettings()
                 }
             ))
             .toggleStyle(.switch)
@@ -237,7 +305,7 @@ struct PlayerSidebarView: View {
                 get: { player.prefs.dolbyVision },
                 set: {
                     var p = player.prefs; p.dolbyVision = $0; player.prefs = p
-                    player.engine?.setRenderSettings(p.renderSettings)
+                    player.syncRenderSettings()
                 }
             ))
             .toggleStyle(.switch)
@@ -257,7 +325,7 @@ struct PlayerSidebarView: View {
                 get: { player.prefs.dolbyVisionFEL },
                 set: {
                     var p = player.prefs; p.dolbyVisionFEL = $0; player.prefs = p
-                    player.engine?.setRenderSettings(p.renderSettings)
+                    player.syncRenderSettings()
                 }
             ))
             .toggleStyle(.switch)
@@ -268,7 +336,7 @@ struct PlayerSidebarView: View {
                 get: { player.prefs.dolbyVisionTrims },
                 set: {
                     var p = player.prefs; p.dolbyVisionTrims = $0; player.prefs = p
-                    player.engine?.setRenderSettings(p.renderSettings)
+                    player.syncRenderSettings()
                 }
             ))
             .toggleStyle(.switch)
@@ -299,6 +367,15 @@ struct PlayerSidebarView: View {
                     pill(deinterlaceTitle(d), selected: player.deinterlace == d) { player.setDeinterlace(d) }
                 }
             }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("3D 转 2D").font(.caption).foregroundStyle(.secondary)
+                pillGrid(Stereo3DMode.allCases, columns: 2) { mode in
+                    pill(mode.title, selected: player.stereo3DMode == mode) { player.setStereo3DMode(mode) }
+                }
+            }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
         }
 
         section("二次元画质增强（可开关）") {
@@ -333,6 +410,16 @@ struct PlayerSidebarView: View {
                     .font(.caption2)
                     .foregroundStyle(.orange)
             }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("轻量空间降噪").font(.caption).foregroundStyle(.secondary)
+                pillGrid(DenoiseLevel.allCases, columns: 4) { level in
+                    pill(level.title, selected: player.postProcess.denoiseLevel == level) {
+                        player.setDenoiseLevel(level)
+                    }
+                }
+            }
+            .disabled(player.usesExternalVideoOutput)
+            .opacity(player.usesExternalVideoOutput ? 0.5 : 1)
             Toggle("去色带 (Deband)", isOn: Binding(
                 get: { player.postProcess.deband },
                 set: { player.setDeband($0) }
@@ -389,6 +476,55 @@ struct PlayerSidebarView: View {
             }
             if let err = player.customShaderError ?? player.videoView.lastCustomShaderError {
                 Text("着色器错误：\(err)").font(.caption2).foregroundStyle(.red).lineLimit(2)
+            }
+            if player.postProcess.hasGeneralPasses, let err = player.postProcessError ?? player.videoView.lastPostProcessError {
+                Text("后处理错误：\(err)").font(.caption2).foregroundStyle(.red).lineLimit(2)
+            }
+        }
+
+        section("3D LUT 调色") {
+            HStack(spacing: 6) {
+                pill(player.postProcess.colorLUT == nil ? "导入 .cube…" : "更换 .cube…", selected: false) {
+                    player.importColorLUT()
+                }
+                if player.postProcess.colorLUT != nil {
+                    pill("清除", selected: false) { player.clearColorLUT() }
+                }
+                if player.colorLUTImporting { ProgressView().controlSize(.small) }
+            }
+            .disabled(player.colorLUTImporting)
+            if let selection = player.postProcess.colorLUT {
+                Text(selection.name).font(.caption).lineLimit(1)
+                sliderRow(title: "调色强度",
+                          valueText: "\(Int((player.postProcess.colorLUTAmount * 100).rounded()))%",
+                          value: Binding(get: { Double(player.postProcess.colorLUTAmount) },
+                                         set: { player.setColorLUTAmount($0) }),
+                          range: 0...1, step: 0.05)
+            }
+            Text("用于本机 SDR 片源，输入和输出均采用 sRGB。HDR、画中画和 AirPlay 播放时自动跳过。")
+                .font(.caption2).foregroundStyle(.secondary)
+                .help("在 FreeFuse 色彩转换之后、提交系统显示之前应用。超出 LUT 输入范围的颜色按边界值调色，并保留超出的部分。")
+            if let error = player.colorLUTError {
+                Text(error).font(.caption2).foregroundStyle(.red)
+            }
+        }
+
+        section("SDR 显示 ICC") {
+            HStack(spacing: 6) {
+                pill(player.prefs.sdrDisplayProfile == nil ? "导入 ICC/ICM…" : "更换显示配置…", selected: false) {
+                    player.importSDRDisplayProfile()
+                }
+                if player.prefs.sdrDisplayProfile != nil {
+                    pill("恢复系统默认", selected: false) { player.clearSDRDisplayProfile() }
+                }
+                if player.displayProfileImporting { ProgressView().controlSize(.small) }
+            }
+            .disabled(player.displayProfileImporting)
+            if let profile = player.prefs.sdrDisplayProfile { Text(profile.name).font(.caption).lineLimit(1) }
+            Text("使用 ColorSync 的 RGB 显示变换。仅用于本机 SDR 播放，系统显示器配置保持原状。")
+                .font(.caption2).foregroundStyle(.secondary)
+            if let error = player.displayProfileError ?? player.videoView.displayProfileError {
+                Text(error).font(.caption2).foregroundStyle(.red)
             }
         }
 
@@ -506,6 +642,14 @@ struct PlayerSidebarView: View {
         }
 
         section("音频延迟") {
+            Toggle("自动补偿无线设备延迟", isOn: Binding(
+                get: { player.prefs.compensateWirelessAudioLatency },
+                set: { player.setCompensateWirelessAudioLatency($0) }
+            ))
+            if player.wirelessAudioCompensation > 0 {
+                Text(String(format: "设备报告 %.0f 毫秒", player.wirelessAudioCompensation * 1000))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             sliderRow(
                 title: "延迟",
                 valueText: String(format: "%+.2f 秒", player.audioDelay),
@@ -514,6 +658,67 @@ struct PlayerSidebarView: View {
                 step: 0.05,
                 reset: player.audioDelay != 0 ? { player.setAudioDelay(0) } : nil
             )
+        }
+
+        section("音频输出设备") {
+            if player.usesExternalVideoOutput {
+                Text("画中画 / AirPlay 下由系统管理音频输出")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    trackRow("跟随系统默认", detail: nil, checked: player.selectedAudioDeviceUID == nil) {
+                        player.selectAudioOutputDevice(nil)
+                    }
+                    ForEach(player.audioOutputDevices) { dev in
+                        let khz = dev.currentSampleRate > 0 ? dev.currentSampleRate / 1000.0 : 0
+                        let rateStr = khz == 0 ? "—" : (khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz))
+                        let detail = [
+                            PlayerController.audioTransportDisplayName(dev.transportType),
+                            "\(dev.outputChannels)ch",
+                            rateStr,
+                            dev.isDefault ? "默认" : nil
+                        ].compactMap { $0 }.joined(separator: " · ")
+                        trackRow(dev.name, detail: detail, checked: player.selectedAudioDeviceUID == dev.uid) {
+                            player.selectAudioOutputDevice(dev.uid)
+                        }
+                    }
+                }
+                Toggle("自动匹配硬件采样率", isOn: Binding(
+                    get: { player.prefs.videoHifiAutoSampleRate },
+                    set: { player.setVideoHiFiAutoSampleRate($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                Toggle("独占硬件模式（Hog Mode）", isOn: Binding(
+                    get: { player.prefs.videoHifiExclusiveMode },
+                    set: { player.setVideoHiFiExclusiveMode($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!player.prefs.videoHifiAutoSampleRate)
+                if let hifi = player.videoHiFiStatus {
+                    let khz = hifi.hardwareRateHz / 1000.0
+                    let rateText = khz == khz.rounded() ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz)
+                    let modeText = hifi.exclusive ? "独占" : "共享"
+                    let matchText: String = {
+                        guard hifi.matched else { return "未匹配" }
+                        if abs(hifi.hardwareRateHz - hifi.sourceRateHz) <= 1.0 {
+                            return "精确"
+                        }
+                        let mult = hifi.sourceRateHz > 0 ? max(1, Int((hifi.hardwareRateHz / hifi.sourceRateHz).rounded())) : 1
+                        return "\(mult)×整数倍"
+                    }()
+                    Label("硬件标称 · \(rateText) · \(matchText) · \(modeText)", systemImage: "hifispeaker.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.white.opacity(0.1), in: Capsule())
+                        .help(hifi.note)
+                }
+            }
         }
 
         section("声音输出模式") {
@@ -525,6 +730,60 @@ struct PlayerSidebarView: View {
                     }
                 }
             }
+        }
+
+        section("空间音频与直通") {
+            let spatialMode = SpatialAudioMode(rawValue: player.prefs.spatialAudioMode) ?? .automatic
+            let surroundMode = HeadphoneSurroundMode(rawValue: player.prefs.headphoneSurround) ?? .off
+            let channelMode = AudioChannelMixMode(rawValue: player.prefs.channelMixMode) ?? .normal
+            VStack(alignment: .leading, spacing: 5) {
+                Text("空间音频").font(.caption).foregroundStyle(.secondary)
+                pillGrid(SpatialAudioMode.allCases, columns: 2) { mode in
+                    pill(mode.title, selected: spatialMode == mode) {
+                        player.setSpatialAudioMode(mode)
+                    }
+                }
+            }
+            .disabled(player.usesExternalVideoOutput)
+            Text(spatialRouteHint(caps: player.spatialAudioCapabilities, mode: spatialMode, surround: surroundMode))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("耳机虚拟环绕").font(.caption).foregroundStyle(.secondary)
+                pillGrid(HeadphoneSurroundMode.allCases, columns: 3) { mode in
+                    pill(mode.title, selected: surroundMode == mode) {
+                        player.setHeadphoneSurround(mode)
+                    }
+                }
+            }
+            .disabled(player.usesExternalVideoOutput)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("声道模式").font(.caption).foregroundStyle(.secondary)
+                pillGrid(AudioChannelMixMode.allCases, columns: 3) { mode in
+                    pill(mode.title, selected: channelMode == mode) {
+                        player.setChannelMixMode(mode)
+                    }
+                }
+            }
+            .disabled(player.usesExternalVideoOutput)
+
+            Toggle("杜比全景声（Atmos）", isOn: Binding(
+                get: { player.prefs.dolbyAtmos },
+                set: { player.setDolbyAtmosEnabled($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(player.usesExternalVideoOutput)
+
+            Toggle("HDMI TrueHD / DTS-HD 直通", isOn: Binding(
+                get: { player.prefs.hdmiTrueHDPassthrough },
+                set: { player.setHDMITrueHDPassthroughEnabled($0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(player.usesExternalVideoOutput || player.prefs.videoHifiAutoSampleRate)
         }
 
         section("音频处理") {
@@ -550,18 +809,48 @@ struct PlayerSidebarView: View {
                     player.objectWillChange.send()
                 } : nil
             )
-            Toggle("响度标准化", isOn: Binding(
-                get: { player.engine?.audioFilters.settings.normalize ?? false },
+            Toggle("缩混防削波标准化", isOn: Binding(
+                get: { player.engine?.audioFilters.settings.normalizeDownmix ?? (player.prefs.downmixVolume == "normalized") },
                 set: { val in
-                    guard let e = player.engine else { return }
-                    var s = e.audioFilters.settings
-                    s.normalize = val
-                    e.setAudioProcessing(s)
+                    var p = player.prefs; p.downmixVolume = val ? "normalized" : "original"; player.prefs = p
+                    if let e = player.engine {
+                        var s = e.audioFilters.settings
+                        s.normalizeDownmix = val
+                        e.setAudioProcessing(s)
+                    }
                     player.objectWillChange.send()
                 }
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+            Toggle("响度标准化（−16 LUFS）", isOn: Binding(
+                get: { player.engine?.audioFilters.settings.normalize ?? player.prefs.loudnessNormalize },
+                set: { val in
+                    var p = player.prefs; p.loudnessNormalize = val; player.prefs = p
+                    if let e = player.engine {
+                        var s = e.audioFilters.settings
+                        s.normalize = val
+                        e.setAudioProcessing(s)
+                    }
+                    player.objectWillChange.send()
+                }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            VStack(alignment: .leading, spacing: 5) {
+                Text("回放增益（ReplayGain）").font(.caption).foregroundStyle(.secondary)
+                pillGrid(ReplayGainMode.allCases, columns: 3) { mode in
+                    pill(mode.title, selected: player.prefs.replayGainMode == mode.rawValue) {
+                        var p = player.prefs; p.replayGainMode = mode.rawValue; player.prefs = p
+                        if let e = player.engine {
+                            var s = e.audioFilters.settings
+                            s.replayGainMode = mode
+                            e.setAudioProcessing(s)
+                        }
+                        player.objectWillChange.send()
+                    }
+                }
+            }
             Toggle("夜间模式（压缩动态范围）", isOn: Binding(
                 get: { player.engine?.audioFilters.settings.nightMode ?? player.prefs.nightMode },
                 set: { val in
@@ -632,6 +921,12 @@ struct PlayerSidebarView: View {
             ))
             .toggleStyle(.switch)
             .controlSize(.small)
+            Picker("视频内嵌闭路字幕", selection: Binding(
+                get: { player.prefs.closedCaptionSelection },
+                set: { player.setClosedCaptionSelection($0) }
+            )) {
+                ForEach(ClosedCaptionSelection.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
 
             VStack(spacing: 4) {
                 trackRow("关", detail: nil, checked: player.selectedSubtitle == nil) {
@@ -650,10 +945,13 @@ struct PlayerSidebarView: View {
                         .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
+                if case .external? = player.selectedSubtitle, player.engine?.subtitles.track?.isBitmap == false {
+                    subtitleEncodingPicker(secondary: false)
+                }
             }
         }
 
-        section("第二字幕（双语顶部）") {
+        section("第二字幕") {
             VStack(spacing: 4) {
                 trackRow("关", detail: nil, checked: player.selectedSecondarySubtitle == nil) {
                     player.selectSecondarySubtitle(nil)
@@ -671,6 +969,43 @@ struct PlayerSidebarView: View {
                         .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
+                if case .external? = player.selectedSecondarySubtitle, player.engine?.secondarySubtitles.track?.isBitmap == false {
+                    subtitleEncodingPicker(secondary: true)
+                }
+                Picker("位置", selection: Binding(
+                    get: { player.prefs.secondarySubtitleAtBottom },
+                    set: { player.setSecondarySubtitleLayout(atBottom: $0) }
+                )) {
+                    Text("底部双行").tag(true)
+                    Text("顶部").tag(false)
+                }
+                .pickerStyle(.segmented)
+                if player.prefs.secondarySubtitleAtBottom {
+                    sliderRow(title: "第二字幕抬升",
+                              valueText: "\(Int(player.prefs.secondarySubtitleSpacing))%",
+                              value: Binding(get: { player.prefs.secondarySubtitleSpacing },
+                                             set: { player.setSecondarySubtitleLayout(spacing: $0) }),
+                              range: 0...30, step: 1)
+                }
+            }
+        }
+
+        if player.engine?.subtitles.track?.isBitmap == true || player.engine?.secondarySubtitles.track?.isBitmap == true {
+            section("位图字幕") {
+                Toggle("仅显示强制字幕", isOn: Binding(
+                    get: { player.prefs.subtitleStyle.forcedBitmapsOnly },
+                    set: { var s = player.prefs.subtitleStyle; s.forcedBitmapsOnly = $0; player.setSubtitleStyle(s) }
+                ))
+                sliderRow(title: "垂直偏移",
+                          valueText: String(format: "%+.0f%%", player.prefs.subtitleStyle.bitmapVerticalOffset * 100),
+                          value: Binding(get: { player.prefs.subtitleStyle.bitmapVerticalOffset },
+                                         set: { var s = player.prefs.subtitleStyle; s.bitmapVerticalOffset = $0; player.setSubtitleStyle(s) }),
+                          range: -0.4...0.4, step: 0.01)
+                sliderRow(title: "缩放",
+                          valueText: String(format: "%.0f%%", player.prefs.subtitleStyle.bitmapScale * 100),
+                          value: Binding(get: { player.prefs.subtitleStyle.bitmapScale },
+                                         set: { var s = player.prefs.subtitleStyle; s.bitmapScale = $0; player.setSubtitleStyle(s) }),
+                          range: 0.5...2, step: 0.05)
             }
         }
 
@@ -685,6 +1020,10 @@ struct PlayerSidebarView: View {
                 }
             }
             if player.danmakuPath != nil {
+                Toggle("避让字幕", isOn: Binding(
+                    get: { player.prefs.danmakuSettings.avoidSubtitles },
+                    set: { var s = player.prefs.danmakuSettings; s.avoidSubtitles = $0; player.updateDanmakuSettings(s) }
+                ))
                 sliderRow(
                     title: "透明度",
                     valueText: "\(Int((player.prefs.danmakuSettings.opacity * 100).rounded()))%",
@@ -723,7 +1062,7 @@ struct PlayerSidebarView: View {
             }
         }
 
-        DisclosureGroup("在线字幕 (OpenSubtitles)", isExpanded: $showOnlineSubs) {
+        DisclosureGroup("在线字幕", isExpanded: $showOnlineSubs) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     if player.onlineBusy { ProgressView().controlSize(.small) }
@@ -739,10 +1078,17 @@ struct PlayerSidebarView: View {
                 ForEach(player.onlineSubtitles.prefix(25)) { sub in
                     trackRow(
                         "\(PlayerController.languageName(sub.language)) · \(sub.release.isEmpty ? sub.fileName : sub.release)",
-                        detail: [sub.hashMatch ? "✓ 匹配" : nil, "下载 \(sub.downloads)", sub.hearingImpaired ? "SDH" : nil].compactMap { $0 }.joined(separator: " · "),
+                        detail: ["OpenSubtitles", sub.hashMatch ? "✓ 匹配" : nil, "下载 \(sub.downloads)", sub.hearingImpaired ? "SDH" : nil].compactMap { $0 }.joined(separator: " · "),
                         checked: player.externalSubtitlePath?.hasSuffix("/\(sub.id).srt") == true || player.externalSubtitlePath?.hasSuffix("/\(sub.id).ass") == true
                     ) {
                         player.downloadOnlineSubtitle(sub, autoSync: false)
+                    }
+                }
+                ForEach(player.providerSubtitles.prefix(35)) { sub in
+                    trackRow(sub.fileName ?? sub.title,
+                             detail: [sub.provider.title, sub.language, sub.hearingImpaired ? "SDH" : nil].compactMap { $0 }.joined(separator: " · "),
+                             checked: player.selectedProviderSubtitleID == sub.id) {
+                        player.downloadProviderSubtitle(sub)
                     }
                 }
             }
@@ -841,6 +1187,15 @@ struct PlayerSidebarView: View {
                 range: 0.2...1.0,
                 step: 0.05
             )
+        }
+    }
+
+    private func subtitleEncodingPicker(secondary: Bool) -> some View {
+        Picker("字符编码", selection: Binding(
+            get: { secondary ? player.secondarySubtitleEncoding : player.primarySubtitleEncoding },
+            set: { player.setExternalSubtitleEncoding($0, secondary: secondary) }
+        )) {
+            ForEach(SubtitleTextEncoding.allCases, id: \.self) { Text($0.rawValue).tag($0) }
         }
     }
 
@@ -1006,6 +1361,30 @@ struct PlayerSidebarView: View {
         }
     }
 
+    private func cropSlider(title: String, value: Binding<Double>) -> some View {
+        sliderRow(
+            title: title,
+            valueText: "\(Int((value.wrappedValue * 100).rounded()))%",
+            value: value,
+            range: 0...0.45,
+            step: 0.01,
+            reset: value.wrappedValue > 1e-4 ? { value.wrappedValue = 0 } : nil
+        )
+    }
+
+    private func spatialRouteHint(
+        caps: SpatialAudioDeviceCapabilities,
+        mode: SpatialAudioMode,
+        surround: HeadphoneSurroundMode
+    ) -> String {
+        if surround != .off {
+            return "当前设备：\(caps.deviceName) · 已启用软件耳机虚拟环绕，Apple 空间音频已自动让路"
+        }
+        let runtimeRoute = player.stats.audioOutput?.spatialAudioRoute
+        let routeSuffix = (runtimeRoute?.isEmpty == false) ? "（\(runtimeRoute!)）" : ""
+        return "当前设备：\(caps.routeSummary)\(routeSuffix)"
+    }
+
     private func pillGrid<Data: RandomAccessCollection, Content: View>(
         _ data: Data,
         columns: Int,
@@ -1068,7 +1447,7 @@ struct PlayerSidebarView: View {
         switch g { case .fit: "适应"; case .fill: "填充"; case .stretch: "拉伸" }
     }
     private func toneMappingTitle(_ m: String) -> String {
-        switch m { case "bt2390": "BT.2390"; case "hable": "Hable"; case "reinhard": "Reinhard"; case "clip": "裁切"; default: m }
+        switch m { case "bt2390": "BT.2390"; case "spline": "Spline"; case "hable": "Hable"; case "reinhard": "Reinhard"; case "clip": "裁切"; default: m }
     }
     private func upscaleTitle(_ u: UpscaleMode) -> String {
         switch u { case .off: "关"; case .auto: "自动"; case .on: "开" }

@@ -1,5 +1,6 @@
 import Foundation
 import FuseCore
+import MediaLibrary
 
 struct RememberedAudio: Codable, Equatable {
     var language: String?
@@ -25,11 +26,14 @@ struct ViewMemory: Codable, Equatable {
     var gravity: String?
     var zoom: Double?
     var verticalShift: Double?
+    var horizontalShift: Double?
     var subtitleDelay: Double?
     var audioDelay: Double?
     var userRotation: Int?
     var flipHorizontal: Bool?
     var flipVertical: Bool?
+    var cropInsets: VideoCropInsets?
+    var stereo3DMode: String?
     var updatedAt: Date
 }
 
@@ -70,6 +74,7 @@ final class PlaybackMemory {
     private static let maxEntries = 500
 
     private var store: PlaybackMemoryStore
+    private var deletedProfilePrefixes = Set<String>()
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.defaultsKey),
@@ -81,6 +86,11 @@ final class PlaybackMemory {
     }
 
     private func save() {
+        if !deletedProfilePrefixes.isEmpty {
+            store.tracks = store.tracks.filter { key, _ in !deletedProfilePrefixes.contains(where: key.hasPrefix) }
+            store.views = store.views.filter { key, _ in !deletedProfilePrefixes.contains(where: key.hasPrefix) }
+            store.bookmarks = store.bookmarks.filter { key, _ in !deletedProfilePrefixes.contains(where: key.hasPrefix) }
+        }
         if store.tracks.count > Self.maxEntries {
             let trimmed = store.tracks.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(Self.maxEntries)
             store.tracks = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
@@ -96,14 +106,18 @@ final class PlaybackMemory {
 
     // MARK: - Keys
 
-    func trackScopeKey(for item: QueueItem, seriesID: Int64?) -> String {
+    func trackScopeKey(for item: QueueItem, seriesID: Int64?, profileID: Int64) -> String {
+        Self.profilePrefix(profileID) + rawTrackScopeKey(for: item, seriesID: seriesID)
+    }
+
+    private func rawTrackScopeKey(for item: QueueItem, seriesID: Int64?) -> String {
         switch item {
-        case .library(.episode, _):
+        case .library(.episode, _, _):
             if let seriesID { return "series:\(seriesID)" }
-            return itemKey(for: item)
-        case .library(.movie(let id), _):
+            return rawItemKey(for: item)
+        case .library(.movie(let id), _, _):
             return "movie:\(id)"
-        case .library(.series(let id), _):
+        case .library(.series(let id), _, _):
             return "series:\(id)"
         case .server(let connID, let si):
             if si.kind == .episode, let st = si.seriesTitle, !st.isEmpty {
@@ -112,14 +126,37 @@ final class PlaybackMemory {
             return "server:\(connID.uuidString):\(si.id)"
         case .entry(let sourceID, let e):
             return "entry:\(sourceID.uuidString):\(e.path)"
-        case .url(let u):
+        case .plugin(let source, let entry):
+            return "plugin:\(source.runtime.manifest.id):\(source.descriptor.id):\(entry.id)"
+        case .url(let u, _):
             return "url:\(u.standardizedFileURL.path)"
+        case .download(let item):
+            switch item.libraryRef {
+            case .episode(let id):
+                if let seriesID { return "series:\(seriesID)" }
+                return "episode:\(id)"
+            case .movie(let id):
+                return "movie:\(id)"
+            case nil:
+                if let serverKey = item.serverItemKey {
+                    let parts = serverKey.split(separator: "|")
+                    if parts.count >= 2 { return "server:\(parts[0]):\(parts[1])" }
+                }
+                if let conn = item.connectionID, let hash = item.sourcePathHash {
+                    return "entry-dl:\(conn.uuidString):\(hash)"
+                }
+                return "download:\(item.id.uuidString)"
+            }
         }
     }
 
-    func itemKey(for item: QueueItem) -> String {
+    func itemKey(for item: QueueItem, profileID: Int64) -> String {
+        Self.profilePrefix(profileID) + rawItemKey(for: item)
+    }
+
+    private func rawItemKey(for item: QueueItem) -> String {
         switch item {
-        case .library(let ref, _):
+        case .library(let ref, _, _):
             switch ref {
             case .movie(let id): return "movie:\(id)"
             case .series(let id): return "series:\(id)"
@@ -129,9 +166,34 @@ final class PlaybackMemory {
             return "server:\(connID.uuidString):\(si.id)"
         case .entry(let sourceID, let e):
             return "entry:\(sourceID.uuidString):\(e.path)"
-        case .url(let u):
+        case .plugin(let source, let entry):
+            return "plugin:\(source.runtime.manifest.id):\(source.descriptor.id):\(entry.id)"
+        case .url(let u, _):
             return "url:\(u.standardizedFileURL.path)"
+        case .download(let item):
+            switch item.libraryRef {
+            case .movie(let id): return "movie:\(id)"
+            case .episode(let id): return "episode:\(id)"
+            case nil:
+                if let serverKey = item.serverItemKey {
+                    let parts = serverKey.split(separator: "|")
+                    if parts.count >= 2 { return "server:\(parts[0]):\(parts[1])" }
+                }
+                if let conn = item.connectionID, let hash = item.sourcePathHash {
+                    return "entry-dl:\(conn.uuidString):\(hash)"
+                }
+                return "download:\(item.id.uuidString)"
+            }
         }
+    }
+
+    private static func profilePrefix(_ id: Int64) -> String { id == LibraryProfile.defaultID ? "" : "profile.\(id):" }
+
+    func removeProfile(_ id: Int64) {
+        let prefix = Self.profilePrefix(id)
+        guard !prefix.isEmpty else { return }
+        deletedProfilePrefixes.insert(prefix)
+        save()
     }
 
     // MARK: - Track Memory

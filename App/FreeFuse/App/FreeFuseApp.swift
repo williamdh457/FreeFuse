@@ -1,4 +1,6 @@
 import AppKit
+import CoreSpotlight
+import FreeFuseBackend
 import FuseCore
 import IOKit.hid
 import MediaLibrary
@@ -45,9 +47,7 @@ enum MainWindow {
 
     static func show() {
         let w = window ?? make()
-        if w.isMiniaturized { w.deminiaturize(nil) }
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        AppLaunchPolicy.presentWindow(w)
     }
 
     private static func make() -> NSWindow {
@@ -79,9 +79,23 @@ enum MainWindow {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var backgroundActivity: NSObjectProtocol?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if AppLaunchPolicy.suppressesForegroundActivation {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         LaunchMetrics.mark("did-finish-launching", detail: "openedFiles=\(openedFilesAtLaunch)")
         Task { @MainActor in
+            if AppLaunchPolicy.isBackgroundTestMode && backgroundActivity == nil {
+                backgroundActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                    reason: "FreeFuse background verification"
+                )
+            }
             _ = PluginManager.shared
             AppModel.applyTheme(Preferences.load().theme)
             #if DEBUG
@@ -144,11 +158,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let files = urls.filter(\.isFileURL)
             if !files.isEmpty { QuickPlayback.shared.open(files) }
             for url in urls where !url.isFileURL {
-                // freefuse:// links and OAuth callbacks belong to the library.
+                guard let link = FreeFuseLink(url) else { continue }
                 MainWindow.show()
-                AppModel.shared.handleURL(url)
+                AppModel.shared.handleLink(link)
             }
         }
+    }
+
+    func application(_ application: NSApplication, continue userActivity: NSUserActivity,
+                     restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void) -> Bool {
+        guard userActivity.activityType == CSSearchableItemActionType,
+              let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String else { return false }
+        Task { @MainActor in
+            guard let ref = LibrarySpotlightIndex.reference(for: identifier) else { return }
+            let model = AppModel.shared
+            guard model.spotlightEnabled, model.unlocked else { return }
+            switch ref {
+            case .movie(let id):
+                guard (try? await model.store.movieDetail(id: id)) != nil else { return }
+                model.navigate(to: .movies, pushing: [.movie(id)])
+            case .series(let id):
+                guard (try? await model.store.seriesDetail(id: id)) != nil else { return }
+                model.navigate(to: .tvShows, pushing: [.series(id)])
+            case .episode: return
+            }
+            MainWindow.show()
+        }
+        return true
     }
 
     /// Dock click with no window open: show the library.
@@ -158,6 +194,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let activity = backgroundActivity {
+            backgroundActivity = nil
+            ProcessInfo.processInfo.endActivity(activity)
+        }
+    }
 }
 
 /// Menu bar mirrors Infuse: Playback / Video / Audio / Subtitles menus with the user's hot keys.
@@ -242,26 +285,51 @@ struct FreeFuseCommands: Commands {
 }
 
 extension AppModel {
-    /// `freefuse://x-callback-url/play?url=…&sub=…&time=…` and `freefuse://play?url=…` (Infuse URL scheme 对应).
-    func handleURL(_ url: URL) {
-        guard url.scheme == "freefuse" else { if url.isFileURL { playURL(url) }; return }
-        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let q = Dictionary((comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
-        let action = url.host == "x-callback-url" ? url.lastPathComponent : (url.host ?? "")
-        switch action {
-        case "play":
-            if let s = q["url"], let target = URL(string: s) { playURL(target, start: Double(q["time"] ?? "") ?? 0) }
-        case "movie":
-            if let id = q["id"].flatMap(Int.init) { openTMDB(movie: id) }
-        default: break
-        }
-    }
-
-    private func openTMDB(movie tmdbID: Int) {
-        Task {
-            let movies = (try? await store.movies()) ?? []
-            if let m = movies.first(where: { $0.movie.tmdbID == tmdbID }) {
-                navigate(to: .movies, pushing: [.movie(m.id)])
+    func handleLink(_ link: FreeFuseLink) {
+        guard unlocked else { return }
+        linkNavigationTask?.cancel()
+        linkNavigationTask = nil
+        switch link {
+        case let .play(url, subtitle, start):
+            playURL(url, start: start, subtitle: subtitle)
+        case let .search(query):
+            searchText = query
+            navigate(to: .search, pushing: [])
+        case let .movie(tmdbID, shouldPlay):
+            linkNavigationTask = Task { [weak self] in
+                guard let self, let id = try? await store.movieID(tmdbID: tmdbID),
+                      unlocked, !Task.isCancelled else { return }
+                navigate(to: .movies, pushing: [.movie(id)])
+                if shouldPlay { play(.movie(id)) }
+            }
+        case let .series(tmdbID, season, episode, shouldPlay):
+            linkNavigationTask = Task { [weak self] in
+                guard let self, let id = try? await store.seriesID(tmdbID: tmdbID),
+                      unlocked, !Task.isCancelled else { return }
+                var pages: [Page] = [.series(id)]
+                var next: EpisodeListItem?
+                if let season {
+                    let episodes = (try? await store.episodes(seriesID: id, season: season)) ?? []
+                    guard !episodes.isEmpty else { return }
+                    pages = [.seriesSeason(id, season)]
+                    if let episode {
+                        guard let match = episodes.first(where: { $0.episode.episodeNumber == episode }) else { return }
+                        pages.append(.episode(match.id))
+                        next = match
+                    } else if shouldPlay {
+                        let available = episodes.filter { ($0.isAvailable && !$0.isOffline) || isDownloaded(episodeID: $0.id) }
+                        next = available.first(where: { !$0.isWatched }) ?? available.first
+                    }
+                } else if shouldPlay {
+                    next = await nextEpisodeToPlay(seriesID: id)
+                }
+                guard unlocked, !Task.isCancelled else { return }
+                navigate(to: .tvShows, pushing: pages)
+                if shouldPlay, let next {
+                    let rest = await followingEpisodes(after: next.id)
+                    guard unlocked, !Task.isCancelled else { return }
+                    play(.episode(next.id), queue: rest)
+                }
             }
         }
     }
@@ -288,6 +356,15 @@ struct RootView: View {
         .sheet(isPresented: $model.showAddShare) { AddShareSheet().environmentObject(model) }
         .sheet(item: Binding(get: { model.rematchTarget.map(RematchTarget.init) }, set: { model.rematchTarget = $0?.ref })) {
             RematchSheet(ref: $0.ref).environmentObject(model)
+        }
+        .confirmationDialog("写入本地 NFO？",
+                            isPresented: Binding(get: { model.nfoExportTarget != nil },
+                                                 set: { if !$0 { model.nfoExportTarget = nil } }),
+                            presenting: model.nfoExportTarget) { target in
+            Button("写入") { model.exportNFO(target) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("将当前资料写入本地媒体旁的 NFO，同名文件会被替换。对剧集会同时写入本地分集资料。")
         }
         .alert("出错了", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("好") { model.lastError = nil }
@@ -402,6 +479,12 @@ struct SidebarView: View {
                         .frame(width: 26, height: 24)
                         .contentShape(Rectangle())
                 }.buttonStyle(.borderless).help("设置")
+                Button { TVMode.shared.show() } label: {
+                    Image(systemName: "tv")
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.borderless).help("TV 模式（遥控器）(⌃⌘T)")
                 Spacer()
                 Button { model.showAddShare = true } label: {
                     Image(systemName: "plus")
@@ -450,10 +533,11 @@ struct SidebarView: View {
 
 struct RouteView: View {
     let route: Route
+    @EnvironmentObject private var model: AppModel
     var body: some View {
         switch route {
         case .search: SearchView()
-        case .home: HomeView()
+        case .home: HomeView().id(model.activeProfileID)
         case .picks: PicksView()
         case .recentlyAdded: RecentlyAddedView()
         case .genres: GenresView()
@@ -479,6 +563,7 @@ struct PageView: View {
         switch page {
         case .movie(let id): MovieDetailView(movieID: id)
         case .series(let id): SeriesDetailView(seriesID: id)
+        case .seriesSeason(let id, let season): SeriesDetailView(seriesID: id, initialSeason: season)
         case .episode(let id): EpisodeDetailView(episodeID: id)
         case .collection(let id, let name): CollectionDetailView(collectionID: id, name: name)
         case .playlist(let id, let name): PlaylistDetailView(playlistID: id, name: name)

@@ -74,26 +74,56 @@ struct TechBadge: View {
     }
 }
 
-/// "离线" capsule for items whose only copies are on an unplugged disk / unreachable server.
+/// Frosted dark badge for items whose copies are offline or missing in the selected source.
 struct OfflineBadge: View {
+    var text: String = "离线"
+    var symbol: String = "wifi.slash"
+    var reason: String? = nil
     var body: some View {
-        Label("离线", systemImage: "bolt.horizontal.circle").labelStyle(.titleAndIcon)
-            .font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-            .padding(.horizontal, 7).padding(.vertical, 3).background(.black.opacity(0.65), in: Capsule()).padding(8)
+        Label(text, systemImage: symbol).labelStyle(.titleAndIcon)
+            .font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.white.opacity(0.95))
+            .padding(.horizontal, 8).padding(.vertical, 3.5)
+            .background {
+                Capsule().fill(.ultraThinMaterial)
+                Capsule().fill(.black.opacity(0.45))
+            }
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+            .padding(8)
+            .help(reason ?? "")
     }
 }
 
 extension View {
-    /// Grays artwork out and adds the "离线" badge (Infuse keeps unavailable items in place, dimmed).
-    func offlineStyle(_ offline: Bool) -> some View {
-        self.grayscale(offline ? 1 : 0).opacity(offline ? 0.55 : 1)
-            .overlay(alignment: .topLeading) { if offline { OfflineBadge() } }
+    /// Low-saturation darkened look for offline / unavailable artwork (never washes out to pale white in Light Mode).
+    func offlineStyle(_ offline: Bool, badgeText: String = "离线", badgeSymbol: String = "wifi.slash", reason: String? = nil) -> some View {
+        self.saturation(offline ? 0.25 : 1)
+            .overlay {
+                if offline {
+                    Color.black.opacity(0.28).allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if offline { OfflineBadge(text: badgeText, symbol: badgeSymbol, reason: reason) }
+            }
     }
+}
+
+/// Stably places online items before offline items while preserving relative order inside each group.
+func onlineFirst<T>(_ items: [T], isOffline: (T) -> Bool) -> [T] {
+    var online: [T] = []
+    var offline: [T] = []
+    online.reserveCapacity(items.count)
+    for item in items {
+        if isOffline(item) { offline.append(item) } else { online.append(item) }
+    }
+    return online + offline
 }
 
 /// 2:3 poster card used across grids and shelves.
 struct PosterCard: View {
     let source: ArtworkSource
+    var fallbacks: [ArtworkSource] = []
     let title: String
     var subtitle: String? = nil
     var watched = false
@@ -107,7 +137,7 @@ struct PosterCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .topTrailing) {
-                ArtworkImage(source: source)
+                ArtworkImage(source: source, fallbacks: fallbacks, placeholderTitle: title, isOffline: offline)
                     .frame(width: width, height: width * 1.5)
                     .overlay(alignment: .bottom) {
                         if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) }
@@ -134,6 +164,7 @@ struct PosterCard: View {
 /// 16:9 card for Continue Watching / episodes / server video items.
 struct LandscapeCard: View {
     let source: ArtworkSource
+    var fallbacks: [ArtworkSource] = []
     let title: String
     var subtitle: String? = nil
     var progress: Double? = nil
@@ -150,7 +181,7 @@ struct LandscapeCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             image
-                .modifier(TapIfSet(action: onPlay))
+                .modifier(TapIfSet(action: offline ? (onInfo ?? onPlay) : onPlay))
                 .onHover { if onPlay != nil || onInfo == nil { hover = $0 } }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
@@ -167,11 +198,12 @@ struct LandscapeCard: View {
     }
 
     private var image: some View {
-            ArtworkImage(source: source, placeholderSymbol: "play.rectangle", blur: blur)
+            ArtworkImage(source: source, fallbacks: fallbacks, placeholderSymbol: "play.rectangle",
+                         placeholderTitle: title, blur: blur, isOffline: offline)
                 .frame(width: width, height: width * 9 / 16)
                 .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
                 .overlay(alignment: .topLeading) {
-                    if let badge { Text(badge).font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
+                    if let badge, !offline { Text(badge).font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
                         .padding(.horizontal, 7).padding(.vertical, 3).background(Theme.accent, in: Capsule()).padding(10) }
                 }
                 .offlineStyle(offline)
@@ -255,7 +287,12 @@ struct LibraryItemMenu: View {
     /// Playlist rows add their own queue-aware play actions and hide these.
     var showsPlayback: Bool = true
     var canManageFile: Bool = true
+    var isOffline: Bool = false
+    var fileID: Int64? = nil
     var onRemoveFromCollection: (() -> Void)? = nil
+    var onRemoveFromContinueWatching: (() -> Void)? = nil
+    var onMoveUp: (() -> Void)? = nil
+    var onMoveDown: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
 
     private var hasManageableSource: Bool {
@@ -315,14 +352,33 @@ struct LibraryItemMenu: View {
             Divider()
             Button("编辑资料 / 重新匹配…") { model.rematchTarget = ref }
         }
+        if !isOffline, model.sources.contains(where: { $0.kind == .local }) {
+            Button("写入本地 NFO…") { model.nfoExportTarget = ref }
+        }
+        if onMoveUp != nil || onMoveDown != nil {
+            Divider()
+            if let onMoveUp { Button("上移", action: onMoveUp) }
+            if let onMoveDown { Button("下移", action: onMoveDown) }
+        }
+        if let onRemoveFromContinueWatching {
+            Divider()
+            Button("从继续观看移除", role: .destructive, action: onRemoveFromContinueWatching)
+        }
         if let onRemoveFromCollection {
             Divider()
             Button("从合集移除", role: .destructive, action: onRemoveFromCollection)
         }
+        if isOffline {
+            Divider()
+            Button("重新检测来源连接") { model.refreshAvailability() }
+            if !model.hideOffline {
+                Button("隐藏离线影片") { model.hideOffline = true }
+            }
+        }
         if model.prefs.fileManagement, !ref.isSeries, canManageFile, hasManageableSource {
             Divider()
-            Button("重命名文件…") { Task { await model.manageLibraryFile(ref, delete: false) } }
-            Button("删除文件…", role: .destructive) { Task { await model.manageLibraryFile(ref, delete: true) } }
+            Button("重命名文件…") { Task { await model.manageLibraryFile(ref, fileID: fileID, delete: false) } }
+            Button("删除文件…", role: .destructive) { Task { await model.manageLibraryFile(ref, fileID: fileID, delete: true) } }
         }
     }
 }
@@ -390,6 +446,8 @@ extension SourceConfiguration {
         case .smb: "server.rack"
         case .webdav: "globe"
         case .ftp: "arrow.up.arrow.down.square"
+        case .sftp: "lock.shield"
+        case .alist: "list.bullet.rectangle"
         case .upnp: "tv.and.mediabox"
         case .nfs: "externaldrive.connected.to.line.below"
         case .cloud: "cloud"
@@ -403,6 +461,7 @@ extension SourceConfiguration {
     var kindName: String {
         switch kind {
         case .local: "本地文件夹"; case .smb: "SMB"; case .webdav: "WebDAV"; case .ftp: "FTP"; case .upnp: "UPnP/DLNA"; case .nfs: "NFS"
+        case .sftp: "SFTP"; case .alist: "AList / OpenList"
         case .jellyfin: "Jellyfin"; case .emby: "Emby"; case .plex: "Plex"; case .fnos: "飞牛影视"; case .zspace: "极空间"
         case .cloud: cloudProvider?.displayName ?? "云盘"
         }

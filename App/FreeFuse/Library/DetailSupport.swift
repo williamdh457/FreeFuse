@@ -1,6 +1,7 @@
 import AppKit
 import FreeFuseBackend
 import MediaLibrary
+import MediaSources
 import SwiftUI
 
 // Shared pieces of the Infuse PrePlay pages: hero artwork rules, the five round action buttons,
@@ -105,27 +106,52 @@ struct EpisodeDetailView: View {
     @State private var detail: EpisodeDetail?
     @State private var selectedVersion: Int64?
     @State private var versions: [MediaVersion] = []
+    @State private var ensuredDetailsFileIDs: Set<Int64> = []
 
     var body: some View {
         ScrollView {
             if let d = detail {
                 let e = d.item.episode
-                let offline = model.offlineReason(allVersions(d))
+                let currentVer = currentVersion(d)
+                let currentFileID = currentVer?.file.id
+                let versionDownloaded = model.offlineDownload(for: .episode(episodeID), fileID: currentFileID)
+                let activeDL = model.activeDownload(for: .episode(episodeID), fileID: currentFileID)
+                let canPlayOffline = selectedVersion != nil
+                    ? (versionDownloaded != nil)
+                    : (model.offlineDownload(for: .episode(episodeID)) != nil)
+                let offline = canPlayOffline
+                    ? nil
+                    : model.offlineReason(selectedVersion != nil ? (currentVer.map { [$0] } ?? []) : allVersions(d))
+                let playableNow = canPlayOffline || d.item.isAvailable
                 let resume = d.item.playback.flatMap { !$0.isWatched && $0.position > 5 ? $0.position : nil }
                 VStack(alignment: .leading, spacing: 0) {
                     PrePlayHero(backdrop: e.stillURL != nil ? e.stillSource : d.series.heroBackdrop, wash: d.series.posterSource,
                                 logo: d.series.logo, title: d.series.title,
                                 heading: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
-                                facts: facts(d), badges: badges(d), overview: e.overview,
+                                facts: facts(d), badges: badges(d, downloaded: versionDownloaded != nil), overview: e.overview,
                                 ratings: ratings(d),
-                                playTitle: !d.item.isAvailable ? "不可用" : offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
-                                progress: resume.flatMap { r in currentVersion(d)?.file.duration.map { r / max($0, 1) } },
-                                playDisabled: !d.item.isAvailable || offline != nil,
+                                playTitle: !playableNow ? "不可用" : offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
+                                progress: resume.flatMap { r in currentVer?.file.duration.map { r / max($0, 1) } },
+                                playDisabled: !playableNow || offline != nil,
                                 spoiler: model.prefs.hideSpoilers && !d.item.isWatched && resume == nil,
                                 restart: resume == nil || offline != nil ? nil : { play(d, start: 0) },
-                                play: { if let offline { model.lastError = offline } else if d.item.isAvailable { play(d, start: nil) } }) {
+                                play: { if let offline { model.lastError = offline } else if playableNow { play(d, start: nil) } }) {
                         HeroActionButtons(ref: .episode(episodeID), watched: d.item.isWatched, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
                                           onlineTrailer: d.series.trailerURL.flatMap(URL.init(string:)))
+                        let currentNonLocal = currentVer.map { $0.isPlayable && $0.sourceKind != .local } ?? false
+                        if versionDownloaded != nil {
+                            CircleButton(symbol: "checkmark.circle.fill", help: "该版本已下载（离线可用），点击查看下载", active: true) {
+                                model.route = .downloads
+                            }
+                        } else if activeDL != nil {
+                            CircleButton(symbol: "arrow.down.circle.fill", help: "该版本正在下载到本机，点击查看进度", active: true) {
+                                model.route = .downloads
+                            }
+                        } else if currentNonLocal {
+                            CircleButton(symbol: "arrow.down.circle", help: "下载当前版本到本机") {
+                                model.downloadEpisode(episodeID: episodeID, fileID: currentFileID)
+                            }
+                        }
                     }
                     VStack(alignment: .leading, spacing: 30) {
                         Button {
@@ -168,6 +194,15 @@ struct EpisodeDetailView: View {
             versions = (try? await model.store.versions(of: .episode(episodeID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
             if let s = selectedVersion, !versions.contains(where: { $0.file.id == s && $0.isPlayable }) { selectedVersion = nil }
         }
+        .task(id: "\(episodeID)-\(selectedVersion ?? -1)-\(detail?.item.id ?? -1)") {
+            guard let d = detail, let file = currentVersion(d)?.file, let fid = file.id,
+                  file.probeState == "deferred", !ensuredDetailsFileIDs.contains(fid) else { return }
+            ensuredDetailsFileIDs.insert(fid)
+            if (try? await model.backend.ensureTechnicalDetails(fileID: fid)) != nil {
+                detail = try? await model.store.episodeDetail(id: episodeID)
+                versions = (try? await model.store.versions(of: .episode(episodeID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
+            }
+        }
     }
 
     private func allVersions(_ d: EpisodeDetail) -> [MediaVersion] { versions.isEmpty ? d.item.versions : versions }
@@ -178,8 +213,9 @@ struct EpisodeDetailView: View {
     }
 
     private func play(_ d: EpisodeDetail, start: Double?) {
+        let preferredSourceID = currentVersion(d)?.file.sourceID
         Task {
-            let rest = await model.followingEpisodes(after: episodeID)
+            let rest = await model.followingEpisodes(after: episodeID, preferredSourceID: preferredSourceID)
             model.play(.episode(episodeID), fileID: selectedVersion, startOverride: start, queue: rest)
         }
     }
@@ -200,9 +236,11 @@ struct EpisodeDetailView: View {
         return f
     }
 
-    private func badges(_ d: EpisodeDetail) -> [String] {
-        guard let f = currentVersion(d)?.file else { return [] }
-        var b = [ResolutionClass(width: f.width, height: f.height).displayName]
+    private func badges(_ d: EpisodeDetail, downloaded: Bool = false) -> [String] {
+        var b: [String] = []
+        if downloaded { b.append("已下载（离线可用）") }
+        guard let f = currentVersion(d)?.file else { return b }
+        b.append(ResolutionClass(width: f.width, height: f.height).displayName)
         if let h = f.hdrType, h != .sdr { b.append(h.displayName) }
         if let a = f.audioCodec { b.append(a.uppercased()) }
         return b

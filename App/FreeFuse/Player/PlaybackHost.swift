@@ -17,6 +17,7 @@ protocol PlaybackDriver: AnyObject, Sendable {
     var isClosed: Bool { get async }
     func playbackSnapshot() async -> PlaybackSnapshot
     func mediaSegments() async -> [MediaSegment]
+    func makeTimelinePreview() async -> ServerTimelinePreview?
     func externalRequest(at position: Double) async throws -> ExternalPlaybackRequest
     func beginExternalPlayback(position: Double, duration: Double, paused: Bool) async throws -> UUID
     func updateExternalPlayback(id: UUID, position: Double, duration: Double, paused: Bool) async throws
@@ -58,7 +59,7 @@ extension BackendPlaybackSession: PlaybackDriver {
 @MainActor
 protocol PlayerHost: AnyObject {
     var prefs: Preferences { get set }
-    func makeSession(_ item: QueueItem, start: Double?, options: ServerPlaybackOptions) async throws -> any PlaybackDriver
+    func makeSession(_ item: QueueItem, start: Double?, options: ServerPlaybackOptions, profileID: Int64) async throws -> any PlaybackDriver
     /// Subtitle files next to the item, offered in the subtitle menu (local files only).
     func sidecarSubtitles(for item: QueueItem) -> [URL]
     func openSubtitlesClient() -> OpenSubtitlesClient?
@@ -66,19 +67,25 @@ protocol PlayerHost: AnyObject {
 }
 
 extension AppModel: PlayerHost {
-    func makeSession(_ item: QueueItem, start: Double?, options: ServerPlaybackOptions) async throws -> any PlaybackDriver {
+    func makeSession(_ item: QueueItem, start: Double?, options: ServerPlaybackOptions, profileID: Int64) async throws -> any PlaybackDriver {
         switch item {
-        case .library(let ref, let fileID):
-            return try await backend.playback(for: ref, fileID: fileID, prefer: resolvedScope.preferredSourceIDs,
-                                              options: options, startOverride: start)
+        case .library(let ref, let fileID, let preferredSourceID):
+            let prefer: Set<Int64>? = preferredSourceID.map { [$0] } ?? resolvedScope.preferredSourceIDs
+            return try await backend.playback(for: ref, fileID: fileID, prefer: prefer,
+                                              options: options, startOverride: start, profileID: profileID)
         case .server(let conn, let si):
             var opts = options
             if start == nil { opts.startTime = 0 }
-            return try await backend.playbackServer(connectionID: conn, itemID: si.id, options: opts)
+            return try await backend.playbackServer(connectionID: conn, itemID: si.id, options: opts, startOverride: start,
+                                                    profileID: profileID)
         case .entry(let conn, let entry):
             return try await backend.playback(connectionID: conn, entry: entry, startTime: start ?? 0)
-        case .url(let url):
-            return await backend.playback(url: url, startTime: start ?? 0)
+        case .plugin(let source, let entry):
+            return try await backend.playback(resource: source.playable(entry), startTime: start ?? 0)
+        case .url(let url, let subtitle):
+            return await backend.playback(url: url, startTime: start ?? 0, subtitle: subtitle)
+        case .download(let item):
+            return try await backend.playback(downloadedItem: item, startOverride: start, profileID: profileID)
         }
     }
     func sidecarSubtitles(for item: QueueItem) -> [URL] { [] }
