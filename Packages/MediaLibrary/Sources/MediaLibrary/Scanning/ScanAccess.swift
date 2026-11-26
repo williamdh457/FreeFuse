@@ -24,6 +24,7 @@ public struct ScanInventory: Sendable {
 public protocol LibraryScanAccess: Sendable {
     var preCacheDetails: Bool { get }
     var isDiskProtected: Bool { get }
+    var requiresIOThrottling: Bool { get }
     func inventory() async throws -> ScanInventory
     func probe(_ file: ScannedFile) async throws -> ProbeResult
 }
@@ -36,4 +37,5 @@ public protocol MetadataLocalizer: Sendable {
 public extension LibraryScanAccess {
     var preCacheDetails: Bool { true }
     var isDiskProtected: Bool { false }
+    var requiresIOThrottling: Bool { isDiskProtected }
 }

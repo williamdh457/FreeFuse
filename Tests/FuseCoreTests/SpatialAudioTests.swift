@@ -14,28 +14,57 @@ final class SpatialAudioTests: XCTestCase {
         XCTAssertTrue(airpods.supportsSpatialAudio)
         XCTAssertTrue(airpods.supportsHeadTracking)
 
-        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: airpods), .multichannel)
+        XCTAssertEqual(SpatialAudioMode.automatic.defaultSpatializationFormats, .monoStereoAndMultichannel)
+        XCTAssertEqual(SpatialAudioMode.multichannelAndStereo.defaultSpatializationFormats, .monoStereoAndMultichannel)
+        XCTAssertEqual(SpatialAudioMode.multichannelOnly.defaultSpatializationFormats, .multichannel)
+        XCTAssertEqual(SpatialAudioMode.off.defaultSpatializationFormats, [])
+
+        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: airpods), .monoStereoAndMultichannel)
         XCTAssertEqual(SpatialAudioMode.multichannelAndStereo.allowedSpatializationFormats(for: airpods), .monoStereoAndMultichannel)
         XCTAssertEqual(SpatialAudioMode.multichannelOnly.allowedSpatializationFormats(for: airpods), .multichannel)
         XCTAssertEqual(SpatialAudioMode.off.allowedSpatializationFormats(for: airpods), [])
 
         // Binaural software headphone surround must suppress Apple Spatial Audio double-processing.
         XCTAssertEqual(
+            SpatialAudioMode.automatic.allowedSpatializationFormats(for: airpods, headphoneSurround: .naturalCrossfeed),
+            []
+        )
+        XCTAssertEqual(
             SpatialAudioMode.multichannelAndStereo.allowedSpatializationFormats(for: airpods, headphoneSurround: .cinemaBinaural),
             []
         )
+
+        // Renamed Bluetooth headphones (including custom-named AirPods/Beats) must not be rejected.
+        let renamedBT = SpatialAudioDeviceCapabilities.from(
+            capabilities: AudioOutputCapabilities(deviceUID: "bt-renamed-uid", deviceName: "王梓涵的耳机", deviceChannels: 2, sampleRate: 48000, transport: "bluetooth", systemDecoders: [])
+        )
+        XCTAssertTrue(renamedBT.isBluetoothHeadphones)
+        XCTAssertFalse(renamedBT.isAppleSpatialHeadphones)
+        XCTAssertTrue(renamedBT.supportsSpatialAudio)
+        XCTAssertEqual(renamedBT.routeSummary, "蓝牙音频设备（空间音频由 macOS 控制中心管理）")
+        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: renamedBT), .monoStereoAndMultichannel)
+        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: renamedBT, headphoneSurround: .naturalCrossfeed), [])
+        let renamedRoute = renamedBT.routeDiagnosticLabel(mode: .automatic, headphoneSurround: .off, rendererMode: "pcm", channels: 6)
+        XCTAssertTrue(renamedRoute.contains("system-managed"))
+        XCTAssertFalse(renamedRoute.contains("not-spatial"))
+        XCTAssertNotEqual(renamedRoute, "off")
 
         let hdmi = SpatialAudioDeviceCapabilities.from(
             capabilities: AudioOutputCapabilities(deviceUID: "hdmi-uid", deviceName: "AVR-X3800H", deviceChannels: 8, sampleRate: 48000, transport: "hdmi", systemDecoders: [])
         )
         XCTAssertFalse(hdmi.supportsSpatialAudio)
-        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: hdmi), [])
+        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: hdmi), .monoStereoAndMultichannel)
+        XCTAssertEqual(SpatialAudioMode.automatic.allowedSpatializationFormats(for: hdmi, headphoneSurround: .cinemaBinaural), [])
     }
 
     func testAudioOutputSyncsSpatializationAndDiagnostics() {
         let out = AudioOutput(clock: MasterClock())
         out.muted = true
         out.volume = 0
+        XCTAssertEqual(out.spatialAudioMode, .automatic)
+        XCTAssertEqual(out.renderer.allowedAudioSpatializationFormats, .monoStereoAndMultichannel)
+        XCTAssertEqual(out.diagnostics.spatialAudioMode, SpatialAudioMode.automatic.rawValue)
+
         out.spatialAudioMode = .multichannelAndStereo
         XCTAssertEqual(out.renderer.allowedAudioSpatializationFormats, .monoStereoAndMultichannel)
         XCTAssertEqual(out.diagnostics.spatialAudioMode, SpatialAudioMode.multichannelAndStereo.rawValue)

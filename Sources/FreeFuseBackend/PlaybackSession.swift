@@ -303,7 +303,9 @@ public actor BackendPlaybackSession {
     public func makeTimelinePreview() -> ServerTimelinePreview? {
         guard let context = serverContext else { return nil }
         let selectedID = playable.mediaSourceID ?? context.version?.id
-        let diskCache = backend.cacheGovernance.timelinePreviewCache
+        let diskCache: TimelinePreviewDiskCache? = backend.streamingCacheBox.value.mode == .memoryOnly
+            ? nil
+            : backend.cacheGovernance.timelinePreviewCache
         if let jellyfin = context.server as? JellyfinSource {
             return ServerTimelinePreview(server: jellyfin, itemID: context.item.id, mediaSourceID: selectedID, diskCache: diskCache)
         }

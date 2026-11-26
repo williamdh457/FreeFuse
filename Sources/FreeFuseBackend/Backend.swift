@@ -246,7 +246,7 @@ public actor FreeFuseBackend {
                           proxyPassword: String? = nil) async throws -> UUID {
         var normalized = config
         if normalized.kind == .local, let profile = diskProfile(for: normalized) {
-            var indexing = normalized.indexing ?? SourceIndexingOptions(autoScan: true, preCacheDetails: !profile.isProtectedByDefault)
+            var indexing = normalized.indexing ?? SourceIndexingOptions(autoScan: true)
             indexing.detectedDiskProfileRaw = profile.rawValue
             if profile.isProtectedByDefault, indexing.diskProtection == nil {
                 indexing.diskProtection = true
@@ -401,19 +401,25 @@ public actor FreeFuseBackend {
                 let source = try await registry.source(id: connectionID)
                 let sourceID = try await librarySource(config: config)
                 let protected = isDiskProtected(config)
+                let throttled = protected && (diskProfile(for: config)?.requiresIOThrottling ?? true)
                 let scanner = LibraryScanner(
                     database: database,
-                    prober: FuseCoreProber(lowImpact: protected),
+                    prober: FuseCoreProber(lowImpact: throttled),
                     metadata: metadata,
-                    probeConcurrency: protected ? 1 : 2,
+                    probeConcurrency: throttled ? 1 : 2,
                     diskProfileDetector: diskProfileDetector
                 )
-                // 外接/机械盘强制单并发 + 80ms 间隔；普通本地盘 2 并发 + 15ms 间隔。
-                if protected { await scanner.setProbeSpacing(.milliseconds(80)) }
+                // 仅外接/机械/网络盘强制单并发 + 80ms 间隔；内置 SSD 不施加人为 I/O 限速。
+                if throttled { await scanner.setProbeSpacing(.milliseconds(80)) }
                 else if config.kind == .local { await scanner.setProbeSpacing(.milliseconds(15)) }
                 summary = try await scanner.scanAndWait(
                     sourceID: sourceID,
-                    access: SourceScanAdapter(source: source, options: config.indexing ?? SourceIndexingOptions(), isDiskProtected: protected),
+                    access: SourceScanAdapter(
+                        source: source,
+                        options: config.indexing ?? SourceIndexingOptions(),
+                        isDiskProtected: protected,
+                        requiresIOThrottling: throttled
+                    ),
                     progress: progress
                 )
                 // 封面预缓存限流：每次扫描最多 24 个（电影 + 剧集合计），每个之间停 250 毫秒。
@@ -705,8 +711,13 @@ public actor FreeFuseBackend {
     @discardableResult
     public func prepareDetails(fileID: Int64) async throws -> ProbeResult {
         let connID = try? await connectionID(forFileID: fileID)
-        let isProtected = if let connID { await isDiskProtected(connectionID: connID) } else { false }
-        let result = try await FuseCoreProber(lowImpact: isProtected).probe(resolvePlayableFile(fileID: fileID))
+        let throttled: Bool
+        if let connID, let cfg = await registry.configuration(id: connID) {
+            throttled = isDiskProtected(cfg) && (diskProfile(for: cfg)?.requiresIOThrottling ?? true)
+        } else {
+            throttled = false
+        }
+        let result = try await FuseCoreProber(lowImpact: throttled).probe(resolvePlayableFile(fileID: fileID))
         try await persistProbeResult(result, fileID: fileID)
         return result
     }

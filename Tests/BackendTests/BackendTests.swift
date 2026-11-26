@@ -103,7 +103,7 @@ final class BackendTests: XCTestCase {
         let configuration = BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false)
         let backend = try FreeFuseBackend(configuration: configuration)
         var source = SourceConfiguration.local(root.appendingPathComponent("Samples/Movies"))
-        source.indexing = SourceIndexingOptions(preCacheArtwork: false)
+        source.indexing = SourceIndexingOptions(preCacheArtwork: false, skipFrameExtractionOnProtectedDisk: false)
         try await backend.addSource(source)
         let first = try await backend.scan(connectionID: source.id)
         XCTAssertEqual(first.added, 6); XCTAssertEqual(first.probeFailures, 0)
@@ -140,7 +140,7 @@ final class BackendTests: XCTestCase {
         let backend = try FreeFuseBackend(configuration: BackendConfiguration(dataDirectory: dir,
             cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false))
         var source = SourceConfiguration.local(root.appendingPathComponent("Samples/Movies"))
-        source.indexing = SourceIndexingOptions(preCacheArtwork: false)
+        source.indexing = SourceIndexingOptions(preCacheArtwork: false, skipFrameExtractionOnProtectedDisk: false)
         try await backend.addSource(source)
         _ = try await backend.scan(connectionID: source.id)
 
@@ -201,7 +201,7 @@ final class BackendTests: XCTestCase {
         let configuration = BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false)
         let backend = try FreeFuseBackend(configuration: configuration)
         var source = SourceConfiguration.local(root.appendingPathComponent("Samples/Movies"))
-        source.indexing = SourceIndexingOptions(preCacheArtwork: false)
+        source.indexing = SourceIndexingOptions(preCacheArtwork: false, skipFrameExtractionOnProtectedDisk: false)
         try await backend.addSource(source); _ = try await backend.scan(connectionID: source.id)
         let movies = try await backend.store.movies()
         let movie = try XCTUnwrap(movies.first { $0.movie.title == "Inception" })

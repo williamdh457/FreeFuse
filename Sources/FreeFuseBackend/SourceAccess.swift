@@ -123,24 +123,27 @@ final class SourceScanAdapter: LibraryScanAccess, @unchecked Sendable {
     let configuredPreCacheDetails: Bool
     let skipRemoteProbe: Bool
     let isDiskProtected: Bool
+    let requiresIOThrottling: Bool
     var preCacheDetails: Bool { configuredPreCacheDetails && !skipRemoteProbe }
     let excludedPaths: [String]
     let prober: FuseCoreProber
 
     init(source: any MediaSource, root: String = "/", options: SourceIndexingOptions = SourceIndexingOptions(),
-         isDiskProtected: Bool = false) {
+         isDiskProtected: Bool = false, requiresIOThrottling: Bool? = nil) {
         self.source = source
         self.root = SourcePath.normalize(root)
         self.isDiskProtected = isDiskProtected
+        let throttled = requiresIOThrottling ?? isDiskProtected
+        self.requiresIOThrottling = throttled
         if isDiskProtected {
-            // Protected external/rotational disks default preCacheDetails to false unless explicitly turned on.
+            // Protected local/rotational/network disks default preCacheDetails to false unless explicitly turned on.
             self.configuredPreCacheDetails = options.preCacheDetailsExplicit == true ? options.preCacheDetails : false
         } else {
             self.configuredPreCacheDetails = options.preCacheDetails
         }
         self.skipRemoteProbe = options.skipRemoteProbe
         self.excludedPaths = options.excludedPaths.map(SourcePath.normalize)
-        self.prober = FuseCoreProber(lowImpact: isDiskProtected)
+        self.prober = FuseCoreProber(lowImpact: throttled)
     }
 
     static func isFoldedDiscPath(_ path: String) -> Bool {

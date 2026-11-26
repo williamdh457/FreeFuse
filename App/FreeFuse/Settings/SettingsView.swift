@@ -206,7 +206,7 @@ private struct LibrarySettings: View {
                     Button("刷新元数据") { model.refreshMetadata() }
                 }
             }
-            Section("外接硬盘护盘") {
+            Section("本地磁盘护盘与扫盘") {
                 let localSources = model.sources.filter { $0.kind == .local }
                 if localSources.isEmpty {
                     Text("添加本地或外接硬盘文件夹后，可在此查看物理介质类型并控制护盘策略。")
@@ -217,7 +217,7 @@ private struct LibrarySettings: View {
                         let protected = model.backend.isDiskProtected(s)
                         HStack(spacing: 10) {
                             Image(systemName: diskSymbol(profile))
-                                .foregroundStyle(profile.isProtectedByDefault ? Theme.accent : .secondary)
+                                .foregroundStyle(protected ? Theme.accent : .secondary)
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -225,8 +225,8 @@ private struct LibrarySettings: View {
                                     Text(profile.displayName)
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background((profile.isProtectedByDefault ? Theme.accent : Color.secondary).opacity(0.14), in: Capsule())
-                                        .foregroundStyle(profile.isProtectedByDefault ? Theme.accent : .secondary)
+                                        .background((protected ? Theme.accent : Color.secondary).opacity(0.14), in: Capsule())
+                                        .foregroundStyle(protected ? Theme.accent : .secondary)
                                 }
                                 Text(s.url?.path ?? "")
                                     .font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -250,7 +250,7 @@ private struct LibrarySettings: View {
                             .controlSize(.small)
                         }
                     }
-                    Text("外接 SSD 与机械硬盘 HDD 默认开启护盘：扫盘不打开视频文件、停用 60 秒轮询并跳过中段抽帧与后台自动扫盘，技术参数将在起播或打开详情页时按需补全。")
+                    Text("全部本地磁盘（内置 SSD、外接 SSD、机械硬盘 HDD）默认开启护盘：扫盘不打开视频文件、停用 60 秒轮询并跳过中段抽帧与后台自动扫盘；技术参数在打开详情页或起播时按需补全。外接盘与机械盘在主动探测时额外启用单并发与 I/O 限速。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -371,7 +371,7 @@ private struct PlaybackSettings: View {
                 Picker("流媒体缓存", selection: $model.prefs.streamingCache) {
                     Text("自动").tag("automatic"); Text("有限").tag("limited"); Text("仅内存").tag("memoryOnly"); Text("旧版").tag("legacy")
                 }
-                Text("切换流媒体缓存模式实时生效，下次播放即启用新策略。")
+                Text("切换流媒体缓存模式实时生效，下次播放即启用新策略。选择「仅内存」时，流媒体缓冲与时间轴缩略图均仅驻留内存，播放期零写入本机 SSD。")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("默认速度", selection: $model.prefs.defaultSpeed) { ForEach([0.75, 1, 1.25, 1.5, 2], id: \.self) { Text(String(format: "%.2g×", $0)).tag($0) } }
                 Picker("跳过片头", selection: $model.prefs.skipIntros) { ForEach(AutoSkipMode.allCases, id: \.self) { Text($0.title).tag($0) } }
@@ -473,7 +473,9 @@ private struct AudioSettings: View {
                 Picker("空间音频模式", selection: $model.prefs.spatialAudioMode) {
                     ForEach(SpatialAudioMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
                 }
-                Text("当前设备路由：\(caps.routeSummary)\(caps.supportsHeadTracking ? " · 支持头部追踪" : "")（\(caps.routeDiagnosticLabel(mode: spatialMode, headphoneSurround: surroundMode))）")
+                Text("「自动」对齐 macOS 控制中心设置，原生支持多声道空间音频、头部追踪与立体声空间化（含自定义改名的 AirPods / Beats）。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("当前设备路由：\(caps.routeSummary)（\(caps.routeDiagnosticLabel(mode: spatialMode, headphoneSurround: surroundMode))）")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("耳机虚拟环绕", selection: $model.prefs.headphoneSurround) {
                     ForEach(HeadphoneSurroundMode.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }

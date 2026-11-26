@@ -69,6 +69,7 @@ struct ScannerTests {
         let db = try LibraryDatabase.inMemory()
         let prober = CountingProber()
         let scanner = LibraryScanner(database: db, prober: prober)
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
 
         let first = try await scanner.scanAndWait(sourceID: source.id!)
@@ -96,6 +97,7 @@ struct ScannerTests {
         try tmp.file("Movies/Alien (1979).mkv")
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let store = LibraryStore(database: db)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         try await scanner.scanAndWait(sourceID: source.id!)
@@ -133,6 +135,7 @@ struct ScannerTests {
         try tmp.file("Movies/@eaDir/Heat (1995).mkv")
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         let summary = try await scanner.scanAndWait(sourceID: source.id!)
         #expect(summary.filesFound == 1)
@@ -145,6 +148,7 @@ struct ScannerTests {
         for i in 1...5 { try tmp.file("Show/Season 1/Show S01E0\(i).mkv") }
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber(), probeConcurrency: 2)
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         var events: [ScanProgress] = []
         for await event in scanner.scan(sourceID: source.id!) { events.append(event) }
@@ -172,6 +176,7 @@ struct ScannerTests {
         try tmp.file("Friends/Season 2/Friends S02E04.mkv")
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         try await scanner.scanAndWait(sourceID: source.id!)
         let store = LibraryStore(database: db)
@@ -249,6 +254,7 @@ struct ScannerTests {
 
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         let summary = try await scanner.scanAndWait(sourceID: source.id!)
         #expect(summary.filesFound == 3)
@@ -302,6 +308,7 @@ struct ScannerTests {
 
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         let summary = try await scanner.scanAndWait(sourceID: source.id!)
         // Scanned files: ValidDVD/VIDEO_TS (collapsed), plus loose VOB/m2ts files from uncollapsed partial folders.
@@ -320,6 +327,7 @@ struct ScannerTests {
 
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: FFProbeMediaProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
 
         let first = try await scanner.scanAndWait(sourceID: source.id!)
@@ -373,6 +381,7 @@ struct ScannerTests {
         try tmp.file("Show.2024-03-16.1080p.mkv")
         let db = try LibraryDatabase.inMemory()
         let scanner = LibraryScanner(database: db, prober: CountingProber())
+        await scanner.setPreCacheDetailsForProtectedDisks(true)
         let source = try await scanner.addLocalSource(path: tmp.url.path)
         _ = try await scanner.scanAndWait(sourceID: source.id!)
 

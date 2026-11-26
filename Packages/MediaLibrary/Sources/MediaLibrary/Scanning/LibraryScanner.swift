@@ -131,10 +131,12 @@ public actor LibraryScanner {
         guard source.kind == .local || access != nil else { throw ScanError.unsupportedSource(source.kind) }
         emit(.enumerating, 0, 0, nil)
         let isDiskProtected: Bool
+        let requiresIOThrottling: Bool
         let skipProbeForDiskProtection: Bool
         let inventory: ScanInventory
         if let access {
             isDiskProtected = access.isDiskProtected
+            requiresIOThrottling = access.requiresIOThrottling
             skipProbeForDiskProtection = false
             inventory = try await access.inventory()
         } else {
@@ -145,6 +147,7 @@ public actor LibraryScanner {
             }
             let profile = diskProfileDetector.detect(url: root)
             isDiskProtected = respectsDiskProtection && profile.isProtectedByDefault
+            requiresIOThrottling = isDiskProtected && profile.requiresIOThrottling
             skipProbeForDiskProtection = isDiskProtected && !preCacheDetailsForProtectedDisks
             let enumeration = Task.detached(priority: .utility) { try Self.enumerateInventory(root: root) }
             inventory = try await withTaskCancellationHandler { try await enumeration.value } onCancel: { enumeration.cancel() }
@@ -181,7 +184,7 @@ public actor LibraryScanner {
         let missingIDs = existing.filter { !$0.isMissing && !foundPaths.contains($0.path) && inventory.confirmsAbsence(of: $0.path) }.compactMap(\.id)
 
         // 2. Probe new / changed files.
-        let probes = try await probeAll(toProbe, access: access, isDiskProtected: isDiskProtected, skipProbeForDiskProtection: skipProbeForDiskProtection, emit: emit)
+        let probes = try await probeAll(toProbe, access: access, requiresIOThrottling: requiresIOThrottling, skipProbeForDiskProtection: skipProbeForDiskProtection, emit: emit)
         try Task.checkCancellation()
 
         // 3. Write files and links.
@@ -324,17 +327,17 @@ public actor LibraryScanner {
     }
 
     private func probeAll(_ files: [FoundFile], access: (any LibraryScanAccess)?,
-                          isDiskProtected: Bool, skipProbeForDiskProtection: Bool,
+                          requiresIOThrottling: Bool, skipProbeForDiskProtection: Bool,
                           emit: @escaping @Sendable (ScanProgress.Phase, Int, Int, String?) -> Void) async throws
         -> [String: ProbeOutcome] {
         guard !files.isEmpty else { return [:] }
-        if skipProbeForDiskProtection {
+        if skipProbeForDiskProtection || access?.preCacheDetails == false {
             emit(.probing, files.count, files.count, nil)
             return Dictionary(uniqueKeysWithValues: files.map { ($0.relativePath, ProbeOutcome(result: ProbeResult(), error: nil)) })
         }
         let prober = prober
-        let limit = isDiskProtected ? 1 : probeConcurrency
-        let spacing = isDiskProtected ? max(probeSpacing, .milliseconds(80)) : probeSpacing
+        let limit = requiresIOThrottling ? 1 : probeConcurrency
+        let spacing = requiresIOThrottling ? max(probeSpacing, .milliseconds(80)) : probeSpacing
         emit(.probing, 0, files.count, nil)
         return try await withThrowingTaskGroup(of: (String, ProbeOutcome).self) { group in
             var results: [String: ProbeOutcome] = [:]
@@ -351,7 +354,7 @@ public actor LibraryScanner {
                         if let access {
                             return (file.relativePath, ProbeOutcome(result: try await access.probe(file), error: nil))
                         }
-                        if isDiskProtected, let ff = prober as? FFProbeMediaProber {
+                        if requiresIOThrottling, let ff = prober as? FFProbeMediaProber {
                             return (file.relativePath, ProbeOutcome(result: try await ff.probe(url: file.url, options: .diskProtected), error: nil))
                         }
                         return (file.relativePath, ProbeOutcome(result: try await prober.probe(url: file.url), error: nil))

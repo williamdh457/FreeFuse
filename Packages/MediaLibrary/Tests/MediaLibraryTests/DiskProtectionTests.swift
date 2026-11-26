@@ -29,10 +29,15 @@ struct DiskProtectionTests {
         #expect(DiskProfileDetector.classify(isLocal: true, isInternal: false, isRemovable: false, isEjectable: true, mediumType: "Solid State") == .externalSSD)
         #expect(DiskProfileDetector.classify(isLocal: true, isInternal: true, isRemovable: false, isEjectable: false, mediumType: "Solid State") == .internalSSD)
 
-        #expect(DiskProfile.internalSSD.isProtectedByDefault == false)
+        #expect(DiskProfile.internalSSD.isProtectedByDefault == true)
         #expect(DiskProfile.externalSSD.isProtectedByDefault == true)
         #expect(DiskProfile.rotationalHDD.isProtectedByDefault == true)
         #expect(DiskProfile.networkMount.isProtectedByDefault == true)
+
+        #expect(DiskProfile.internalSSD.requiresIOThrottling == false)
+        #expect(DiskProfile.externalSSD.requiresIOThrottling == true)
+        #expect(DiskProfile.rotationalHDD.requiresIOThrottling == true)
+        #expect(DiskProfile.networkMount.requiresIOThrottling == true)
     }
 
     @Test func ffprobeArgumentsIncludeLowImpactBoundsForProtectedDisks() {
@@ -101,5 +106,82 @@ struct DiskProtectionTests {
         let detected = DiskProfileDetector.shared.detect(url: missingExternal)
         #expect(detected == .externalSSD)
         #expect(detected.isProtectedByDefault == true)
+    }
+
+    @Test func internalSSDDefersProbingByDefaultAndProbesWithoutIOThrottlingWhenEnabled() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Movies/Heat (1995).mkv")
+        try tmp.file("Movies/Alien (1979).mkv")
+        try tmp.file("Movies/Blade Runner (1982).mkv")
+
+        let detector = DiskProfileDetector { _ in .internalSSD }
+
+        // Default: internalSSD enables low-intrusion protection (0 files opened during scan).
+        let dbDefault = try LibraryDatabase.inMemory()
+        let proberDefault = CountingProber()
+        let scannerDefault = LibraryScanner(database: dbDefault, prober: proberDefault, probeConcurrency: 3, diskProfileDetector: detector)
+        let srcDefault = try await scannerDefault.addLocalSource(path: tmp.url.path)
+        let sumDefault = try await scannerDefault.scanAndWait(sourceID: srcDefault.id!)
+        #expect(sumDefault.added == 3)
+        #expect(await proberDefault.calls.isEmpty)
+        let files = try await dbDefault.reader.read { try MediaFile.fetchAll($0) }
+        #expect(files.allSatisfy { $0.probeState == "deferred" })
+
+        // Opt-in probing on internalSSD runs without artificial single-concurrency or 80ms throttling.
+        let dbOptIn = try LibraryDatabase.inMemory()
+        let proberOptIn = CountingProber()
+        let scannerOptIn = LibraryScanner(database: dbOptIn, prober: proberOptIn, probeConcurrency: 3, diskProfileDetector: detector)
+        await scannerOptIn.setPreCacheDetailsForProtectedDisks(true)
+        let srcOptIn = try await scannerOptIn.addLocalSource(path: tmp.url.path)
+        let sumOptIn = try await scannerOptIn.scanAndWait(sourceID: srcOptIn.id!)
+        #expect(sumOptIn.added == 3)
+        #expect(await proberOptIn.calls.count == 3)
+        #expect(await proberOptIn.maxObservedConcurrency > 1)
+    }
+
+    private actor DeferredScanAccessMock: LibraryScanAccess {
+        let files: [ScannedFile]
+        private(set) var probeCalls = 0
+        nonisolated let preCacheDetails = false
+        nonisolated let isDiskProtected = true
+        nonisolated let requiresIOThrottling = true
+
+        init(files: [ScannedFile]) { self.files = files }
+        func inventory() async throws -> ScanInventory { ScanInventory(files: files) }
+        func probe(_ file: ScannedFile) async throws -> ProbeResult {
+            probeCalls += 1
+            return ProbeResult(duration: 100)
+        }
+    }
+
+    @Test func deferredScanAccessSkipsProbingWithoutPerFileSleep() async throws {
+        let db = try LibraryDatabase.inMemory()
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), probeConcurrency: 1)
+        await scanner.setProbeSpacing(.milliseconds(80))
+        let source = try await scanner.database.writer.write { db in
+            try Source(name: "SlowNAS", kind: .smb, rootPath: "/nas").insertAndFetch(db)
+        }
+        let files = (1...12).map { idx in
+            ScannedFile(
+                relativePath: "Movies/Movie \(idx) (2020)/Movie \(idx) (2020).mkv",
+                url: URL(fileURLWithPath: "/nas/Movies/Movie \(idx) (2020)/Movie \(idx) (2020).mkv"),
+                size: 1_000_000,
+                modifiedAt: Date()
+            )
+        }
+        let access = DeferredScanAccessMock(files: files)
+        let start = ContinuousClock.now
+        let summary = try await scanner.scanAndWait(sourceID: source.id!, access: access)
+        let elapsed = ContinuousClock.now - start
+
+        #expect(summary.added == 12)
+        #expect(summary.probeFailures == 0)
+        #expect(await access.probeCalls == 0)
+        #expect(elapsed < .milliseconds(600)) // 12 * 80ms = 960ms would be exceeded if probeAll slept per file.
+
+        let stored = try await db.reader.read { try MediaFile.fetchAll($0) }
+        #expect(stored.count == 12)
+        #expect(stored.allSatisfy { $0.probeState == "deferred" && $0.duration == nil })
     }
 }

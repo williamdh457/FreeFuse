@@ -54,6 +54,7 @@ final class DiskProtectionBackendTests: XCTestCase {
         let stored = await backend.registry.configuration(id: id)
         XCTAssertEqual(stored?.indexing?.diskProtection, true)
         XCTAssertEqual(stored?.indexing?.preCacheDetails, false)
+        XCTAssertNil(stored?.indexing?.preCacheDetailsExplicit)
         XCTAssertEqual(stored?.indexing?.autoScan, true)
         XCTAssertNil(stored?.indexing?.backgroundScanOnProtectedDisk)
         let profile = await backend.diskProfile(for: id)
@@ -118,5 +119,57 @@ final class DiskProtectionBackendTests: XCTestCase {
         let unmountedProfile = await backend.diskProfile(for: mountID)
         XCTAssertTrue(unmountedProtected)
         XCTAssertEqual(unmountedProfile, .rotationalHDD)
+    }
+
+    func testInternalSSDIsProtectedByDefaultWithoutIOThrottling() async throws {
+        let mediaDir = temp.appendingPathComponent("internal-ssd-media", isDirectory: true)
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(
+            at: samplesRoot.appendingPathComponent("Movies/Inception (2010).mkv"),
+            to: mediaDir.appendingPathComponent("Inception (2010).mkv")
+        )
+
+        let backend = try FreeFuseBackend(configuration: BackendConfiguration(
+            dataDirectory: temp.appendingPathComponent("data-ssd"),
+            cacheDirectory: temp.appendingPathComponent("cache-ssd"),
+            onlineMetadata: false,
+            diskProfileDetector: DiskProfileDetector { _ in .internalSSD }
+        ))
+
+        let id = try await backend.addSource(SourceConfiguration.local(mediaDir, name: "Internal SSD"))
+        let stored = await backend.registry.configuration(id: id)
+        XCTAssertEqual(stored?.indexing?.diskProtection, true)
+        XCTAssertEqual(stored?.indexing?.preCacheDetails, false)
+        XCTAssertNil(stored?.indexing?.preCacheDetailsExplicit)
+        XCTAssertEqual(stored?.indexing?.detectedDiskProfileRaw, DiskProfile.internalSSD.rawValue)
+
+        let profile = await backend.diskProfile(for: id)
+        XCTAssertEqual(profile, .internalSSD)
+        XCTAssertEqual(profile?.requiresIOThrottling, false)
+        let isProtected = await backend.isDiskProtected(connectionID: id)
+        XCTAssertTrue(isProtected)
+        let nextProbeDate = await backend.nextProbe[id]
+        XCTAssertEqual(nextProbeDate, .distantFuture)
+
+        let summary = try await backend.scan(connectionID: id)
+        XCTAssertEqual(summary.added, 1)
+        let files = try await backend.database.reader.read { try MediaFile.fetchAll($0) }
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files[0].probeState, "deferred")
+        XCTAssertNil(files[0].duration)
+
+        let allMovies = try await backend.store.movies()
+        let movie = try XCTUnwrap(allMovies.first)
+        do {
+            _ = try await backend.prepareArtwork(for: .movie(movie.id))
+            XCTFail("Internal SSD with default protection must skip video frame extraction when no local poster exists")
+        } catch BackendError.imageUnavailable {}
+
+        let session = try await backend.playback(for: .movie(movie.id))
+        try await session.start(muted: true)
+        let afterStart = try await backend.database.reader.read { try MediaFile.fetchOne($0, key: files[0].id!) }
+        XCTAssertEqual(afterStart?.probeState, "ready")
+        XCTAssertGreaterThan(afterStart?.duration ?? 0, 0)
+        try await session.close()
     }
 }

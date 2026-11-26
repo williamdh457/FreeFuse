@@ -21,8 +21,8 @@ public enum SpatialAudioMode: String, Codable, Sendable, CaseIterable {
     /// Static AVAudioSpatializationFormats mapping independent of connected device capabilities.
     public var defaultSpatializationFormats: AVAudioSpatializationFormats {
         switch self {
-        case .automatic, .multichannelOnly: .multichannel
-        case .multichannelAndStereo: .monoStereoAndMultichannel
+        case .automatic, .multichannelAndStereo: .monoStereoAndMultichannel
+        case .multichannelOnly: .multichannel
         case .off: []
         }
     }
@@ -33,16 +33,7 @@ public enum SpatialAudioMode: String, Codable, Sendable, CaseIterable {
         headphoneSurround: HeadphoneSurroundMode = .off
     ) -> AVAudioSpatializationFormats {
         guard headphoneSurround == .off else { return [] }
-        switch self {
-        case .off:
-            return []
-        case .multichannelOnly:
-            return .multichannel
-        case .multichannelAndStereo:
-            return .monoStereoAndMultichannel
-        case .automatic:
-            return capabilities.supportsSpatialAudio ? .multichannel : []
-        }
+        return defaultSpatializationFormats
     }
 }
 
@@ -130,7 +121,7 @@ public struct SpatialAudioDeviceCapabilities: Sendable, Equatable, Codable {
         let wiredPhones = (isBuiltIn && (isWiredHeadphones || isHeadphoneName))
             || (!isBluetooth && isHeadphoneName && capabilities.transport != "hdmi" && capabilities.transport != "displayport")
         let builtInSpeakers = isBuiltIn && !wiredPhones
-        let supportsSpatial = isAppleSpatialHeadphones || builtInSpeakers || wiredPhones
+        let supportsSpatial = isBluetooth || builtInSpeakers || wiredPhones
         // macOS exposes no public API to read Control Center head-tracking toggle state or verify third-party firmware;
         // this only reflects whether the route is an Apple wireless headphone candidate managed by the system.
         let supportsHeadTracking = isAppleSpatialHeadphones
@@ -138,7 +129,7 @@ public struct SpatialAudioDeviceCapabilities: Sendable, Equatable, Codable {
         if isAppleSpatialHeadphones {
             summary = "Apple 无线耳机（空间音频/头部追踪由系统控制）"
         } else if isBluetooth {
-            summary = "蓝牙耳机（可配合软件虚拟环绕）"
+            summary = "蓝牙音频设备（空间音频由 macOS 控制中心管理）"
         } else if builtInSpeakers {
             summary = "Mac 内建扬声器（支持系统空间音频）"
         } else if wiredPhones {
@@ -187,28 +178,24 @@ public struct SpatialAudioDeviceCapabilities: Sendable, Equatable, Codable {
         }
         let formats = mode.allowedSpatializationFormats(for: self, headphoneSurround: headphoneSurround)
         if formats.isEmpty {
-            return mode == .off ? "off" : "device-not-spatial (\(transport))"
+            return "off"
         }
+        if !supportsSpatialAudio {
+            return "transparent-passthrough (\(transport); system-managed)"
+        }
+        let prefix = isAppleSpatialHeadphones ? "apple-bt" : (isBluetoothHeadphones ? "bluetooth" : "spatial")
         if rendererMode == "system-compressed" {
-            return isAppleSpatialHeadphones
-                ? "apple-bt-system-compressed (system-managed)"
-                : "spatial-system-compressed (\(transport))"
+            return "\(prefix)-system-compressed (system-managed)"
         }
         let allowsStereo = formats.contains(.monoAndStereo)
         let multichannelTag = channels > 2 ? "multichannel-\(channels)ch" : (allowsStereo ? "stereo-spatialized" : "stereo-unspatialized")
         if !allowsStereo && channels <= 2 {
-            return isAppleSpatialHeadphones
-                ? "apple-bt-multichannel-ready (\(multichannelTag); system-managed)"
-                : "spatial-multichannel-ready (\(multichannelTag); system-managed)"
+            return "\(prefix)-multichannel-ready (\(multichannelTag); system-managed)"
         }
         if allowsStereo && formats.contains(.multichannel) {
-            return isAppleSpatialHeadphones
-                ? "apple-bt-all-ready (\(multichannelTag); system-managed)"
-                : "spatial-all-ready (\(multichannelTag); system-managed)"
+            return "\(prefix)-all-ready (\(multichannelTag); system-managed)"
         }
-        return isAppleSpatialHeadphones
-            ? "apple-bt-multichannel (\(multichannelTag); system-managed)"
-            : "spatial-multichannel (\(multichannelTag); system-managed)"
+        return "\(prefix)-multichannel (\(multichannelTag); system-managed)"
     }
 
     private static func detectBuiltInWiredHeadphones(deviceUID: String?) -> Bool {

@@ -748,6 +748,9 @@ struct PlayerSidebarView: View {
             Text(spatialRouteHint(caps: player.spatialAudioCapabilities, mode: spatialMode, surround: surroundMode))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            Text("「自动」对齐 macOS 控制中心，原生支持多声道空间音频、头部追踪与立体声空间化（含自定义改名的 AirPods / Beats）。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("耳机虚拟环绕").font(.caption).foregroundStyle(.secondary)

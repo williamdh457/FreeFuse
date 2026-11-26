@@ -79,7 +79,11 @@ struct FilesView: View {
             SourceProxyEditSheet(source: source).environmentObject(model)
         }
         .sheet(item: $editingSourceOptions) { source in
-            SourceAdvancedSettingsSheet(source: source).environmentObject(model)
+            SourceAdvancedSettingsSheet(
+                source: source,
+                isInitiallyProtected: model.backend.isDiskProtected(source)
+            )
+            .environmentObject(model)
         }
         .toolbar {
             Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.2x2") }.help("切换视图")
@@ -885,6 +889,7 @@ private struct SourceAdvancedSettingsSheet: View {
     @EnvironmentObject private var model: AppModel
     @State private var autoScan: Bool
     @State private var preCacheDetails: Bool
+    @State private var preCacheDetailsExplicit: Bool
     @State private var preCacheArtwork: Bool
     /// 0 = 自动, 1 = 强制开启护盘, 2 = 强制关闭护盘
     @State private var diskProtectionChoice: Int
@@ -893,11 +898,19 @@ private struct SourceAdvancedSettingsSheet: View {
     @State private var saving = false
     @State private var error: String?
 
-    init(source: SourceConfiguration) {
+    init(source: SourceConfiguration, isInitiallyProtected: Bool) {
         self.source = source
         let opts = source.indexing ?? SourceIndexingOptions()
+        let explicit = opts.preCacheDetailsExplicit == true
+        let effectivePreCache: Bool
+        if source.kind == .local && isInitiallyProtected && !explicit {
+            effectivePreCache = false
+        } else {
+            effectivePreCache = opts.preCacheDetails
+        }
         _autoScan = State(initialValue: opts.autoScan)
-        _preCacheDetails = State(initialValue: opts.preCacheDetails)
+        _preCacheDetails = State(initialValue: effectivePreCache)
+        _preCacheDetailsExplicit = State(initialValue: explicit)
         _preCacheArtwork = State(initialValue: opts.preCacheArtwork)
         let dp = opts.diskProtection
         _diskProtectionChoice = State(initialValue: dp == nil ? 0 : (dp == true ? 1 : 2))
@@ -910,10 +923,16 @@ private struct SourceAdvancedSettingsSheet: View {
             Text("\(source.displayName) · 高级设置").font(.headline).padding(.top, 16)
             Form {
                 Section("扫盘与预缓存（Infuse 风格）") {
-                    Toggle("预缓存详细信息 (Pre-Cache Details)", isOn: $preCacheDetails)
+                    Toggle("预缓存详细信息 (Pre-Cache Details)", isOn: Binding(
+                        get: { preCacheDetails },
+                        set: { newValue in
+                            preCacheDetails = newValue
+                            preCacheDetailsExplicit = true
+                        }
+                    ))
                     Toggle("预缓存封面 (Pre-Cache Artwork)", isOn: $preCacheArtwork)
                     Toggle("自动扫描变更", isOn: $autoScan)
-                    Text("关闭“预缓存详细信息”可避免扫盘时逐个打开视频文件，视频分辨率、音轨与 HDR 参数将在起播或打开详情页时按需补全。")
+                    Text("关闭“预缓存详细信息”可避免扫盘时逐个打开视频文件（本地磁盘默认关闭以护盘），视频分辨率、音轨与 HDR 参数将在起播或打开详情页时按需补全。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
@@ -922,12 +941,18 @@ private struct SourceAdvancedSettingsSheet: View {
                     Section("本地磁盘与护盘") {
                         LabeledContent("检测介质", value: profile.displayName)
                         Picker("护盘模式", selection: $diskProtectionChoice) {
-                            Text("自动（外接/机械盘开启）").tag(0)
+                            Text("自动（所有本地盘开启护盘）").tag(0)
                             Text("强制开启护盘").tag(1)
                             Text("关闭护盘").tag(2)
                         }
                         Toggle("允许护盘磁盘后台定时扫描", isOn: $backgroundScanOnProtectedDisk)
                         Toggle("护盘时跳过中段视频抽帧", isOn: $skipFrameExtractionOnProtectedDisk)
+                        Text("自动模式下，全部本地磁盘（内置 SSD、外接 SSD 与机械硬盘 HDD）均启用低干扰护盘：扫盘不打开视频文件、停用轮询并跳过中段抽帧；外接盘与机械盘在主动探测时额外启用单并发与 I/O 限速。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .onChange(of: diskProtectionChoice) { _, newChoice in
+                        guard !preCacheDetailsExplicit else { return }
+                        preCacheDetails = !effectiveDiskProtection(forChoice: newChoice)
                     }
                 }
 
@@ -946,7 +971,15 @@ private struct SourceAdvancedSettingsSheet: View {
             }
             .padding()
         }
-        .frame(width: 500, height: source.kind == .local ? 440 : 310)
+        .frame(width: 500, height: source.kind == .local ? 485 : 310)
+    }
+
+    private func effectiveDiskProtection(forChoice choice: Int) -> Bool {
+        switch choice {
+        case 1: return true
+        case 2: return false
+        default: return model.backend.diskProfile(for: source)?.isProtectedByDefault ?? false
+        }
     }
 
     private func save() {
@@ -957,13 +990,23 @@ private struct SourceAdvancedSettingsSheet: View {
             do {
                 var opts = source.indexing ?? SourceIndexingOptions()
                 opts.autoScan = autoScan
-                opts.preCacheDetails = preCacheDetails
-                opts.preCacheDetailsExplicit = true
                 opts.preCacheArtwork = preCacheArtwork
                 if source.kind == .local {
                     opts.diskProtection = diskProtectionChoice == 0 ? nil : (diskProtectionChoice == 1)
                     opts.backgroundScanOnProtectedDisk = backgroundScanOnProtectedDisk
                     opts.skipFrameExtractionOnProtectedDisk = skipFrameExtractionOnProtectedDisk
+                    let protected = effectiveDiskProtection(forChoice: diskProtectionChoice)
+                    if preCacheDetailsExplicit {
+                        opts.preCacheDetailsExplicit = true
+                        opts.preCacheDetails = preCacheDetails
+                    } else {
+                        opts.preCacheDetails = !protected
+                    }
+                } else {
+                    if preCacheDetailsExplicit {
+                        opts.preCacheDetailsExplicit = true
+                    }
+                    opts.preCacheDetails = preCacheDetails
                 }
                 try await model.backend.setIndexing(connectionID: source.id, options: opts)
                 await model.reloadSources()

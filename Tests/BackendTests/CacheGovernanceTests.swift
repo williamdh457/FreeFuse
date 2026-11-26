@@ -172,5 +172,34 @@ final class CacheGovernanceTests: XCTestCase {
         let l3SubURL = try await backend.subtitleURL(for: subPlayable, name: "Movie.srt")
         XCTAssertTrue(l3SubURL.standardizedFileURL.path.hasPrefix(gov.l3SubtitlesDirectory.standardizedFileURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: l3SubURL.path))
+
+        // Module 3: .memoryOnly streaming mode skips L2 timeline preview disk writes completely; .automatic restores it.
+        let jfID = UUID()
+        let jf = JellyfinSource(id: jfID, serverURL: URL(string: "http://127.0.0.1:8096")!, username: "u", flavor: .emby)
+        let srvItem = ServerItem(id: "item-1", kind: .movie, title: "M", versions: [ServerMediaVersion(id: "v1", size: nil)])
+        let srvContext = BackendServerPlaybackContext(server: jf, item: srvItem, version: nil, options: .init())
+        let session = BackendPlaybackSession(
+            backend: backend,
+            item: nil,
+            fileID: nil,
+            playable: PlayableItem(url: URL(string: "http://127.0.0.1:8096/v.mp4")!),
+            serverContext: srvContext
+        )
+
+        await backend.updateStreamingCache(.memoryOnly)
+        try await backend.clearCache(.l2TimelinePreview)
+        let rawMem = await session.makeTimelinePreview()
+        let previewMem = try XCTUnwrap(rawMem)
+        await backend.updateStreamingCache(.automatic)
+        let rawAuto = await session.makeTimelinePreview()
+        let previewAuto = try XCTUnwrap(rawAuto)
+        let memHasCache = Mirror(reflecting: previewMem).children.contains {
+            $0.label == "diskCache" && (Mirror(reflecting: $0.value).displayStyle == .optional ? !Mirror(reflecting: $0.value).children.isEmpty : true)
+        }
+        let autoHasCache = Mirror(reflecting: previewAuto).children.contains {
+            $0.label == "diskCache" && (Mirror(reflecting: $0.value).displayStyle == .optional ? !Mirror(reflecting: $0.value).children.isEmpty : true)
+        }
+        XCTAssertFalse(memHasCache, ".memoryOnly must pass diskCache: nil to ServerTimelinePreview")
+        XCTAssertTrue(autoHasCache, ".automatic must pass timelinePreviewCache to ServerTimelinePreview")
     }
 }

@@ -290,6 +290,7 @@ public final class AudioOutput: @unchecked Sendable {
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         observeRenderer()
+        applySpatializationLocked()
         if wasAdded {
             clock.synchronizer.addRenderer(renderer)
             added = true

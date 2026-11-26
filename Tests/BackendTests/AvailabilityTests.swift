@@ -47,7 +47,7 @@ final class AvailabilityTests: XCTestCase {
         let backend = try FreeFuseBackend(configuration: BackendConfiguration(dataDirectory: temp.appendingPathComponent("data"),
             cacheDirectory: temp.appendingPathComponent("cache"), onlineMetadata: false), registry: registry)
         var config = SourceConfiguration.local(movies, name: "移动硬盘")
-        config.indexing = SourceIndexingOptions(preCacheArtwork: false)
+        config.indexing = SourceIndexingOptions(preCacheArtwork: false, skipFrameExtractionOnProtectedDisk: false)
         let id = try await backend.addSource(config)
         let stored = await registry.configuration(id: id)
         XCTAssertNotNil(stored?.volumeUUID)
@@ -103,7 +103,7 @@ final class AvailabilityTests: XCTestCase {
         let backend = try FreeFuseBackend(configuration: BackendConfiguration(dataDirectory: temp.appendingPathComponent("data"),
             cacheDirectory: temp.appendingPathComponent("cache"), onlineMetadata: false), registry: registry)
         var config = SourceConfiguration.local(samples, name: "离线盘")
-        config.indexing = SourceIndexingOptions(preCacheArtwork: false)
+        config.indexing = SourceIndexingOptions(preCacheArtwork: false, skipFrameExtractionOnProtectedDisk: false)
         let id = try await backend.addSource(config)
         _ = try await backend.scan(connectionID: id)
         let movies = try await backend.store.movies()

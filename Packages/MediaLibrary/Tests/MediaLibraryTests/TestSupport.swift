@@ -95,6 +95,7 @@ func scanSamples(metadata: MetadataManager? = nil) async throws -> (LibraryDatab
     }
     let prober: any MediaProber = ffprobeAvailable ? FFProbeMediaProber() : CountingProber()
     let scanner = LibraryScanner(database: db, prober: prober, metadata: metadata)
+    await scanner.setPreCacheDetailsForProtectedDisks(true)
     var summary = ScanSummary()
     for folder in ["Movies", "TV Shows"] {
         let source = try await scanner.addLocalSource(name: folder,

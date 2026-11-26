@@ -11,9 +11,16 @@ public enum DiskProfile: String, Codable, Sendable, Hashable, CaseIterable {
     case rotationalHDD
     case networkMount
 
-    /// External disks, mechanical rotational drives, and network mounts should avoid aggressive
-    /// random-access probing and frequent background polling by default.
+    /// All storage profiles (including internal NVMe SSDs) enable Infuse-style low-intrusion defaults:
+    /// skip opening video files during scan, disable 60s polling / 30min background blind scans,
+    /// and skip mid-video artwork frame extraction.
     public var isProtectedByDefault: Bool {
+        true
+    }
+
+    /// Only external SSDs, rotational HDDs, and network mounts require serial I/O throttling
+    /// (single concurrency, 80ms probe spacing, IOPOL_THROTTLE, bounded ffprobe probes).
+    public var requiresIOThrottling: Bool {
         self != .internalSSD
     }
 
