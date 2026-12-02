@@ -136,4 +136,39 @@ struct ScopeTests {
         #expect(overlapped.first?.ref == .episode(ids.3))
         #expect(overlapped.first?.isOffline == false)
     }
+
+    @Test func versionsRespectGlobalSourcePriorityAndPreferOverride() async throws {
+        let (db, store, _) = try await scanSamples()
+        let local = try await sourceID(store, "Movies")
+        let inception = try #require(try await store.movies().first { $0.movie.title == "Inception" })
+        let (embySource, embyFile, jellyfinSource, jellyfinFile) = try await db.writer.write { db -> (Int64, Int64, Int64, Int64) in
+            let s1 = try Source(name: "Emby", kind: .emby, rootPath: "freefuse-source://emby/lib").insertAndFetch(db)
+            let f1 = try MediaFile(sourceID: s1.id!, path: "emby/v", url: "freefuse://emby/v", fileName: "Inception.mkv",
+                                   size: 100, modifiedAt: Date(), width: 1920, height: 1080).insertAndFetch(db)
+            try FileLink(mediaFileID: f1.id!, movieID: inception.id, versionLabel: "1080p").insert(db)
+
+            let s2 = try Source(name: "Jellyfin", kind: .jellyfin, rootPath: "freefuse-source://jf/lib").insertAndFetch(db)
+            let f2 = try MediaFile(sourceID: s2.id!, path: "jf/v", url: "freefuse://jf/v", fileName: "Inception.mkv",
+                                   size: 200, modifiedAt: Date(), width: 3840, height: 2160).insertAndFetch(db)
+            try FileLink(mediaFileID: f2.id!, movieID: inception.id, versionLabel: "4K").insert(db)
+            return (s1.id!, f1.id!, s2.id!, f2.id!)
+        }
+
+        // Global priority puts Emby first, even ahead of local & 4K Jellyfin.
+        let embyFirst = try await store.versions(of: .movie(inception.id), sourcePriority: [embySource, jellyfinSource, local])
+        #expect(embyFirst.first?.file.id == embyFile)
+
+        // Switching priority to Jellyfin first updates the default copy.
+        let jfFirst = try await store.versions(of: .movie(inception.id), sourcePriority: [jellyfinSource, local, embySource])
+        #expect(jfFirst.first?.file.id == jellyfinFile)
+
+        // Explicit single-source browsing (`prefer`) still wins over global priority.
+        let preferLocal = try await store.versions(of: .movie(inception.id), prefer: [local], sourcePriority: [embySource, jellyfinSource, local])
+        #expect(preferLocal.first?.file.sourceID == local)
+
+        // Offline top-priority source falls back cleanly to the next online source in priority order.
+        try await store.setOnline(false, sourceIDs: [embySource])
+        let fallback = try await store.versions(of: .movie(inception.id), sourcePriority: [embySource, jellyfinSource, local])
+        #expect(fallback.first?.file.id == jellyfinFile)
+    }
 }

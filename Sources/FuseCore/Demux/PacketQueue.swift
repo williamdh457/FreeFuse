@@ -35,6 +35,30 @@ public final class PacketQueue: @unchecked Sendable {
     public var count: Int { cond.lock(); defer { cond.unlock() }; return items.count - head }
     public var bufferedSeconds: Double { cond.lock(); defer { cond.unlock() }; return Double(_durationTS) * timeBase.double }
 
+    /// Buffered duration with PTS/DTS span fallback for containers/codecs (e.g. MPEG-TS/HLS, Opus, ALAC)
+    /// where individual AVPackets may carry `duration == 0`.
+    public var estimatedBufferedSeconds: Double {
+        cond.lock(); defer { cond.unlock() }
+        let byDuration = Double(_durationTS) * timeBase.double
+        if byDuration > 0 { return byDuration }
+        guard head < items.count else { return 0 }
+        var firstTS: Int64?
+        var lastTS: Int64?
+        for i in head..<items.count {
+            if case .packet(let p, _) = items[i] {
+                let ts = p.ptr.pointee.dts != AV_NOPTS ? p.ptr.pointee.dts : p.ptr.pointee.pts
+                if ts != AV_NOPTS {
+                    if firstTS == nil { firstTS = ts }
+                    lastTS = ts
+                }
+            }
+        }
+        if let f = firstTS, let l = lastTS, l > f {
+            return Double(l - f) * timeBase.double
+        }
+        return 0
+    }
+
     public func put(_ p: Packet) {
         cond.lock()
         items.append(.packet(p, serial: _serial))

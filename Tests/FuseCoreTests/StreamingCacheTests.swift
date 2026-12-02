@@ -519,4 +519,500 @@ final class StreamingCacheTests: XCTestCase {
         XCTAssertNil(cache.lastError)
         XCTAssertLessThan(elapsed, 0.4, "Stale failure from pre-seek wave must not impose 0.8s backoff on post-seek wave (elapsed=\(elapsed)s)")
     }
+
+    func testHTTPSourceStreamingWakesAvReadIncrementallyWithSingleRangeRequest() throws {
+        final class PacedStreamingProtocol: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var rangeRequests: [(start: Int, end: Int)] = []
+            static let totalSize = 8 << 20
+            private let stopLock = NSLock()
+            private var stopped = false
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "paced-stream.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() { stopLock.withLock { stopped = true } }
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.totalSize - 1)
+                let length = end - start + 1
+                Self.lock.withLock { Self.rangeRequests.append((start, end)) }
+
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(Self.totalSize)",
+                    "Content-Length": "\(length)",
+                    "ETag": "\"paced-v1\"",
+                ])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                if length == 1 {
+                    client?.urlProtocol(self, didLoad: Data([UInt8(start % 251)]))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+
+                // Stream 64 KiB packets over ~1.0s so we can prove avRead wakes on the first packet
+                // without splitting the 4 MiB chunk into multiple HTTP Range requests.
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let packetSize = 64 << 10
+                    var cursor = 0
+                    while cursor < length {
+                        if self.stopLock.withLock({ self.stopped }) { return }
+                        let n = min(packetSize, length - cursor)
+                        let base = start + cursor
+                        let packet = Data((0..<n).map { UInt8((base + $0) % 251) })
+                        self.client?.urlProtocol(self, didLoad: packet)
+                        cursor += n
+                        if cursor < length {
+                            Thread.sleep(forTimeInterval: 0.015)
+                        }
+                    }
+                    if !self.stopLock.withLock({ self.stopped }) {
+                        self.client?.urlProtocolDidFinishLoading(self)
+                    }
+                }
+            }
+        }
+
+        PacedStreamingProtocol.lock.withLock { PacedStreamingProtocol.rangeRequests = [] }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [PacedStreamingProtocol.self]
+        let http = try HTTPSource(
+            url: URL(string: "https://paced-stream.invalid/remux.mkv")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 0, requestTimeout: 10)
+        )
+        // Use default chunkSize (nil) to verify StreamingByteSource gets 4 MiB automatically.
+        let cache = CachingInput(
+            source: http,
+            configuration: .init(mode: .memoryOnly, memoryMB: 16, prefetchConcurrency: 1)
+        )
+        defer { cache.close() }
+        XCTAssertEqual(cache.chunkSize, 4 << 20)
+
+        let t0 = Date()
+        let (firstN, firstData) = read(cache, count: 64 << 10)
+        let firstWakeElapsed = Date().timeIntervalSince(t0)
+
+        XCTAssertEqual(firstN, 64 << 10)
+        XCTAssertEqual(firstData, Data((0..<(64 << 10)).map { UInt8($0 % 251) }))
+        // Full 4 MiB takes ~0.96s (64 * 15ms); first 64 KiB must wake avRead much sooner.
+        XCTAssertLessThan(firstWakeElapsed, 0.4, "Streaming callback must wake avRead on first received packet (elapsed=\(firstWakeElapsed)s)")
+
+        // Drain the rest of the first 4 MiB chunk and verify only ONE Range request was issued for chunk 0.
+        var totalRead = Int(firstN)
+        while totalRead < (4 << 20) {
+            let (n, d) = read(cache, count: 256 << 10)
+            XCTAssertGreaterThan(n, 0)
+            if n <= 0 { break }
+            let expected = Data((0..<Int(n)).map { UInt8((totalRead + $0) % 251) })
+            XCTAssertEqual(d, expected)
+            totalRead += Int(n)
+        }
+        XCTAssertEqual(totalRead, 4 << 20)
+        let chunk0Requests = PacedStreamingProtocol.lock.withLock {
+            PacedStreamingProtocol.rangeRequests.filter { $0.start < (4 << 20) && !($0.start == 0 && $0.end == 0) }
+        }
+        XCTAssertEqual(chunk0Requests.count, 1, "4 MiB hot chunk must be fetched via 1 streaming Range request, got \(chunk0Requests)")
+        XCTAssertEqual(chunk0Requests.first?.start, 0)
+        XCTAssertEqual(chunk0Requests.first?.end, (4 << 20) - 1)
+    }
+
+    func testStreamingSeekPreemptionCancelsInFlightHTTPTaskImmediately() throws {
+        final class SeekPreemptProtocol: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var chunk0Cancelled = false
+            static let chunk0InFlight = DispatchSemaphore(value: 0)
+            static let totalSize = 20 << 20
+            private var isChunk0 = false
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "seek-preempt.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {
+                if isChunk0 {
+                    Self.lock.withLock { Self.chunk0Cancelled = true }
+                }
+            }
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.totalSize - 1)
+                let length = end - start + 1
+
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(Self.totalSize)",
+                    "Content-Length": "\(length)",
+                    "ETag": "\"preempt-v1\"",
+                ])!
+                if start == 0 && length > 1 {
+                    isChunk0 = true
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    // Send initial 32 KiB then stall indefinitely until cancelled by seek preemption.
+                    client?.urlProtocol(self, didLoad: Data((0..<(32 << 10)).map { UInt8($0 % 251) }))
+                    Self.chunk0InFlight.signal()
+                    return
+                }
+                let data = Data((0..<length).map { UInt8((start + $0) % 251) })
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        SeekPreemptProtocol.lock.withLock { SeekPreemptProtocol.chunk0Cancelled = false }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SeekPreemptProtocol.self]
+        let http = try HTTPSource(
+            url: URL(string: "https://seek-preempt.invalid/remux.mkv")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 0, requestTimeout: 10)
+        )
+        let cache = CachingInput(
+            source: http,
+            configuration: .init(mode: .memoryOnly, memoryMB: 16, prefetchConcurrency: 1)
+        )
+        defer { cache.close() }
+
+        XCTAssertEqual(SeekPreemptProtocol.chunk0InFlight.wait(timeout: .now() + 2.0), .success)
+
+        // Seek far beyond the current window (16 MiB = chunk 4). Must immediately cancel chunk 0's task.
+        let target: Int64 = 16 << 20
+        let t0 = Date()
+        XCTAssertEqual(seek(cache, target), target)
+        let (n, data) = read(cache, count: 4096)
+        let elapsed = Date().timeIntervalSince(t0)
+
+        XCTAssertEqual(n, 4096)
+        XCTAssertEqual(data, Data((0..<4096).map { UInt8((Int(target) + $0) % 251) }))
+        XCTAssertNil(cache.lastError)
+        XCTAssertLessThan(elapsed, 0.5, "Seek preemption must cancel stalled chunk 0 task immediately (elapsed=\(elapsed)s)")
+        waitFor("in-flight chunk 0 task cancelled") {
+            SeekPreemptProtocol.lock.withLock { SeekPreemptProtocol.chunk0Cancelled }
+        }
+    }
+
+    func testHighRTTSingleLargeRangeThroughputPolicyAvoidsSubstepFeedbackLoop() throws {
+        final class HighRTTProtocol: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var dataRangeRequests: [(start: Int, length: Int)] = []
+            static let totalSize = 8 << 20
+            static let rtt: TimeInterval = 0.08
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "high-rtt.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.totalSize - 1)
+                let length = end - start + 1
+                if length > 1 {
+                    Self.lock.withLock { Self.dataRangeRequests.append((start, length)) }
+                }
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + Self.rtt) {
+                    let data = Data((0..<length).map { UInt8((start + $0) % 251) })
+                    let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                        "Content-Range": "bytes \(start)-\(end)/\(Self.totalSize)",
+                        "Content-Length": "\(length)",
+                        "ETag": "\"rtt-v1\"",
+                    ])!
+                    self.client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    self.client?.urlProtocol(self, didLoad: data)
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+        }
+
+        HighRTTProtocol.lock.withLock { HighRTTProtocol.dataRangeRequests = [] }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [HighRTTProtocol.self]
+        let http = try HTTPSource(
+            url: URL(string: "https://high-rtt.invalid/movie.mkv")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 0, requestTimeout: 10)
+        )
+        let cache = CachingInput(
+            source: http,
+            configuration: .init(mode: .memoryOnly, memoryMB: 16, prefetchConcurrency: 2)
+        )
+        defer { cache.close() }
+
+        let t0 = Date()
+        var total = 0
+        while total < HighRTTProtocol.totalSize {
+            let (n, _) = read(cache, count: 512 << 10)
+            XCTAssertGreaterThan(n, 0)
+            if n <= 0 { break }
+            total += Int(n)
+        }
+        let elapsed = Date().timeIntervalSince(t0)
+        XCTAssertEqual(total, HighRTTProtocol.totalSize)
+
+        let requests = HighRTTProtocol.lock.withLock { HighRTTProtocol.dataRangeRequests }
+        XCTAssertEqual(requests.count, 2, "8 MiB over high-RTT link should issue exactly 2 x 4 MiB Range requests, got \(requests)")
+        XCTAssertTrue(requests.allSatisfy { $0.length == (4 << 20) }, "Every Range request should be full 4 MiB without 256K/512K subStep fragmentation: \(requests)")
+        // Under old 256K/512K subStep serialization, 8 MiB at 80ms RTT took >1.5s+; with 2 concurrent 4 MiB streaming requests it finishes in ~0.1-0.3s.
+        XCTAssertLessThan(elapsed, 0.8, "High-RTT 8 MiB streaming read took too long: \(elapsed)s")
+    }
+
+    func testDiskEvictionNeverEvictsNearAheadChunksOrPinnedHeaderFooter() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-window-evict-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let chunkSize = 256 << 10
+        let totalChunks = 96
+        let totalSize = Int64(totalChunks * chunkSize)
+        let source = PatternSource(size: totalSize)
+        // 4 MiB disk = 16 chunks; 1 MiB RAM = 4 chunks.
+        let cache = CachingInput(
+            source: source,
+            configuration: .init(mode: .limited, memoryMB: 1, diskMB: 4, directory: root, prefetchConcurrency: 2),
+            chunkSize: chunkSize
+        )
+        defer { cache.close() }
+
+        // Read container header (chunk 0) and footer (chunk 95, e.g. MKV Cues).
+        let (n0, d0) = read(cache, count: 1024)
+        XCTAssertEqual(n0, 1024)
+        XCTAssertEqual(d0, Data((0..<1024).map { UInt8($0 % 251) }))
+
+        let footerOffset = Int64((totalChunks - 1) * chunkSize)
+        XCTAssertEqual(seek(cache, footerOffset), footerOffset)
+        let (nf, df) = read(cache, count: 1024)
+        XCTAssertEqual(nf, 1024)
+        XCTAssertEqual(df, Data((0..<1024).map { UInt8((Int(footerOffset) + $0) % 251) }))
+
+        // Let chunk 0 & chunk 95 settle on disk, then play sequentially from chunk 10 through chunk 42
+        // (far exceeding the 16-chunk disk capacity so eviction must happen repeatedly).
+        let startChunk: Int64 = 10
+        let startOffset = startChunk * Int64(chunkSize)
+        XCTAssertEqual(seek(cache, startOffset), startOffset)
+
+        var pos = startOffset
+        let endOffset = Int64(42) * Int64(chunkSize)
+        while pos < endOffset {
+            let (n, data) = read(cache, count: chunkSize)
+            XCTAssertEqual(Int(n), chunkSize)
+            XCTAssertEqual(data.first, UInt8(pos % 251))
+            pos += Int64(n)
+        }
+
+        // Sequential playback past full-disk wrap must never evict & re-fetch upcoming chunks.
+        XCTAssertEqual(cache.snapshot.reFetches, 0, "Window-aware disk eviction must not thrash upcoming chunks")
+        XCTAssertGreaterThan(cache.snapshot.diskEvictions, 0)
+
+        // Header (chunk 0) and footer (chunk 95) must remain pinned on disk: seeking back causes zero new reads.
+        let headerReadsBefore = source.timesRead(at: 0)
+        let footerReadsBefore = source.timesRead(at: footerOffset)
+        XCTAssertEqual(seek(cache, 0), 0)
+        XCTAssertEqual(read(cache, count: 64).0, 64)
+        XCTAssertEqual(seek(cache, footerOffset), footerOffset)
+        XCTAssertEqual(read(cache, count: 64).0, 64)
+        XCTAssertEqual(source.timesRead(at: 0), headerReadsBefore, "Pinned header chunk 0 must stay on disk")
+        XCTAssertEqual(source.timesRead(at: footerOffset), footerReadsBefore, "Pinned footer chunk must stay on disk")
+    }
+
+    func testCoalescedSequentialRunReducesRangeRequestCountAndWakesOnFirstPacket() throws {
+        final class CoalescedProtocol: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var dataRequests: [(start: Int, length: Int)] = []
+            static let totalSize = 32 << 20
+            private let stopLock = NSLock()
+            private var stopped = false
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "coalesced-stream.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() { stopLock.withLock { stopped = true } }
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.totalSize - 1)
+                let length = end - start + 1
+                if length > 1 {
+                    Self.lock.withLock { Self.dataRequests.append((start, length)) }
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(Self.totalSize)",
+                    "Content-Length": "\(length)",
+                    "ETag": "\"coalesced-v1\"",
+                ])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                if length == 1 {
+                    client?.urlProtocol(self, didLoad: Data([UInt8(start % 251)]))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let step = 512 << 10
+                    var cursor = 0
+                    while cursor < length {
+                        if self.stopLock.withLock({ self.stopped }) { return }
+                        let n = min(step, length - cursor)
+                        let base = start + cursor
+                        let packet = Data((0..<n).map { UInt8((base + $0) % 251) })
+                        self.client?.urlProtocol(self, didLoad: packet)
+                        cursor += n
+                    }
+                    if !self.stopLock.withLock({ self.stopped }) {
+                        self.client?.urlProtocolDidFinishLoading(self)
+                    }
+                }
+            }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("freefuse-coalesce-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        CoalescedProtocol.lock.withLock { CoalescedProtocol.dataRequests = [] }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [CoalescedProtocol.self]
+        let http = try HTTPSource(
+            url: URL(string: "https://coalesced-stream.invalid/got.mkv")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 0, requestTimeout: 10)
+        )
+        let cache = CachingInput(
+            source: http,
+            configuration: .init(
+                mode: .automatic,
+                memoryMB: 64,
+                diskMB: 32,
+                directory: root,
+                prefetchConcurrency: 3,
+                coalescedRunChunks: 4
+            )
+        )
+        defer { cache.close() }
+        XCTAssertEqual(cache.chunkSize, 8 << 20)
+
+        let t0 = Date()
+        let (firstN, firstData) = read(cache, count: 64 << 10)
+        XCTAssertEqual(firstN, 64 << 10)
+        XCTAssertEqual(firstData.first, 0)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 1.0)
+
+        var totalRead = Int(firstN)
+        while totalRead < CoalescedProtocol.totalSize {
+            let (n, d) = read(cache, count: 512 << 10)
+            XCTAssertGreaterThan(n, 0)
+            if n <= 0 { break }
+            XCTAssertEqual(d.first, UInt8(totalRead % 251))
+            totalRead += Int(n)
+        }
+        XCTAssertEqual(totalRead, CoalescedProtocol.totalSize)
+
+        let reqs = CoalescedProtocol.lock.withLock { CoalescedProtocol.dataRequests }
+        XCTAssertEqual(reqs.count, 1, "32 MiB sequential read with coalescedRunChunks=4 should coalesce into 1 Range request, got \(reqs)")
+        XCTAssertEqual(reqs.first?.start, 0)
+        XCTAssertEqual(reqs.first?.length, 32 << 20)
+        XCTAssertEqual(cache.snapshot.reFetches, 0)
+        XCTAssertEqual(http.requestCount, 2, "1-byte probe + 1 coalesced 32 MiB data request")
+    }
+
+    func testForwardSeekAbsorptionAvoidsCancellingInFlightStream() throws {
+        final class AbsorbProtocol: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var dataRequests = 0
+            nonisolated(unsafe) static var cancelledRequests = 0
+            static let firstPacketSent = DispatchSemaphore(value: 0)
+            static let totalSize = 32 << 20
+            private let stopLock = NSLock()
+            private var stopped = false
+            private var isData = false
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "absorb-seek.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {
+                stopLock.withLock {
+                    stopped = true
+                    if isData { Self.lock.withLock { Self.cancelledRequests += 1 } }
+                }
+            }
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.totalSize - 1)
+                let length = end - start + 1
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(Self.totalSize)",
+                    "Content-Length": "\(length)",
+                    "ETag": "\"absorb-v1\"",
+                ])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                if length == 1 {
+                    client?.urlProtocol(self, didLoad: Data([0]))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                isData = true
+                Self.lock.withLock { Self.dataRequests += 1 }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let step = 64 << 10
+                    var cursor = 0
+                    while cursor < length {
+                        if self.stopLock.withLock({ self.stopped }) { return }
+                        let n = min(step, length - cursor)
+                        let base = start + cursor
+                        let packet = Data((0..<n).map { UInt8((base + $0) % 251) })
+                        self.client?.urlProtocol(self, didLoad: packet)
+                        if cursor == 0 { Self.firstPacketSent.signal() }
+                        cursor += n
+                        Thread.sleep(forTimeInterval: 0.002)
+                    }
+                    if !self.stopLock.withLock({ self.stopped }) {
+                        self.client?.urlProtocolDidFinishLoading(self)
+                    }
+                }
+            }
+        }
+
+        AbsorbProtocol.lock.withLock {
+            AbsorbProtocol.dataRequests = 0
+            AbsorbProtocol.cancelledRequests = 0
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [AbsorbProtocol.self]
+        let http = try HTTPSource(
+            url: URL(string: "https://absorb-seek.invalid/file.mkv")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 0, requestTimeout: 10)
+        )
+        let cache = CachingInput(
+            source: http,
+            configuration: .init(
+                mode: .memoryOnly,
+                memoryMB: 64,
+                prefetchConcurrency: 1,
+                coalescedRunChunks: 4,
+                forwardSeekAbsorptionBytes: 2 << 20
+            )
+        )
+        defer { cache.close() }
+
+        XCTAssertEqual(AbsorbProtocol.firstPacketSent.wait(timeout: .now() + 2.0), .success)
+        // Small forward seek (+512 KiB < 2 MiB absorption threshold) must keep the in-flight HTTP stream alive.
+        let target: Int64 = 512 << 10
+        XCTAssertEqual(seek(cache, target), target)
+        let (n, data) = read(cache, count: 4096)
+        XCTAssertEqual(n, 4096)
+        XCTAssertEqual(data, Data((0..<4096).map { UInt8((Int(target) + $0) % 251) }))
+        XCTAssertEqual(AbsorbProtocol.lock.withLock { AbsorbProtocol.dataRequests }, 1, "Small forward seek must not open a second Range request")
+        XCTAssertEqual(AbsorbProtocol.lock.withLock { AbsorbProtocol.cancelledRequests }, 0, "Small forward seek must not cancel the in-flight stream")
+    }
+
+    func testLegacyModeUsesCompactChunkSizeAndZeroDiskWrite() {
+        let source = PatternSource(size: 16 << 20)
+        let cache = CachingInput(source: source, configuration: .legacy)
+        defer { cache.close() }
+        XCTAssertEqual(cache.chunkSize, CachingInput.defaultLegacyChunkSize)
+        let (n, data) = read(cache, count: 1024)
+        XCTAssertEqual(n, 1024)
+        XCTAssertEqual(data.first, 0)
+        XCTAssertFalse(cache.snapshot.diskAvailable)
+        XCTAssertEqual(cache.snapshot.diskBytes, 0)
+    }
 }

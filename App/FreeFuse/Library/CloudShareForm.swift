@@ -75,6 +75,7 @@ struct CloudCredentialEditor: View {
                 Link("前往 \(provider.displayName) 开放平台", destination: provider.developerPortal)
                 Text("请使用自己的开发者应用。凭据和账号令牌仅保存在本机钥匙串；更换应用后，已有来源需要重新授权。")
                     .font(.caption).foregroundStyle(.secondary)
+                if provider == .googleDrive { GoogleDriveSetupGuideView() }
                 HStack {
                     Button("保存到钥匙串") { save() }.buttonStyle(.borderedProminent)
                     Button("移除凭据", role: .destructive) {
@@ -181,6 +182,9 @@ struct CloudShareForm: View {
                         TextField("完整回调 URL（含 state 和 code）", text: $callback)
                         Button("完成授权") { completeManual() }.disabled(busy || request == nil || callback.isEmpty)
                     }
+                }
+                if provider == .googleDrive {
+                    Section { GoogleDriveSetupGuideView() }
                 }
                 if let status { Text(status).font(.callout).foregroundStyle(.secondary) }
                 Text("授权成功后测试连接，再保存来源。Google Drive 和 Box 直接使用带授权头的流；其他云盘按需取得临时链接。")
@@ -320,5 +324,36 @@ struct CloudShareForm: View {
         guard let output = filter.outputImage,
               let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
         return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+}
+
+/// Concise, visual 3-step guide for creating a personal Google Drive Desktop OAuth app.
+private struct GoogleDriveSetupGuideView: View {
+    private let steps: [(image: String, fallback: String)] = [
+        ("gdrive_guide_1_api", "1. 顶部新建项目 → 搜索并「启用」Google Drive API。"),
+        ("gdrive_guide_2_audience", "2. Google Auth Platform → 目标对象选「外部」，将自己的 Gmail 加为测试用户（无需发布）。"),
+        ("gdrive_guide_3_client", "3. 客户端 → 创建「桌面应用」，复制 Client ID 与 Client Secret 填回此处（回调地址留空）。")
+    ]
+
+    var body: some View {
+        DisclosureGroup("如何申请 Google Drive 凭据？（3 步图文）") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(steps, id: \.image) { step in
+                    if let url = Bundle.main.url(forResource: step.image, withExtension: "png"),
+                       let img = NSImage(contentsOf: url) {
+                        Image(nsImage: img)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 440)
+                    } else {
+                        Text(step.fallback).font(.caption)
+                    }
+                }
+                Text("授权若提示“Google 尚未验证此应用”，点左下角「高级 → 转至 FreeFuse（不安全）」即可；测试模式令牌每 7 天需重新授权一次。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 4)
+        }
     }
 }

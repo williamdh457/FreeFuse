@@ -6,9 +6,103 @@ import SwiftUI
 enum Theme {
     /// Infuse orange.
     static let accent = Color(red: 0.97, green: 0.53, blue: 0.18)
-    static let posterWidth: CGFloat = 150
-    static let landscapeWidth: CGFloat = 260
-    static let pagePadding: CGFloat = 28
+    static let posterWidth: CGFloat = 168
+    static let landscapeWidth: CGFloat = 292
+    static let pagePadding: CGFloat = 32
+}
+
+/// Picks one crisp specification label (DV / HDR10+ / HDR / 4K) for poster micro-badges.
+func primarySpecBadge(resolution: ResolutionClass, hdrType: HDRType) -> String? {
+    switch hdrType {
+    case .dolbyVision: return "DV"
+    case .hdr10Plus: return "HDR10+"
+    case .hdr10: return "HDR"
+    case .hlg: return "HLG"
+    case .sdr:
+        return resolution == .uhd4K ? "4K" : nil
+    }
+}
+
+/// Compact frosted pill badge for poster corners (rating / 4K / DV).
+struct PosterMicroBadge: View {
+    let text: String
+    var symbol: String? = nil
+    var tint: Color = .white
+
+    var body: some View {
+        HStack(spacing: 3) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(tint)
+            }
+            Text(text)
+                .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.95))
+        }
+        .padding(.horizontal, 6.5)
+        .padding(.vertical, 3)
+        .background {
+            Capsule().fill(.ultraThinMaterial)
+            Capsule().fill(Color.black.opacity(0.42))
+        }
+        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.24), radius: 3, y: 1)
+    }
+}
+
+/// 1px adaptive rim + layered shadow so dark posters never melt into dark window backgrounds.
+private struct PosterSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let hover: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: scheme == .dark
+                            ? [.white.opacity(hover ? 0.30 : 0.15), .white.opacity(hover ? 0.12 : 0.04)]
+                            : [.black.opacity(hover ? 0.15 : 0.09), .black.opacity(hover ? 0.08 : 0.04)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: hover ? 1.0 : 0.75
+                )
+                .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(hover ? (scheme == .dark ? 0.50 : 0.24) : (scheme == .dark ? 0.30 : 0.12)),
+                    radius: hover ? 16 : 7,
+                    y: hover ? 8 : 3)
+            .shadow(color: .black.opacity(hover ? 0.18 : 0.08), radius: 2, y: 1)
+    }
+}
+
+/// Frosted circular quick-play control shown on hover over posters and landscape cards.
+struct CardQuickPlayButton: View {
+    var size: CGFloat = 34
+    var iconSize: CGFloat = 13
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Image(systemName: "play.fill")
+            .font(.system(size: iconSize, weight: .bold))
+            .foregroundStyle(Color.black.opacity(0.86))
+            .offset(x: 1)
+            .frame(width: size, height: size)
+            .background(GlassCircle(hover: hover))
+            .scaleEffect(hover ? 1.08 : 1)
+            .animation(.easeOut(duration: 0.14), value: hover)
+            .contentShape(Circle())
+            .onHover { hover = $0 }
+            .highPriorityGesture(TapGesture().onEnded(action))
+            .help("立即播放")
+    }
 }
 
 func formatTime(_ t: Double) -> String {
@@ -74,6 +168,72 @@ struct TechBadge: View {
     }
 }
 
+/// Low-key pulsing placeholder matching `TechBadge` geometry while deferred media specs load on demand.
+struct SubtleBadgePlaceholder: View {
+    var widths: [CGFloat] = [28, 42, 32]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(widths.enumerated()), id: \.offset) { _, width in
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.primary.opacity(0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 3).stroke(.secondary.opacity(0.26), lineWidth: 0.8))
+                    .frame(width: width, height: 17)
+            }
+        }
+        .opacity(reduceMotion ? 0.55 : (pulse ? 0.82 : 0.36))
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+        .onDisappear { pulse = false }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                pulse = false
+            } else {
+                withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+        }
+        .accessibilityLabel("正在加载媒体参数")
+    }
+}
+
+/// Quiet skeleton bar used inside `TechInfo` while deferred technical details are fetched.
+struct SubtleSpecBar: View {
+    let width: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    var body: some View {
+        Capsule()
+            .fill(Color.primary.opacity(0.09))
+            .frame(width: width, height: 11)
+            .opacity(reduceMotion ? 0.55 : (pulse ? 0.82 : 0.38))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
+            .onDisappear { pulse = false }
+            .onChange(of: reduceMotion) { _, reduced in
+                if reduced {
+                    pulse = false
+                } else {
+                    withAnimation(.easeInOut(duration: 1.25).repeatForever(autoreverses: true)) {
+                        pulse = true
+                    }
+                }
+            }
+    }
+}
+
 /// Frosted dark badge for items whose copies are offline or missing in the selected source.
 struct OfflineBadge: View {
     var text: String = "离线"
@@ -129,39 +289,102 @@ struct PosterCard: View {
     var watched = false
     var unwatchedCount: Int? = nil
     var progress: Double? = nil
+    var rating: Double? = nil
+    var specBadge: String? = nil
     var offline = false
-    var width: CGFloat = Theme.posterWidth
+    var width: CGFloat? = nil
+    var onQuickPlay: (() -> Void)? = nil
     @EnvironmentObject var model: AppModel
     @State private var hover = false
 
+    private var resolvedWidth: CGFloat { width ?? model.prefs.posterSize.width }
+    private var showBadges: Bool {
+        guard !offline else { return false }
+        switch model.prefs.posterBadges {
+        case .off: return false
+        case .onHover: return hover
+        case .always: return true
+        }
+    }
+    private var hasProgress: Bool {
+        if let p = progress, p > 0.01, p < 0.99 { return true }
+        return false
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        let w = resolvedWidth
+        VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 ArtworkImage(source: source, fallbacks: fallbacks, placeholderTitle: title, isOffline: offline)
-                    .frame(width: width, height: width * 1.5)
+                    .frame(width: w, height: w * 1.5)
+                    .overlay(alignment: .bottom) {
+                        if hasProgress || showBadges || (hover && !offline && model.prefs.showPosterQuickPlay && onQuickPlay != nil) {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.55),
+                                    .init(color: .black.opacity(0.45), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay(alignment: .topLeading) {
+                        if showBadges, let specBadge, !specBadge.isEmpty {
+                            PosterMicroBadge(text: specBadge)
+                                .padding(8)
+                                .transition(.opacity)
+                        }
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        if showBadges, let rating, rating > 0 {
+                            PosterMicroBadge(text: String(format: "%.1f", rating), symbol: "star.fill", tint: Color(red: 1.0, green: 0.80, blue: 0.22))
+                                .padding(.leading, 8)
+                                .padding(.bottom, hasProgress ? 12 : 8)
+                                .transition(.opacity)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if hover, !offline, model.prefs.showPosterQuickPlay, let onQuickPlay {
+                            CardQuickPlayButton(size: 34, iconSize: 13, action: onQuickPlay)
+                                .padding(.trailing, 9)
+                                .padding(.bottom, hasProgress ? 13 : 9)
+                                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                        }
+                    }
                     .overlay(alignment: .bottom) {
                         if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) }
                     }
                 if model.prefs.watchedIndicators { WatchBadge(watched: watched, unwatchedCount: unwatchedCount) }
             }
             .offlineStyle(offline)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .shadow(color: .black.opacity(hover ? 0.3 : 0.12), radius: hover ? 12 : 5, y: 3)
+            .modifier(PosterSurfaceModifier(cornerRadius: 12, hover: hover))
             .scaleEffect(hover ? 1.03 : 1)
-            .animation(.easeOut(duration: 0.15), value: hover)
-            .padding(.bottom, 3)
+            .animation(.easeOut(duration: 0.16), value: hover)
+            .padding(.bottom, 2)
             if model.prefs.showPosterTitles {
-                Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
-                if let subtitle { Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
             }
         }
-        .frame(width: width)
+        .frame(width: w, alignment: .leading)
         .contentShape(Rectangle())
         .onHover { hover = $0 }
     }
 }
 
-/// 16:9 card for Continue Watching / episodes / server video items.
+/// 16:9 card for Continue Watching / episodes / featured picks / server video items.
 struct LandscapeCard: View {
     let source: ArtworkSource
     var fallbacks: [ArtworkSource] = []
@@ -170,26 +393,44 @@ struct LandscapeCard: View {
     var progress: Double? = nil
     var blur = false
     var badge: String? = nil
+    var rating: Double? = nil
+    var specBadge: String? = nil
     var offline = false
     var width: CGFloat = Theme.landscapeWidth
     /// When set, the image and the text become separate targets (Infuse: image plays, title opens details).
     var onPlay: (() -> Void)? = nil
     var onInfo: (() -> Void)? = nil
+    @EnvironmentObject var model: AppModel
     @State private var hover = false
     @State private var hoverText = false
 
+    private var showBadges: Bool {
+        guard !offline else { return false }
+        switch model.prefs.posterBadges {
+        case .off: return false
+        case .onHover: return hover
+        case .always: return true
+        }
+    }
+    private var hasProgress: Bool {
+        if let p = progress, p > 0.01, p < 0.99 { return true }
+        return false
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             image
                 .modifier(TapIfSet(action: offline ? (onInfo ?? onPlay) : onPlay))
                 .onHover { if onPlay != nil || onInfo == nil { hover = $0 } }
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
-                if let subtitle { Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1) }
+                Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .opacity(hoverText && onInfo != nil ? 0.7 : 1)
+            .opacity(hoverText && onInfo != nil ? 0.72 : 1)
             .onHover { hoverText = $0; if onPlay == nil && onInfo == nil { hover = $0 } }
             .modifier(TapIfSet(action: onInfo))
         }
@@ -198,22 +439,68 @@ struct LandscapeCard: View {
     }
 
     private var image: some View {
-            ArtworkImage(source: source, fallbacks: fallbacks, placeholderSymbol: "play.rectangle",
-                         placeholderTitle: title, blur: blur, isOffline: offline)
-                .frame(width: width, height: width * 9 / 16)
-                .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
-                .overlay(alignment: .topLeading) {
-                    if let badge, !offline { Text(badge).font(.system(size: 10, weight: .bold)).foregroundStyle(.white)
-                        .padding(.horizontal, 7).padding(.vertical, 3).background(Theme.accent, in: Capsule()).padding(10) }
+        ArtworkImage(source: source, fallbacks: fallbacks, placeholderSymbol: "play.rectangle",
+                     placeholderTitle: title, blur: blur, isOffline: offline)
+            .frame(width: width, height: width * 9 / 16)
+            .overlay {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.45),
+                        .init(color: .black.opacity(hover ? 0.48 : 0.30), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
+            .overlay(alignment: .topLeading) {
+                if let badge, !offline {
+                    Text(badge)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Theme.accent, in: Capsule())
+                        .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
+                        .padding(10)
                 }
-                .offlineStyle(offline)
-                .overlay { if hover && !offline { Image(systemName: "play.fill").font(.system(size: 28)).foregroundStyle(.white).shadow(color: .black.opacity(0.5), radius: 6) } }
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: .black.opacity(hover ? 0.28 : 0.12), radius: hover ? 12 : 5, y: 3)
-                .scaleEffect(hover ? 1.02 : 1)
-                .animation(.easeOut(duration: 0.15), value: hover)
-                .padding(.bottom, 4)
-                .contentShape(Rectangle())
+            }
+            .overlay(alignment: .topTrailing) {
+                if showBadges, let specBadge, !specBadge.isEmpty {
+                    PosterMicroBadge(text: specBadge)
+                        .padding(10)
+                        .transition(.opacity)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if showBadges, let rating, rating > 0 {
+                    PosterMicroBadge(text: String(format: "%.1f", rating), symbol: "star.fill", tint: Color(red: 1.0, green: 0.80, blue: 0.22))
+                        .padding(.leading, 10)
+                        .padding(.bottom, hasProgress ? 13 : 10)
+                        .transition(.opacity)
+                }
+            }
+            .offlineStyle(offline)
+            .overlay {
+                if hover && !offline {
+                    ZStack {
+                        Color.black.opacity(0.14).allowsHitTesting(false)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(Color.black.opacity(0.86))
+                            .offset(x: 1.5)
+                            .frame(width: 48, height: 48)
+                            .background(GlassCircle(hover: true))
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .modifier(PosterSurfaceModifier(cornerRadius: 14, hover: hover))
+            .scaleEffect(hover ? 1.02 : 1)
+            .animation(.easeOut(duration: 0.16), value: hover)
+            .padding(.bottom, 2)
+            .contentShape(Rectangle())
     }
 }
 
@@ -225,35 +512,167 @@ struct TapIfSet: ViewModifier {
     }
 }
 
-/// Horizontal shelf with an Infuse section header ("收藏 ……… 查看全部").
-struct Shelf<Content: View>: View {
-    let title: String?
-    var action: (() -> Void)? = nil
-    /// Home uses 28; detail pages line up with their 44pt content column.
-    var horizontalPadding: CGFloat = Theme.pagePadding
-    @ViewBuilder var content: Content
+/// Bridges the enclosing horizontal `NSScrollView` so desktop mouse users get smooth `<` / `>` paging arrows.
+private final class ShelfScrollController: ObservableObject {
+    @Published var canScrollLeft = false
+    @Published var canScrollRight = false
+    private weak var scrollView: NSScrollView?
+    private var observers: [NSObjectProtocol] = []
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let title {
-                SectionHeader(title: title, action: action).padding(.horizontal, horizontalPadding)
+    deinit { clearObservers() }
+
+    func attach(_ sv: NSScrollView) {
+        guard scrollView !== sv else { update(); return }
+        clearObservers()
+        scrollView = sv
+        sv.contentView.postsBoundsChangedNotifications = true
+        sv.postsFrameChangedNotifications = true
+        let nc = NotificationCenter.default
+        observers = [
+            nc.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
+                self?.update()
+            },
+            nc.addObserver(forName: NSView.frameDidChangeNotification, object: sv, queue: .main) { [weak self] _ in
+                self?.update()
             }
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 20) { content }.padding(.horizontal, horizontalPadding).padding(.vertical, 8)
+        ]
+        DispatchQueue.main.async { [weak self] in self?.update() }
+    }
+
+    func update() {
+        guard let sv = scrollView, let doc = sv.documentView else {
+            canScrollLeft = false; canScrollRight = false; return
+        }
+        let visible = sv.contentView.bounds
+        let maxX = max(0, doc.bounds.width - visible.width)
+        let left = visible.origin.x > 6
+        let right = visible.origin.x < maxX - 6
+        if canScrollLeft != left { canScrollLeft = left }
+        if canScrollRight != right { canScrollRight = right }
+    }
+
+    func page(direction: CGFloat) {
+        guard let sv = scrollView, let doc = sv.documentView else { return }
+        let visible = sv.contentView.bounds
+        let maxX = max(0, doc.bounds.width - visible.width)
+        let step = max(240, visible.width * 0.78)
+        let targetX = min(maxX, max(0, visible.origin.x + direction * step))
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.30
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            sv.contentView.animator().setBoundsOrigin(NSPoint(x: targetX, y: visible.origin.y))
+        } completionHandler: { [weak self] in
+            sv.reflectScrolledClipView(sv.contentView)
+            Task { @MainActor in self?.update() }
+        }
+    }
+
+    private func clearObservers() {
+        for token in observers { NotificationCenter.default.removeObserver(token) }
+        observers.removeAll()
+    }
+}
+
+private struct ShelfScrollAccessor: NSViewRepresentable {
+    let controller: ShelfScrollController
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async { attachIfFound(from: view) }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { attachIfFound(from: nsView) }
+    }
+
+    private func attachIfFound(from view: NSView) {
+        var cursor: NSView? = view.superview
+        while let current = cursor {
+            if let sv = current as? NSScrollView {
+                controller.attach(sv)
+                return
             }
+            cursor = current.superview
         }
     }
 }
 
-/// Grid of posters (Infuse 海报墙).
+/// Horizontal shelf with an Infuse / Apple TV section header and desktop `<` `>` paging buttons on hover.
+struct Shelf<Content: View>: View {
+    let title: String?
+    var action: (() -> Void)? = nil
+    var onRefresh: (() -> Void)? = nil
+    /// Home uses Theme.pagePadding (32); detail pages line up with their 44pt content column.
+    var horizontalPadding: CGFloat = Theme.pagePadding
+    @ViewBuilder var content: Content
+    @StateObject private var scroll = ShelfScrollController()
+    @State private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let title {
+                SectionHeader(title: title, action: action, onRefresh: onRefresh).padding(.horizontal, horizontalPadding)
+            }
+            ZStack {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 20) { content }
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, 10)
+                        .background(ShelfScrollAccessor(controller: scroll))
+                }
+                if hover && scroll.canScrollLeft {
+                    HStack {
+                        shelfArrow(symbol: "chevron.left") { scroll.page(direction: -1) }
+                            .padding(.leading, max(8, horizontalPadding - 18))
+                        Spacer()
+                    }
+                    .transition(.opacity)
+                }
+                if hover && scroll.canScrollRight {
+                    HStack {
+                        Spacer()
+                        shelfArrow(symbol: "chevron.right") { scroll.page(direction: 1) }
+                            .padding(.trailing, max(8, horizontalPadding - 18))
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .onHover { isHovering in
+                if isHovering { scroll.update() }
+                withAnimation(.easeOut(duration: 0.16)) { hover = isHovering }
+            }
+        }
+    }
+
+    private func shelfArrow(symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(Color.black.opacity(0.84))
+                .frame(width: 36, height: 36)
+                .background(GlassCircle(hover: true))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Grid of posters (Infuse 海报墙), automatically respecting user's poster density preference.
 struct PosterGrid<Item: Identifiable, Cell: View>: View {
     let items: [Item]
-    var minWidth: CGFloat = Theme.posterWidth
+    var minWidth: CGFloat? = nil
     @ViewBuilder var cell: (Item) -> Cell
+    @EnvironmentObject var model: AppModel
+
     var body: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth, maximum: minWidth + 30), spacing: 24, alignment: .top)], alignment: .leading, spacing: 28) {
+        let w = minWidth ?? model.prefs.posterSize.width
+        let gap = model.prefs.posterSize.gridSpacing
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: w, maximum: w + 32), spacing: gap, alignment: .top)], alignment: .leading, spacing: gap + 6) {
             ForEach(items) { cell($0) }
-        }.padding(.horizontal, Theme.pagePadding).padding(.vertical, 20)
+        }
+        .padding(.horizontal, Theme.pagePadding)
+        .padding(.vertical, 22)
     }
 }
 
@@ -464,6 +883,18 @@ extension SourceConfiguration {
         case .sftp: "SFTP"; case .alist: "AList / OpenList"
         case .jellyfin: "Jellyfin"; case .emby: "Emby"; case .plex: "Plex"; case .fnos: "飞牛影视"; case .zspace: "极空间"
         case .cloud: cloudProvider?.displayName ?? "云盘"
+        }
+    }
+}
+
+extension View {
+    /// Suppresses macOS 26+ Liquid Glass top scroll-edge fog/haze under the unified toolbar.
+    @ViewBuilder
+    func hideTopScrollEdgeEffect() -> some View {
+        if #available(macOS 26.0, *) {
+            self.scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            self
         }
     }
 }

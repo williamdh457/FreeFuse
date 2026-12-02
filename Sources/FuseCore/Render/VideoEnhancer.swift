@@ -80,7 +80,10 @@ final class VideoEnhancer {
         rp.colorAttachments[0].loadAction = .dontCare
         rp.colorAttachments[0].storeAction = .store
         guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return nil }
-        let encResult = try? renderer.encodeStatus(frame, encoder: enc, target: cfg, display: DisplayCapabilities(headroom: 1, edrAllowed: false), rect: SIMD4(-1, -1, 1, 1))
+        var ambientCfg = cfg
+        ambientCfg.wantsEDR = false
+        ambientCfg.edrMetadata = nil
+        let encResult = try? renderer.encodeStatus(frame, encoder: enc, target: ambientCfg, display: DisplayCapabilities(headroom: 1, edrAllowed: false), rect: SIMD4(-1, -1, 1, 1), allowDynamicPeakUpdate: false)
         enc.endEncoding()
         guard let encResult, encResult.didEncode else { return nil }
         keep += encResult.keep

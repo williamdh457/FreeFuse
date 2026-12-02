@@ -27,12 +27,23 @@ struct FilesView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity).padding(40)
             } else if grid {
                 ScrollView {
+                    let firstLibID = model.sources.first(where: \.includedInLibrary)?.id
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 22, alignment: .top)], alignment: .leading, spacing: 24) {
-                        ForEach(model.sources) { s in
+                        ForEach(Array(model.sources.enumerated()), id: \.element.id) { idx, s in
                             Button { model.route = .source(s.id) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     SourceTile(source: s).aspectRatio(1.9, contentMode: .fit)
                                         .offlineStyle(model.availability[s.id]?.isOffline == true)
+                                        .overlay(alignment: .topLeading) {
+                                            if model.sources.count > 1 {
+                                                Text(s.id == firstLibID ? "#\(idx + 1) 首选" : "#\(idx + 1)")
+                                                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 7).padding(.vertical, 3)
+                                                    .background(.black.opacity(0.48), in: Capsule())
+                                                    .padding(8)
+                                            }
+                                        }
                                         .overlay(alignment: .bottomTrailing) {
                                             // 本地文件夹扫描很快，不画转圈（网格里也没有放文字的位置）。
                                             if model.scanning[s.id] != nil, s.kind != .local { ProgressView().controlSize(.small).tint(.white).padding(10) }
@@ -47,12 +58,27 @@ struct FilesView: View {
                 }
             } else {
                 List {
-                    ForEach(model.sources) { s in
+                    let firstLibID = model.sources.first(where: \.includedInLibrary)?.id
+                    ForEach(Array(model.sources.enumerated()), id: \.element.id) { idx, s in
                         Button { model.route = .source(s.id) } label: {
                             HStack(spacing: 14) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(s.id == firstLibID ? Theme.accent : .secondary)
+                                    .frame(width: 20)
                                 SourceTile(source: s, compact: true).frame(width: 84, height: 48)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) { Text(s.displayName).font(.headline); AvailabilityDot(state: model.availability[s.id]) }
+                                    HStack(spacing: 6) {
+                                        Text(s.displayName).font(.headline)
+                                        if s.id == firstLibID {
+                                            Text("默认优先")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(Theme.accent)
+                                                .padding(.horizontal, 6).padding(.vertical, 1.5)
+                                                .background(Theme.accent.opacity(0.14), in: Capsule())
+                                        }
+                                        AvailabilityDot(state: model.availability[s.id])
+                                    }
                                     Text(subtitle(s)).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -61,10 +87,13 @@ struct FilesView: View {
                                     if s.kind != .local { ProgressView().controlSize(.small) }
                                     Text(m).font(.caption).foregroundStyle(.secondary)
                                 }
+                                Image(systemName: "line.3.horizontal")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.tertiary)
                             }.padding(.vertical, 4).contentShape(Rectangle())
                         }.buttonStyle(.plain).contextMenu { sourceMenu(s) }
                     }
-                    .onMove { from, to in Task { try? await model.backend.registry.move(fromOffsets: from, toOffset: to); await model.reloadSources() } }
+                    .onMove { from, to in Task { await model.moveSources(fromOffsets: from, toOffset: to) } }
                 }
             }
         }
@@ -114,11 +143,43 @@ struct FilesView: View {
             Button(s.includedInLibrary ? "不在“全部”中显示" : "在“全部”中显示") { Task { await model.setShowInAll(s.id, !s.includedInLibrary) } }
         }
         Button("只看此来源") { model.scope = .connection(s.id); model.route = .home }.disabled(!s.includedInLibrary)
+        if model.sources.count > 1, let idx = model.sources.firstIndex(where: { $0.id == s.id }) {
+            Menu("调整优先级") {
+                Button("设为最优先（置顶）") { Task { await model.pinSourceToTop(s.id) } }.disabled(idx == 0)
+                Button("上移一位") { Task { await model.moveSource(s.id, delta: -1) } }.disabled(idx == 0)
+                Button("下移一位") { Task { await model.moveSource(s.id, delta: 1) } }.disabled(idx >= model.sources.count - 1)
+            }
+        }
         Button("重新检测连接") { Task { await model.backend.refreshAvailability(connectionID: s.id) } }
         Button("高级设置…") { editingSourceOptions = s }
-        Toggle("自动扫描变更", isOn: Binding(get: { s.indexing?.autoScan != false }, set: { v in
-            Task { var o = s.indexing ?? SourceIndexingOptions(); o.autoScan = v; try? await model.backend.setIndexing(connectionID: s.id, options: o); await model.reloadSources() }
-        }))
+        Toggle("自动扫描变更", isOn: Binding(
+            get: {
+                let protected = model.backend.isDiskProtected(s)
+                return s.indexing?.autoScan == true && (!protected || s.indexing?.backgroundScanOnProtectedDisk == true)
+            },
+            set: { v in
+                if v {
+                    let a = NSAlert()
+                    a.alertStyle = .warning
+                    a.messageText = "确定开启「自动扫描变更」？"
+                    a.informativeText = "开启后台定时扫盘可能会阻止 NAS 或外接机械硬盘进入休眠。建议保持关闭，新增影片后手动点击「扫描变更」即可。"
+                    let keepOff = a.addButton(withTitle: "保持关闭")
+                    keepOff.keyEquivalent = "\u{1b}"
+                    let enableBtn = a.addButton(withTitle: "仍然开启")
+                    enableBtn.keyEquivalent = ""
+                    guard a.runModal() == .alertSecondButtonReturn else { return }
+                }
+                Task {
+                    var o = s.indexing ?? SourceIndexingOptions()
+                    o.autoScan = v
+                    if FreeFuseBackend.supportsDiskProtection(s.kind) {
+                        o.backgroundScanOnProtectedDisk = v
+                    }
+                    try? await model.backend.setIndexing(connectionID: s.id, options: o)
+                    await model.reloadSources()
+                }
+            }
+        ))
         Button("重命名…") {
             if let n = promptText("重命名", initial: s.displayName) { Task { var c = s; c.displayName = n; try? await model.backend.registry.update(c); await model.reloadSources() } }
         }
@@ -751,7 +812,7 @@ struct ServerItemView: View {
                                                 meta: e.duration.map(formatTime), overview: e.overview,
                                                 progress: e.isPlayed ? nil : e.duration.flatMap { d in e.playbackPosition > 0 ? e.playbackPosition / d : nil },
                                                 watched: e.isPlayed, spoiler: model.prefs.hideSpoilers && !e.isPlayed, isNext: e.id == target?.id,
-                                                onPlay: { play(e) }, onInfo: { model.path.append(.serverItem(connectionID, e)) }) {
+                                                onOpen: { model.path.append(.serverItem(connectionID, e)) }) {
                                         if isDownloaded {
                                             Label("已下载（离线可用）", systemImage: "checkmark.circle.fill")
                                                 .font(.system(size: 10.5, weight: .semibold))
@@ -759,6 +820,8 @@ struct ServerItemView: View {
                                         }
                                     }
                                     .contextMenu {
+                                        Button("查看简介") { model.path.append(.serverItem(connectionID, e)) }
+                                        Button("播放") { play(e) }
                                         Button("从头播放") { play(e, start: 0) }
                                         if !isDownloaded {
                                             Button("下载到本机") { model.downloadServer(connectionID, e) }
@@ -814,7 +877,7 @@ struct ServerItemView: View {
                let sid = try? await model.store.episodeDetail(id: eid)?.series.id { add = .series(sid) }
             addRef = add
             addFavorite = (try? await model.store.isFavorite(add)) ?? false
-            versions = (try? await model.store.versions(of: ref)) ?? []
+            versions = (try? await model.store.versions(of: ref, prefer: model.resolvedScope.preferredSourceIDs, sourcePriority: model.resolvedScope.sourcePriority)) ?? []
             // Default to this server's copy; the picker offers the others.
             let entries = Set(model.scopeEntries.filter { $0.connectionID == connectionID }.map(\.sourceID))
             if selectedVersion == nil || !versions.contains(where: { $0.file.id == selectedVersion }) {
@@ -895,26 +958,38 @@ private struct SourceAdvancedSettingsSheet: View {
     @State private var diskProtectionChoice: Int
     @State private var backgroundScanOnProtectedDisk: Bool
     @State private var skipFrameExtractionOnProtectedDisk: Bool
+    @State private var confirmPreCacheDetails = false
+    @State private var confirmAutoScan = false
     @State private var saving = false
     @State private var error: String?
+
+    private var supportsProtection: Bool {
+        FreeFuseBackend.supportsDiskProtection(source.kind)
+    }
 
     init(source: SourceConfiguration, isInitiallyProtected: Bool) {
         self.source = source
         let opts = source.indexing ?? SourceIndexingOptions()
         let explicit = opts.preCacheDetailsExplicit == true
         let effectivePreCache: Bool
-        if source.kind == .local && isInitiallyProtected && !explicit {
+        if FreeFuseBackend.supportsDiskProtection(source.kind) && isInitiallyProtected && !explicit {
             effectivePreCache = false
         } else {
             effectivePreCache = opts.preCacheDetails
         }
-        _autoScan = State(initialValue: opts.autoScan)
+        let effectiveAutoScan: Bool
+        if FreeFuseBackend.supportsDiskProtection(source.kind) && isInitiallyProtected {
+            effectiveAutoScan = opts.autoScan && opts.backgroundScanOnProtectedDisk == true
+        } else {
+            effectiveAutoScan = opts.autoScan
+        }
+        _autoScan = State(initialValue: effectiveAutoScan)
         _preCacheDetails = State(initialValue: effectivePreCache)
         _preCacheDetailsExplicit = State(initialValue: explicit)
         _preCacheArtwork = State(initialValue: opts.preCacheArtwork)
         let dp = opts.diskProtection
         _diskProtectionChoice = State(initialValue: dp == nil ? 0 : (dp == true ? 1 : 2))
-        _backgroundScanOnProtectedDisk = State(initialValue: opts.backgroundScanOnProtectedDisk ?? false)
+        _backgroundScanOnProtectedDisk = State(initialValue: effectiveAutoScan)
         _skipFrameExtractionOnProtectedDisk = State(initialValue: opts.skipFrameExtractionOnProtectedDisk ?? true)
     }
 
@@ -926,33 +1001,48 @@ private struct SourceAdvancedSettingsSheet: View {
                     Toggle("预缓存详细信息 (Pre-Cache Details)", isOn: Binding(
                         get: { preCacheDetails },
                         set: { newValue in
-                            preCacheDetails = newValue
-                            preCacheDetailsExplicit = true
+                            if newValue {
+                                confirmPreCacheDetails = true
+                            } else {
+                                preCacheDetails = false
+                                preCacheDetailsExplicit = true
+                            }
                         }
                     ))
                     Toggle("预缓存封面 (Pre-Cache Artwork)", isOn: $preCacheArtwork)
-                    Toggle("自动扫描变更", isOn: $autoScan)
-                    Text("关闭“预缓存详细信息”可避免扫盘时逐个打开视频文件（本地磁盘默认关闭以护盘），视频分辨率、音轨与 HDR 参数将在起播或打开详情页时按需补全。")
+                    Toggle("自动扫描变更", isOn: Binding(
+                        get: { autoScan },
+                        set: { newValue in
+                            if newValue {
+                                confirmAutoScan = true
+                            } else {
+                                autoScan = false
+                                backgroundScanOnProtectedDisk = false
+                            }
+                        }
+                    ))
+                    Text("默认关闭「预缓存详细信息」与「自动扫描变更」以保护硬盘：扫盘阶段 0 次打开视频文件、不阻止 NAS/机械硬盘休眠；新增影片后点「扫描变更」即可，分辨率/HDR/音轨会在打开详情页或播放时按需补全。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 
-                if source.kind == .local {
-                    let profile = model.backend.diskProfile(for: source) ?? .internalSSD
-                    Section("本地磁盘与护盘") {
+                if supportsProtection {
+                    let profile = model.backend.diskProfile(for: source) ?? (source.kind == .local ? .internalSSD : .networkMount)
+                    Section(source.kind == .local ? "本地磁盘与护盘" : "NAS / 网络共享护盘") {
                         LabeledContent("检测介质", value: profile.displayName)
                         Picker("护盘模式", selection: $diskProtectionChoice) {
-                            Text("自动（所有本地盘开启护盘）").tag(0)
+                            Text("自动（默认开启护盘）").tag(0)
                             Text("强制开启护盘").tag(1)
                             Text("关闭护盘").tag(2)
                         }
-                        Toggle("允许护盘磁盘后台定时扫描", isOn: $backgroundScanOnProtectedDisk)
                         Toggle("护盘时跳过中段视频抽帧", isOn: $skipFrameExtractionOnProtectedDisk)
-                        Text("自动模式下，全部本地磁盘（内置 SSD、外接 SSD 与机械硬盘 HDD）均启用低干扰护盘：扫盘不打开视频文件、停用轮询并跳过中段抽帧；外接盘与机械盘在主动探测时额外启用单并发与 I/O 限速。")
+                        Text("开启护盘后将停用后台定时探活，扫盘不打开视频文件并跳过中段抽帧，让机械硬盘和 NAS 安心休眠；外接盘、机械盘与网络共享在按需探测时额外启用单并发与 I/O 限速。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .onChange(of: diskProtectionChoice) { _, newChoice in
                         guard !preCacheDetailsExplicit else { return }
-                        preCacheDetails = !effectiveDiskProtection(forChoice: newChoice)
+                        if effectiveDiskProtection(forChoice: newChoice) {
+                            preCacheDetails = false
+                        }
                     }
                 }
 
@@ -971,7 +1061,27 @@ private struct SourceAdvancedSettingsSheet: View {
             }
             .padding()
         }
-        .frame(width: 500, height: source.kind == .local ? 485 : 310)
+        .frame(width: 500, height: supportsProtection ? 465 : 310)
+        .alert("确定开启「预缓存详细信息」？", isPresented: $confirmPreCacheDetails) {
+            Button("保持关闭", role: .cancel) {}
+            Button("仍然开启") {
+                preCacheDetails = true
+                preCacheDetailsExplicit = true
+            }
+        } message: {
+            Text("开启后，扫盘时会逐个打开视频文件读取头部信息，可能导致扫盘明显变慢、唤醒休眠中的机械硬盘或 NAS，或触发网盘风控限流。保持关闭即可在打开详情页或播放时自动按需补全。")
+        }
+        .alert("确定开启「自动扫描变更」？", isPresented: $confirmAutoScan) {
+            Button("保持关闭", role: .cancel) {}
+            Button("仍然开启") {
+                autoScan = true
+                if supportsProtection {
+                    backgroundScanOnProtectedDisk = true
+                }
+            }
+        } message: {
+            Text("开启后台定时扫盘可能会阻止 NAS 或外接机械硬盘进入休眠。建议保持关闭，新增影片后手动点击「扫描变更」即可。")
+        }
     }
 
     private func effectiveDiskProtection(forChoice choice: Int) -> Bool {
@@ -991,16 +1101,15 @@ private struct SourceAdvancedSettingsSheet: View {
                 var opts = source.indexing ?? SourceIndexingOptions()
                 opts.autoScan = autoScan
                 opts.preCacheArtwork = preCacheArtwork
-                if source.kind == .local {
+                if supportsProtection {
                     opts.diskProtection = diskProtectionChoice == 0 ? nil : (diskProtectionChoice == 1)
-                    opts.backgroundScanOnProtectedDisk = backgroundScanOnProtectedDisk
+                    opts.backgroundScanOnProtectedDisk = autoScan ? backgroundScanOnProtectedDisk : false
                     opts.skipFrameExtractionOnProtectedDisk = skipFrameExtractionOnProtectedDisk
-                    let protected = effectiveDiskProtection(forChoice: diskProtectionChoice)
                     if preCacheDetailsExplicit {
                         opts.preCacheDetailsExplicit = true
                         opts.preCacheDetails = preCacheDetails
                     } else {
-                        opts.preCacheDetails = !protected
+                        opts.preCacheDetails = false
                     }
                 } else {
                     if preCacheDetailsExplicit {

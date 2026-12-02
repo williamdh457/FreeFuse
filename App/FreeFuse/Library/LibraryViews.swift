@@ -4,6 +4,39 @@ import MediaSources
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Quick toolbar menu to customize poster wall density, badges, titles, and (on Home) spotlight banner.
+struct PosterViewOptionsMenu: View {
+    var includeHomeOptions = false
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Menu {
+            Picker("海报尺寸", selection: $model.prefs.posterSize) {
+                ForEach(PosterSize.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Picker("评分与画质角标", selection: $model.prefs.posterBadges) {
+                ForEach(PosterBadgeStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            Divider()
+            Toggle("海报下方显示标题", isOn: $model.prefs.showPosterTitles)
+            Toggle("悬停快捷播放按钮", isOn: $model.prefs.showPosterQuickPlay)
+            if includeHomeOptions {
+                Divider()
+                Toggle("顶部精选横幅（Hero）", isOn: $model.prefs.showHomeHero)
+                if model.prefs.showHomeHero {
+                    Toggle("横幅自动轮播", isOn: $model.prefs.homeHeroAutoRotate)
+                }
+                Picker("每日精选样式", selection: $model.prefs.dailyPicksStyle) {
+                    ForEach(DailyPicksStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+            }
+        } label: {
+            Label("视图选项", systemImage: "square.grid.2x2")
+        }
+        .help("自定义海报墙外观")
+    }
+}
+
 enum MoviePreset: Hashable { case all, unwatched, topRated, genre(String) }
 
 /// Movie poster wall with sort + filter (Infuse: 分类、筛选、排序)。
@@ -43,7 +76,7 @@ struct MoviesView: View {
             }
         }
         .navigationTitle(title)
-        .navigationSubtitle(loaded ? model.scopeSubtitle("\(items.count) 部电影") : "")
+        .navigationSubtitle(loaded ? "\(items.count) 部电影" : "")
         .toolbar { toolbar }
         .scopeToolbar()
         .task(id: TaskKey(token: model.refreshToken, filter: filter, sort: sort ?? model.prefs.sortOrder, ascending: ascending)) { await load() }
@@ -94,6 +127,7 @@ struct MoviesView: View {
                 Toggle("隐藏离线影片", isOn: $model.hideOffline)
                 Button("清除筛选") { filter = MovieFilter() }
             } label: { Label("筛选", systemImage: "line.3.horizontal.decrease.circle") }
+            PosterViewOptionsMenu()
         }
     }
 
@@ -168,7 +202,7 @@ struct TVShowsView: View {
             }
         }
         .navigationTitle("电视节目")
-        .navigationSubtitle(loaded ? model.scopeSubtitle("\(filtered.count) 部剧集") : "")
+        .navigationSubtitle(loaded ? "\(filtered.count) 部剧集" : "")
         .scopeToolbar()
         .toolbar {
             // Infuse centres its All / Synced switch in the toolbar.
@@ -176,6 +210,9 @@ struct TVShowsView: View {
                 Picker("观看状态", selection: $watched) {
                     Text("全部").tag(WatchedFilter.all); Text("未看完").tag(WatchedFilter.unwatched); Text("已看完").tag(WatchedFilter.watched)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            ToolbarItem(placement: .primaryAction) {
+                PosterViewOptionsMenu()
             }
         }
         .task(id: "\(model.refreshToken)-\(String(describing: model.prefs.sortOrder))") {
@@ -203,29 +240,38 @@ struct TVShowsView: View {
 struct PicksView: View {
     @EnvironmentObject var model: AppModel
     @State private var items: [MediaLibrary.LibraryItem] = []
+    @State private var seedOffset = 0
     @State private var loaded = false
     var body: some View {
         ScrollView {
             if loaded && items.isEmpty {
                 EmptyState(symbol: "sparkles", title: "暂无每日精选",
-                           message: model.prefs.picksOfTheDay == .off ? "每日精选已在设置中关闭。" : "当前没有可推荐的未观看影片。")
+                           message: model.prefs.picksOfTheDay == .off ? "每日精选已在设置中关闭。" : (model.prefs.picksExcludeWatched ? "当前没有可推荐的未观看影片。" : "当前来源下还没有可推荐的影片。"))
             } else {
                 PosterGrid(items: items) { LibraryItemTile(item: $0) }
             }
         }
-            .navigationTitle("每日精选").navigationSubtitle(model.scopeSubtitle("每天随机推荐未看完的影片"))
-            .scopeToolbar()
-            .task(id: "\(model.refreshToken)-\(String(describing: model.prefs.picksOfTheDay))") {
-                guard model.prefs.picksOfTheDay != .off else { items = []; loaded = true; return }
-                let all = (try? await model.store.dailyPicks(count: 20, scope: model.resolvedScope)) ?? []
-                items = onlineFirst(all.filter {
-                    switch (model.prefs.picksOfTheDay, $0) {
-                    case (.movies, .series), (.shows, .movie): false
-                    default: true
-                    }
-                }, isOffline: \.isOffline)
-                loaded = true
+        .navigationTitle("每日精选")
+        .navigationSubtitle(model.prefs.picksExcludeWatched ? "每天随机推荐最多 20 部未看完的影片" : "每天随机推荐最多 20 部影片")
+        .scopeToolbar()
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if model.prefs.picksOfTheDay != .off {
+                    Button { seedOffset += 1 } label: { Label("换一批", systemImage: "arrow.clockwise") }
+                        .help("重新随机抽取一批精选影片")
+                }
+                PosterViewOptionsMenu()
             }
+        }
+        .task(id: "\(model.refreshToken)-\(model.prefs.picksOfTheDay.rawValue)-\(model.prefs.picksExcludeWatched)-\(seedOffset)") {
+            guard model.prefs.picksOfTheDay != .off else { items = []; loaded = true; return }
+            let all = (try? await model.store.dailyPicks(count: 20, scope: model.resolvedScope,
+                                                         kind: model.prefs.picksOfTheDay.queryKind,
+                                                         excludeWatched: model.prefs.picksExcludeWatched,
+                                                         seedOffset: seedOffset)) ?? []
+            items = onlineFirst(all, isOffline: \.isOffline)
+            loaded = true
+        }
     }
 }
 
@@ -243,7 +289,6 @@ struct RecentlyAddedView: View {
             }.padding(.vertical, 20)
         }
         .navigationTitle("最近添加")
-        .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
         .task(id: model.refreshToken) {
             movies = onlineFirst((try? await model.store.recentlyAddedMovies(limit: 40, scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
@@ -293,7 +338,6 @@ struct FavoritesView: View {
             }
         }
         .navigationTitle("收藏")
-        .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
         .task(id: model.refreshToken) {
             items = onlineFirst((try? await model.store.favorites(scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
@@ -315,7 +359,6 @@ struct WatchlistView: View {
             }
         }
         .navigationTitle("稍后观看")
-        .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
         .task(id: model.refreshToken) {
             items = onlineFirst((try? await model.store.watchlist(scope: model.resolvedScope)) ?? [], isOffline: \.isOffline)
@@ -629,7 +672,6 @@ struct SearchView: View {
             }.padding(.vertical, 20)
         }
         .navigationTitle(model.searchText.isEmpty ? "搜索" : "“\(model.searchText)”")
-        .navigationSubtitle(model.scopeTitle)
         .scopeToolbar()
         .task(id: SearchTaskKey(text: model.searchText, token: model.refreshToken, scope: model.resolvedScope)) {
             let text = model.searchText

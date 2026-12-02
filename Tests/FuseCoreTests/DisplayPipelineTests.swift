@@ -267,6 +267,131 @@ final class DisplayPipelineTests: XCTestCase {
         }
     }
 
+    func testPreviewGeneratorCancelsReusedDemuxerAndPropagatesReadErrorWithoutEngineFallback() async throws {
+        final class ControlledByteSource: ByteSource, @unchecked Sendable {
+            enum Mode { case passthrough, block, fail }
+            private let data: Data
+            private let cond = NSCondition()
+            private var mode: Mode = .passthrough
+            private var cancelled = false
+            private var blockedEntered = false
+            private(set) var cancelCalls = 0
+            private(set) var blockedReads = 0
+
+            var size: Int64? { Int64(data.count) }
+
+            init(data: Data) { self.data = data }
+
+            func setMode(_ newMode: Mode) {
+                cond.lock()
+                mode = newMode
+                cancelled = false
+                blockedEntered = false
+                cond.broadcast()
+                cond.unlock()
+            }
+
+            func waitUntilBlocked(timeout: TimeInterval = 3) -> Bool {
+                let deadline = Date().addingTimeInterval(timeout)
+                cond.lock()
+                defer { cond.unlock() }
+                while !blockedEntered && Date() < deadline {
+                    cond.wait(until: deadline)
+                }
+                return blockedEntered
+            }
+
+            func read(at offset: Int64, count: Int) throws -> Data {
+                cond.lock()
+                let currentMode = mode
+                if cancelled {
+                    cond.unlock()
+                    throw HTTPSourceError.cancelled
+                }
+                if currentMode == .fail {
+                    cond.unlock()
+                    throw URLError(.cannotLoadFromNetwork)
+                }
+                if currentMode == .block {
+                    blockedReads += 1
+                    blockedEntered = true
+                    cond.broadcast()
+                    let deadline = Date().addingTimeInterval(8)
+                    while !cancelled && mode == .block && Date() < deadline {
+                        cond.wait(until: deadline)
+                    }
+                    let wasCancelled = cancelled
+                    cond.unlock()
+                    if wasCancelled { throw HTTPSourceError.cancelled }
+                    throw URLError(.timedOut)
+                }
+                cond.unlock()
+                let start = Int(offset)
+                if start >= data.count || count <= 0 { return Data() }
+                let end = min(data.count, start + count)
+                return data.subdata(in: start..<end)
+            }
+
+            func cancel() {
+                cond.lock()
+                cancelled = true
+                cancelCalls += 1
+                cond.broadcast()
+                cond.unlock()
+            }
+        }
+
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sample = root.appendingPathComponent("Samples/Engine/interlaced.ts")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: sample.path), "sample missing")
+        let bytes = try Data(contentsOf: sample)
+
+        // 1) probeDuration() opens Demuxer, then image(at:) reuses it while I/O blocks;
+        //    cancelling image(at:) must cancel the reused demuxerToken and abort promptly.
+        let blockingSource = ControlledByteSource(data: bytes)
+        var opts = OpenOptions()
+        opts.source = blockingSource
+        opts.cacheMB = 1
+        let gen = PreviewGenerator(url: "mock://preview.ts", options: opts)
+        let dur = try await gen.probeDuration()
+        XCTAssertNotNil(dur)
+
+        blockingSource.setMode(.block)
+        let startCancel = Date()
+        let imageTask = Task { try await gen.image(at: max(1.0, (dur ?? 10.0) * 0.5)) }
+        let enteredBlock = await Task.detached { blockingSource.waitUntilBlocked(timeout: 3) }.value
+        XCTAssertTrue(enteredBlock, "Expected reused Demuxer read to hit blocking ByteSource")
+        imageTask.cancel()
+        do {
+            _ = try await imageTask.value
+            XCTFail("Expected CancellationError when cancelling image(at:) on reused Demuxer")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(startCancel), 2.0)
+        XCTAssertGreaterThan(blockingSource.cancelCalls, 0)
+
+        // 2) Non-EOF read failure in attemptDecode must throw immediately instead of falling back to PlayerEngine.
+        let failingSource = ControlledByteSource(data: bytes)
+        var failOpts = OpenOptions()
+        failOpts.source = failingSource
+        failOpts.cacheMB = 1
+        let failGen = PreviewGenerator(url: "mock://fail.ts", options: failOpts)
+        let failDur = try await failGen.probeDuration()
+        XCTAssertNotNil(failDur)
+        failingSource.setMode(.fail)
+        let startFail = Date()
+        do {
+            _ = try await failGen.image(at: max(1.0, (failDur ?? 10.0) * 0.5))
+            XCTFail("Expected read error instead of fallback image")
+        } catch is CancellationError {
+            XCTFail("Unexpected CancellationError on I/O failure")
+        } catch {
+            // Expected FFError / read error without 10s PlayerEngine fallback
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(startFail), 2.0)
+    }
+
     func testVideoEqualizerIdentityAndAdjustmentsAndFlip() throws {
         let f = Frame()
         f.ptr.pointee.width = 16; f.ptr.pointee.height = 8

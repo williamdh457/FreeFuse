@@ -803,6 +803,253 @@ final class ColorAudioParityTests: XCTestCase {
         XCTAssertEqual(labels512[6], kAudioChannelLabel_VerticalHeightLeft)
         XCTAssertEqual(labels512[7], kAudioChannelLabel_VerticalHeightRight)
     }
+
+    // MARK: - Apple Native EDR (CAEDRMetadata), SDR-Laptop Dark-Scene Adaptation, Black-Anchored HDR EQ & DV Trim Domain
+
+    private func renderFloat16Direct(_ frame: VideoFrame, renderer: VideoRenderer, target: OutputConfig, display: DisplayCapabilities) throws -> [Float] {
+        let ctx = MetalContext.shared
+        let w = frame.width, h = frame.height
+        let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+        td.usage = [.renderTarget, .shaderRead]; td.storageMode = .shared
+        let tex = try XCTUnwrap(ctx.device.makeTexture(descriptor: td))
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = tex
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+        rp.colorAttachments[0].storeAction = .store
+        let cb = try XCTUnwrap(ctx.queue.makeCommandBuffer())
+        let enc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rp))
+        let keep = try renderer.encode(frame, encoder: enc, target: target, display: display, rect: SIMD4(-1, -1, 1, 1))
+        enc.endEncoding()
+        cb.commit(); cb.waitUntilCompleted()
+        _ = keep
+        var raw = [Float16](repeating: 0, count: w * h * 4)
+        tex.getBytes(&raw, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        return raw.map(Float.init)
+    }
+
+    func testAppleEDROutputConfigAndUnTonemappedLinearNits() throws {
+        // P3-1: Verify exact Swift/MSL Uniforms & DoviHDR10ExtUniforms struct layouts.
+        XCTAssertEqual(MemoryLayout<VideoRenderer.Uniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<VideoRenderer.Uniforms>.stride, 352)
+        XCTAssertEqual(MemoryLayout<VideoRenderer.DoviHDR10ExtUniforms>.alignment, 16)
+        XCTAssertEqual(MemoryLayout<VideoRenderer.DoviHDR10ExtUniforms>.stride, 416)
+
+        let renderer = VideoRenderer()
+        renderer.settings.toneMapping = .appleEDR
+        renderer.settings.hdrDisplayAdaptation = .balanced
+
+        var hdr = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, primariesExplicit: true, fullRange: false, bitDepth: 10)
+        hdr.mastering = MasteringDisplay(minLuminance: 0.005, maxLuminance: 4000)
+        hdr.contentLight = ContentLightLevel(maxCLL: 1200, maxFALL: 150)
+
+        let mba = DisplayCapabilities(headroom: 1.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 0, potentialHeadroom: 2.0)
+        let cfgLive = renderer.outputConfig(for: hdr, display: mba, supportsSystemEDRMetadata: true)
+        XCTAssertEqual(cfgLive.pixelFormat, .rgba16Float)
+        XCTAssertEqual(cfgLive.colorSpaceName, CGColorSpace.extendedLinearITUR_2020 as String)
+        XCTAssertTrue(cfgLive.wantsEDR)
+        // P1-1: Mastering display luminance (4000) and CLLI (1200/150) are preserved separately without conflating them.
+        XCTAssertEqual(cfgLive.edrMetadata, .hdr10(minLuminance: 0.005, maxLuminance: 4000, maxCLL: 1200, maxFALL: 150, opticalOutputScale: 100.0))
+
+        // P1-2: Reference displays (`referenceHeadroom > 0`, including 1.0 and 10.0) ALWAYS disable system CAEDRMetadata.
+        let ref1 = DisplayCapabilities(headroom: 2.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 1.0, potentialHeadroom: 2.0)
+        let ref10 = DisplayCapabilities(headroom: 16.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 10.0, potentialHeadroom: 16.0)
+        XCTAssertNil(renderer.outputConfig(for: hdr, display: ref1, supportsSystemEDRMetadata: true).edrMetadata)
+        XCTAssertNil(renderer.outputConfig(for: hdr, display: ref10, supportsSystemEDRMetadata: true).edrMetadata)
+
+        // Offscreen (supportsSystemEDRMetadata = false) and pure SDR monitors (edrAllowed = false) must NOT attach edrMetadata.
+        XCTAssertNil(renderer.outputConfig(for: hdr, display: mba, supportsSystemEDRMetadata: false).edrMetadata)
+        let pureSDR = DisplayCapabilities(headroom: 1.0, edrAllowed: false, gamut: .srgb, potentialHeadroom: 1.0)
+        XCTAssertNil(renderer.outputConfig(for: hdr, display: pureSDR, supportsSystemEDRMetadata: true).edrMetadata)
+
+        // P1-1: Even when mastering metadata is 1000 nits, Apple EDR must NOT pre-clip 1200 or 4000 nit signals before WindowServer!
+        var hdr1000 = ColorInfo(primaries: .bt2020, transfer: .pq, matrix: .bt2020nc, primariesExplicit: true, fullRange: false, bitDepth: 10)
+        hdr1000.mastering = MasteringDisplay(minLuminance: 0.005, maxLuminance: 1000)
+        let cfg1000 = renderer.outputConfig(for: hdr1000, display: mba, supportsSystemEDRMetadata: true)
+        let stops: [Double] = [0, 10, 100, 1200, 4000]
+        let frame = try makePQRampFrame(nitsValues: stops)
+        let raw = try renderFloat16Direct(frame, renderer: renderer, target: cfg1000, display: mba)
+        let w = frame.width
+        func green(_ idx: Int) -> Float { raw[(4 * w + idx * 4 + 2) * 4 + 1] }
+        XCTAssertLessThan(green(0), 0.001)
+        XCTAssertEqual(green(1), 0.10, accuracy: 0.015)
+        XCTAssertEqual(green(2), 1.00, accuracy: 0.04)
+        XCTAssertEqual(green(3), 12.0, accuracy: 0.45, "1200 nits must NOT be pre-clipped to 10.0 on 1000-nit mastering")
+        XCTAssertEqual(green(4), 40.0, accuracy: 1.2, "4000 nits must remain distinct from 1200 nits into WindowServer")
+
+        // P1-4: Plain HLG uses CAEDRMetadata.hlg and outputs exact Apple 0...12 scene-linear values (0.5->1.0, 0.75->3.1796, 1.0->12.0).
+        let hlgColor = ColorInfo(primaries: .bt2020, transfer: .hlg, matrix: .bt2020nc, primariesExplicit: true, fullRange: false, bitDepth: 10)
+        let cfgHLG = renderer.outputConfig(for: hlgColor, display: mba, supportsSystemEDRMetadata: true)
+        XCTAssertEqual(cfgHLG.edrMetadata, .hlg)
+        let fHLG = Frame()
+        fHLG.ptr.pointee.width = 16; fHLG.ptr.pointee.height = 8
+        fHLG.ptr.pointee.format = AV_PIX_FMT_YUV420P10LE.rawValue
+        fHLG.ptr.pointee.colorspace = AVCOL_SPC_BT2020_NCL
+        fHLG.ptr.pointee.color_primaries = AVCOL_PRI_BT2020
+        fHLG.ptr.pointee.color_trc = AVCOL_TRC_ARIB_STD_B67
+        fHLG.ptr.pointee.color_range = AVCOL_RANGE_MPEG
+        XCTAssertEqual(av_frame_get_buffer(fHLG.ptr, 0), 0)
+        let hlgStops: [Double] = [0.0, 0.5, 0.75, 1.0]
+        let yBase = try XCTUnwrap(fHLG.ptr.pointee.data_ptr(0))
+        let uBase = try XCTUnwrap(fHLG.ptr.pointee.data_ptr(1))
+        let vBase = try XCTUnwrap(fHLG.ptr.pointee.data_ptr(2))
+        for y in 0..<8 {
+            let row = yBase.advanced(by: y * Int(fHLG.ptr.pointee.linesize_at(0))).withMemoryRebound(to: UInt16.self, capacity: 16) { $0 }
+            for (idx, e) in hlgStops.enumerated() {
+                let code = UInt16((64.0 + e * 876.0).rounded())
+                for dx in 0..<4 { row[idx * 4 + dx] = code }
+            }
+        }
+        for y in 0..<4 {
+            let uRow = uBase.advanced(by: y * Int(fHLG.ptr.pointee.linesize_at(1))).withMemoryRebound(to: UInt16.self, capacity: 8) { $0 }
+            let vRow = vBase.advanced(by: y * Int(fHLG.ptr.pointee.linesize_at(2))).withMemoryRebound(to: UInt16.self, capacity: 8) { $0 }
+            for x in 0..<8 { uRow[x] = 512; vRow[x] = 512 }
+        }
+        let hlgFrame = VideoFrame(frame: fHLG, pts: 0, duration: 1 / 24, serial: 0, streamColor: hlgColor)
+        let hlgRaw = try renderFloat16Direct(hlgFrame, renderer: renderer, target: cfgHLG, display: mba)
+        func hlgG(_ idx: Int) -> Float { hlgRaw[(4 * 16 + idx * 4 + 2) * 4 + 1] }
+        XCTAssertLessThan(hlgG(0), 0.002)
+        XCTAssertEqual(hlgG(1), 1.0, accuracy: 0.04)
+        XCTAssertEqual(hlgG(2), 3.1796, accuracy: 0.08)
+        XCTAssertEqual(hlgG(3), 12.0, accuracy: 0.25)
+
+        // P1-3: Active HDR10+ frame yields edrMetadata == nil so ST 2094-40 Bezier curves execute in self-contained Metal pass.
+        var hpRaw = AVDynamicHDRPlus()
+        hpRaw.num_windows = 1
+        hpRaw.params.0.tone_mapping_flag = 1
+        hpRaw.params.0.maxscl = (AVRational(num: 1, den: 10), AVRational(num: 1, den: 10), AVRational(num: 1, den: 10))
+        hpRaw.params.0.knee_point_x = AVRational(num: 3, den: 10)
+        hpRaw.params.0.knee_point_y = AVRational(num: 5, den: 10)
+        let hpFrame = try makePQRampFrame(nitsValues: [0, 100, 600, 1000], hdr10PlusRaw: hpRaw)
+        XCTAssertNil(renderer.outputConfig(for: hpFrame, display: mba, supportsSystemEDRMetadata: true).edrMetadata)
+
+        // Explicit darkRoomBoost lifts dark shadows while keeping pure black 0 and highlights bounded <= 100.0 (10,000 nits).
+        renderer.settings.hdrDisplayAdaptation = .darkRoomBoost
+        let boosted = try renderFloat16Direct(frame, renderer: renderer, target: cfgLive, display: mba)
+        func greenBoost(_ idx: Int) -> Float { boosted[(4 * w + idx * 4 + 2) * 4 + 1] }
+        XCTAssertLessThan(greenBoost(0), 0.001, "Pure black must stay 0 under HDR darkRoomBoost")
+        XCTAssertGreaterThan(greenBoost(1), green(1) * 1.6, "10-nit dark scene must lift clearly under darkRoomBoost")
+        XCTAssertLessThanOrEqual(greenBoost(4), 100.1)
+    }
+
+    func testSDRLaptopHDRAdaptationReferenceModeYieldAndDarkPeakFloor() throws {
+        var settings = RenderSettings()
+        settings.hdrDisplayAdaptation = .balanced
+        let mba = DisplayCapabilities(headroom: 1.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 0, potentialHeadroom: 2.0)
+        let xdr = DisplayCapabilities(headroom: 4.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 0, potentialHeadroom: 16.0)
+        let refMode = DisplayCapabilities(headroom: 10.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 10.0, potentialHeadroom: 16.0)
+
+        XCTAssertEqual(settings.effectiveHDRWhiteNits(for: mba), 145.0, accuracy: 0.5)
+        XCTAssertEqual(settings.effectiveHDRShadowLift(for: mba), 0.20, accuracy: 1e-4)
+        XCTAssertEqual(settings.effectiveHDRWhiteNits(for: xdr), 203.0, accuracy: 0.5)
+        XCTAssertEqual(settings.effectiveHDRShadowLift(for: xdr), 0.0, accuracy: 1e-4)
+
+        // Reference Mode yields automatic darkRoomBoost back to calibrated 100-nit white with zero auto shadow lift.
+        settings.hdrDisplayAdaptation = .darkRoomBoost
+        XCTAssertEqual(settings.effectiveHDRWhiteNits(for: refMode), 100.0, accuracy: 1e-4)
+        XCTAssertEqual(settings.effectiveHDRShadowLift(for: refMode), 0.0, accuracy: 1e-4)
+
+        // P1-2: Reference headroom cap must still hold even when autoReferenceWhite is turned off!
+        let offRefCap = OffscreenRenderer()
+        offRefCap.renderer.settings.autoReferenceWhite = false
+        let capFrame = try makePQRampFrame(nitsValues: [0, 100, 1000, 4000])
+        let capDisplay = DisplayCapabilities(headroom: 16.0, edrAllowed: true, gamut: .p3, referenceHeadroom: 4.0, potentialHeadroom: 16.0)
+        let capImg = try offRefCap.render(capFrame, display: capDisplay)
+        let capPeak = try readFloat16Gray(capImg, x: 3 * 4 + 2, y: 4)
+        XCTAssertLessThanOrEqual(capPeak, 4.05, "Reference Display headroom cap must remain enforced even if autoReferenceWhite is false")
+
+        // PeakDetector honors lower floorNits (e.g. 145 nits) instead of clamping dark frames to 203 nits.
+        let darkFrame = try makePQRampFrame(nitsValues: Array(repeating: 120.0, count: 16))
+        let detector = PeakDetector()
+        let m145 = try XCTUnwrap(detector.measure(darkFrame, hlgPeakNits: 1000, floorNits: 145.0))
+        XCTAssertEqual(m145.peakNits, 145.0, accuracy: 2.0)
+        let m100 = try XCTUnwrap(detector.measure(darkFrame, hlgPeakNits: 1000, floorNits: 100.0))
+        XCTAssertEqual(m100.peakNits, 120.0, accuracy: 8.0)
+
+        // Render dark 4000-nit HDR10 ramp on SDR display: balanced + spline + dynamic peak lifts 2/10-nit detail over static BT.2390 while keeping black=0.
+        let stops: [Double] = [0, 2, 10, 30, 100, 400]
+        let ramp = try makePQRampFrame(nitsValues: stops)
+        let sdrDisplay = DisplayCapabilities(headroom: 1.0, edrAllowed: false, gamut: .p3, potentialHeadroom: 1.0)
+
+        let offRef = OffscreenRenderer()
+        offRef.renderer.settings.toneMapping = .bt2390
+        offRef.renderer.settings.dynamicPeakDetection = false
+        offRef.renderer.settings.hdrDisplayAdaptation = .reference
+        let imgRef = try offRef.render(ramp, display: sdrDisplay)
+
+        let offNew = OffscreenRenderer()
+        offNew.renderer.settings.toneMapping = .spline
+        offNew.renderer.settings.dynamicPeakDetection = true
+        offNew.renderer.settings.hdrDisplayAdaptation = .balanced
+        let imgNew = try offNew.render(ramp, display: sdrDisplay)
+
+        let ref0 = try readFloat16Gray(imgRef, x: 2, y: 4)
+        let new0 = try readFloat16Gray(imgNew, x: 2, y: 4)
+        let ref2 = try readFloat16Gray(imgRef, x: 1 * 4 + 2, y: 4)
+        let new2 = try readFloat16Gray(imgNew, x: 1 * 4 + 2, y: 4)
+        let ref10 = try readFloat16Gray(imgRef, x: 2 * 4 + 2, y: 4)
+        let new10 = try readFloat16Gray(imgNew, x: 2 * 4 + 2, y: 4)
+        XCTAssertLessThan(ref0, 0.002)
+        XCTAssertLessThan(new0, 0.002, "Balanced SDR-laptop adaptation must keep pure black anchored at 0")
+        XCTAssertGreaterThan(new2, ref2 * 1.4, "2-nit shadow must become clearly more legible")
+        XCTAssertGreaterThan(new10, ref10 * 1.3, "10-nit night face must become clearly more legible")
+        var prev: Float = -1
+        for idx in 0..<stops.count {
+            let v = try readFloat16Gray(imgNew, x: idx * 4 + 2, y: 4)
+            XCTAssertGreaterThan(v, prev, "Adapted curve must remain strictly monotonic")
+            prev = v
+        }
+    }
+
+    func testHDREqualizerBrightnessBlackAnchoredContrastIndependentAndNoPeakDip() throws {
+        let stops: [Double] = [0, 10, 100, 400, 4000]
+        let frame = try makePQRampFrame(nitsValues: stops)
+        let display = DisplayCapabilities(headroom: 2.0, edrAllowed: true, gamut: .p3, potentialHeadroom: 2.0)
+
+        let offBase = OffscreenRenderer()
+        let imgBase = try offBase.render(frame, display: display)
+
+        // P2-5: Positive brightness (+0.16 EV -> gain ~1.25x) must NEVER dip peak below headroom 2.0!
+        let offBright = OffscreenRenderer()
+        offBright.renderer.settings.equalizer.brightness = 0.25 // +0.5 EV (~1.414x)
+        let imgBright = try offBright.render(frame, display: display)
+
+        let b0 = try readFloat16Gray(imgBright, x: 2, y: 4)
+        let base10 = try readFloat16Gray(imgBase, x: 1 * 4 + 2, y: 4)
+        let bright10 = try readFloat16Gray(imgBright, x: 1 * 4 + 2, y: 4)
+        let basePeak = try readFloat16Gray(imgBase, x: 4 * 4 + 2, y: 4)
+        let brightPeak = try readFloat16Gray(imgBright, x: 4 * 4 + 2, y: 4)
+
+        XCTAssertLessThan(b0, 0.001, "HDR brightness boost must keep pure black at 0 (no milky gray fog)")
+        XCTAssertEqual(bright10 / max(base10, 1e-5), pow(2.0, 0.5), accuracy: 0.08)
+        XCTAssertGreaterThanOrEqual(brightPeak, basePeak - 0.02, "Positive HDR exposure must not dip the peak highlight downward")
+        XCTAssertLessThanOrEqual(brightPeak, 2.05)
+
+        // P1-5: HDR contrast = 0.5 and 1.5 MUST keep pure black at 0 and keep 100-nit response independent of display ceiling!
+        let offLowC = OffscreenRenderer()
+        offLowC.renderer.settings.equalizer.contrast = 0.5
+        let imgLowC2 = try offLowC.render(frame, display: display)
+        let imgLowC8 = try offLowC.render(frame, display: DisplayCapabilities(headroom: 8.0, edrAllowed: true, gamut: .p3, potentialHeadroom: 16.0))
+        XCTAssertLessThan(try readFloat16Gray(imgLowC2, x: 2, y: 4), 0.001, "HDR contrast=0.5 must NOT lift pure black")
+        XCTAssertLessThan(try readFloat16Gray(imgLowC8, x: 2, y: 4), 0.001, "HDR contrast=0.5 at high headroom must NOT lift pure black")
+        let c100_hr2 = try readFloat16Gray(imgLowC2, x: 2 * 4 + 2, y: 4)
+        let c100_hr8 = try readFloat16Gray(imgLowC8, x: 2 * 4 + 2, y: 4)
+        XCTAssertEqual(c100_hr2, c100_hr8, accuracy: 0.05, "HDR contrast midtone response must not be dominated by display headroom / mastering peak")
+
+        let offHighC = OffscreenRenderer()
+        offHighC.renderer.settings.equalizer.contrast = 1.5
+        let imgHighC = try offHighC.render(frame, display: display)
+        XCTAssertLessThan(try readFloat16Gray(imgHighC, x: 2, y: 4), 0.001)
+        XCTAssertGreaterThan(try readFloat16Gray(imgHighC, x: 1 * 4 + 2, y: 4), 0.01, "HDR contrast=1.5 must not crush 10-nit shadows to zero")
+
+        // Negative brightness near 0- must smoothly scale down without jumping at 0.85 * maxOut.
+        let offDim = OffscreenRenderer()
+        offDim.renderer.settings.equalizer.brightness = -0.05
+        let imgDim = try offDim.render(frame, display: display)
+        let dimPeak = try readFloat16Gray(imgDim, x: 4 * 4 + 2, y: 4)
+        XCTAssertLessThan(dimPeak, basePeak)
+        XCTAssertGreaterThan(dimPeak, basePeak * 0.85)
+    }
 }
 
 private extension Double {

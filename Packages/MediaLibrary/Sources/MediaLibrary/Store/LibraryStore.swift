@@ -78,12 +78,15 @@ public final class LibraryStore: Sendable {
         try await read { try Queries.series($0, order: .recentlyAdded, unwatchedOnly: true, scope: scope, limit: limit) }
     }
 
-    /// "Daily picks": a stable random selection that changes once per day.
-    public func observeDailyPicks(count: Int = 10, date: Date = Date()) -> LibraryObservation<[LibraryItem]> {
-        observe { try Queries.dailyPicks($0, count: count, date: date) }
+    /// "Daily picks": a stable random selection that changes once per day (Infuse: up to 20 items,
+    /// drawing from scraped unwatched items first, with an optional manual shuffle offset).
+    public func observeDailyPicks(count: Int = 20, date: Date = Date(), kind: DailyPicksKind = .all,
+                                  excludeWatched: Bool = true, seedOffset: Int = 0) -> LibraryObservation<[LibraryItem]> {
+        observe { try Queries.dailyPicks($0, count: count, date: date, kind: kind, excludeWatched: excludeWatched, seedOffset: seedOffset) }
     }
-    public func dailyPicks(count: Int = 10, date: Date = Date(), scope: SourceScope = .all) async throws -> [LibraryItem] {
-        try await read { try Queries.dailyPicks($0, count: count, date: date, scope: scope) }
+    public func dailyPicks(count: Int = 20, date: Date = Date(), scope: SourceScope = .all,
+                           kind: DailyPicksKind = .all, excludeWatched: Bool = true, seedOffset: Int = 0) async throws -> [LibraryItem] {
+        try await read { try Queries.dailyPicks($0, count: count, date: date, scope: scope, kind: kind, excludeWatched: excludeWatched, seedOffset: seedOffset) }
     }
 
     // MARK: Movies
@@ -109,8 +112,8 @@ public final class LibraryStore: Sendable {
     public func observeMovieDetail(id: Int64) -> LibraryObservation<MovieDetail?> {
         observe { try Queries.movieDetail($0, id: id) }
     }
-    public func movieDetail(id: Int64) async throws -> MovieDetail? {
-        try await read { try Queries.movieDetail($0, id: id) }
+    public func movieDetail(id: Int64, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) async throws -> MovieDetail? {
+        try await read { try Queries.movieDetail($0, id: id, prefer: prefer, sourcePriority: sourcePriority) }
     }
 
     public func movieID(tmdbID: Int) async throws -> Int64? {
@@ -151,13 +154,13 @@ public final class LibraryStore: Sendable {
     public func observeEpisodes(seriesID: Int64, season: Int) -> LibraryObservation<[EpisodeListItem]> {
         observe { try Queries.episodes($0, seriesID: seriesID, season: season) }
     }
-    public func episodes(seriesID: Int64, season: Int) async throws -> [EpisodeListItem] {
-        try await read { try Queries.episodes($0, seriesID: seriesID, season: season) }
+    public func episodes(seriesID: Int64, season: Int, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) async throws -> [EpisodeListItem] {
+        try await read { try Queries.episodes($0, seriesID: seriesID, season: season, prefer: prefer, sourcePriority: sourcePriority) }
     }
 
     /// Playable versions of a movie or episode, best first.
-    public func versions(of item: MediaItemRef, prefer: Set<Int64>? = nil) async throws -> [MediaVersion] {
-        try await read { try Queries.versions($0, of: item, prefer: prefer) }
+    public func versions(of item: MediaItemRef, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) async throws -> [MediaVersion] {
+        try await read { try Queries.versions($0, of: item, prefer: prefer, sourcePriority: sourcePriority) }
     }
 
     // MARK: Search
@@ -181,8 +184,8 @@ public final class LibraryStore: Sendable {
     public func watchlist(scope: SourceScope = .all) async throws -> [LibraryItem] {
         try await read { try Queries.watchlist($0, scope: scope) }
     }
-    public func episodeDetail(id: Int64) async throws -> EpisodeDetail? {
-        try await read { try Queries.episodeDetail($0, id: id) }
+    public func episodeDetail(id: Int64, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) async throws -> EpisodeDetail? {
+        try await read { try Queries.episodeDetail($0, id: id, prefer: prefer, sourcePriority: sourcePriority) }
     }
     public func personDetail(id: Int64) async throws -> PersonDetail? {
         try await read { try Queries.personDetail($0, id: id) }

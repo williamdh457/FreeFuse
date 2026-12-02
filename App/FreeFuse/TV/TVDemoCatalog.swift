@@ -22,8 +22,9 @@ enum TVDemoCatalog {
 
         var item: TVItem {
             let poster: ArtworkSource = .remote(posterBase.appendingPathComponent(posterPath))
-            return TVItem(id: "demo-show-\(id)", title: title, image: poster, wash: poster,
-                          meta: "\(originalTitle) · \(year)")
+            return TVItem(id: "demo-show-\(id)", title: title, originalTitle: originalTitle,
+                          image: poster, wash: poster,
+                          meta: "\(year)")
         }
     }
 
@@ -52,7 +53,7 @@ enum TVDemoCatalog {
     static func build() -> TVContent.Built {
         let items = shows.map(\.item)
         let centered = shows.firstIndex { $0.id == 169 } ?? 0
-        ArtworkLoader.shared.prefetch(items.compactMap(\.image), maxDiskWarm: items.count)
+        ArtworkLoader.shared.prefetch(items.compactMap(\.image), maxPixel: TVCoverFlowController.artworkMaxPixel, maxDiskWarm: items.count)
         return TVContent.Built(rows: [TVRow(id: "demo-shows", title: nil, style: .coverflow, items: items)],
                                initialCol: centered)
     }

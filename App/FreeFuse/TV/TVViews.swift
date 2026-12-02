@@ -1,40 +1,56 @@
 import AppKit
 import SwiftUI
 
-// Ten-foot UI modelled on Infuse for Apple TV: dark full-bleed artwork of the focused item,
-// title / logo + facts + overview in the upper half, big shelves or 2D poster grids below.
+// Ten-foot iPod Classic + Apple TV Front Row inspired interface:
+// - Cover Flow 3D with dynamic dominant-color ambient stage glow & clean bilingual titles
+// - In-place 3D cover flip for TV episode selection & movie quick-play
+// - Split-screen Home & Settings (Front Row / iPod Classic)
+// - Left QWERTY keyboard + Right live results Search with native CJK hardware typing
+// - Compact top-right source dropdown (no sprawling source pills bar)
 
 struct TVRootView: View {
     @EnvironmentObject var tv: TVMode
 
+    private var usesAmbientColorStage: Bool {
+        tv.isCoverFlowScreen || tv.isGridTab || tv.isSettingsScreen || tv.isSearch
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let s = max(0.6, min(geo.size.width / 1920, geo.size.height / 1080))   // scale for smaller screens
+            let s = max(0.6, min(geo.size.width / 1920, geo.size.height / 1080))
             ZStack(alignment: .topLeading) {
-                TVBackground(source: tv.header?.backdrop ?? tv.infoItem?.backdrop,
-                             wash: tv.header?.wash ?? tv.infoItem?.wash,
-                             ambient: tv.isGridTab || tv.isCoverFlowScreen)
-                    .id(tv.isDemo)
+                if usesAmbientColorStage {
+                    TVStageAmbientBackdrop(flow: tv.coverFlow)
+                        .id(tv.isDemo)
+                }
+
                 if tv.isCoverFlowScreen {
-                    TVCoverFlowScreen(scale: s)
+                    TVCoverFlowScreen(scale: s, viewportSize: geo.size)
                 } else if tv.isGridTab {
                     TVGridScreen(scale: s)
-                } else {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if tv.isTabScreen { TVTabBar(scale: s).padding(.top, 34 * s) }
-                        TVInfoPanel(scale: s)
-                            .frame(height: (tv.isTabScreen ? 0.38 : 0.46) * geo.size.height, alignment: .bottomLeading)
-                            .padding(.horizontal, 90 * s)
-                        TVShelves(scale: s)
-                    }
+                } else if tv.isHomeScreen {
+                    TVAppleHomeScreen(scale: s)
+                } else if tv.isSettingsScreen {
+                    TViPodSettingsScreen(scale: s)
+                } else if tv.isSearch {
+                    TVKeyboardSearchScreen(scale: s)
+                } else if tv.isDetailScreen, let stage = tv.detailStage {
+                    TVCoverFlipOverlay(
+                        state: stage,
+                        scale: s,
+                        viewportSize: geo.size,
+                        onClose: { tv.back() }
+                    )
+                    .id(ObjectIdentifier(stage))
                 }
-                if tv.isTabScreen {
-                    TVDesktopButton(scale: s)
-                        .padding(.top, 34 * s).padding(.trailing, 60 * s)
-                        .frame(maxWidth: .infinity, alignment: .topTrailing)
+
+                if tv.showSourceDropdown {
+                    TVSourceDropdownOverlay(scale: s)
                 }
+
                 TVVoiceOverlay(scale: s)
-                if tv.loading && tv.rows.isEmpty {
+
+                if tv.loading && tv.rows.isEmpty && !tv.isSearch && !tv.isDetailScreen {
                     ProgressView().controlSize(.large).tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -45,24 +61,114 @@ struct TVRootView: View {
     }
 }
 
+/// Observes `coverFlow.centeredIndex` locally so dominant-color ambient lighting tracks gliding covers
+/// smoothly without forcing `TVRootView` or the SceneKit view to rebuild on every cover crossed.
+private struct TVStageAmbientBackdrop: View {
+    @EnvironmentObject var tv: TVMode
+    @ObservedObject var flow: TVCoverFlowController
+
+    private var activeSource: ArtworkSource? {
+        if let r = tv.coverFlowRowIndex, let item = tv.rows[safe: r]?.items[safe: flow.centeredIndex] {
+            return item.image ?? item.wash ?? item.backdrop
+        }
+        return tv.ambientArtworkSource
+    }
+
+    var body: some View {
+        TVAmbientColorBackground(
+            source: activeSource,
+            focusAnchor: UnitPoint(x: 0.5, y: 0.44),
+            deferCached: flow.isQuickScrolling
+        )
+    }
+}
+
+/// Top navigation chrome shared across all tab screens:
+/// Centered iPod/tvOS tab capsule + trailing compact source dropdown & desktop-mode pill.
+/// On narrow windows/aspect ratios where centered tabs would crowd right controls, switches to a non-overlapping HStack.
+struct TVTopChrome: View {
+    static let topPaddingFactor: CGFloat = 34
+    static let heightFactor: CGFloat = 74
+
+    static func topPadding(scale: CGFloat) -> CGFloat { topPaddingFactor * scale }
+    static func height(scale: CGFloat) -> CGFloat { heightFactor * scale }
+    static func bottomEdge(scale: CGFloat) -> CGFloat { (topPaddingFactor + heightFactor) * scale }
+
+    @EnvironmentObject var tv: TVMode
+    let scale: CGFloat
+
+    var body: some View {
+        GeometryReader { geo in
+            let compact = !tv.isDemo && (geo.size.width < 1180 || (geo.size.width / max(scale, 0.01)) < 1520)
+            if compact {
+                HStack(spacing: 12 * scale) {
+                    TVTabBar(scale: scale * 0.90)
+                    Spacer(minLength: 10 * scale)
+                    HStack(spacing: 10 * scale) {
+                        if tv.showsSourceButton {
+                            TVSourceDropdownButton(scale: scale * 0.92)
+                        }
+                        TVDesktopButton(scale: scale * 0.92)
+                    }
+                }
+                .padding(.horizontal, 28 * scale)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+            } else {
+                ZStack {
+                    TVTabBar(scale: scale)
+
+                    HStack(spacing: 12 * scale) {
+                        Spacer()
+                        if tv.showsSourceButton {
+                            TVSourceDropdownButton(scale: scale)
+                        }
+                        TVDesktopButton(scale: scale)
+                    }
+                    .padding(.trailing, 54 * scale)
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: Self.height(scale: scale), maxHeight: Self.height(scale: scale))
+    }
+}
+
 private struct TVBackground: View {
+    private struct Target: Equatable {
+        let source: ArtworkSource
+        let isWash: Bool
+        var key: String { "\(isWash ? "w" : "b")-\(source.key)" }
+    }
+
     let source: ArtworkSource?
     let wash: ArtworkSource?
     var ambient: Bool = false
-    @State private var shown: ArtworkSource?
+    @State private var displayedImage: NSImage?
+    @State private var displayedKey: String?
+    @State private var displayedIsWash: Bool = false
+
+    private var desired: Target? {
+        if let source, source.hasContent { return Target(source: source, isWash: false) }
+        if let wash, wash.hasContent { return Target(source: wash, isWash: true) }
+        return nil
+    }
 
     var body: some View {
         ZStack {
             Color(white: 0.06)
-            if let shown {
-                ArtworkImage(source: shown, placeholderSymbol: "film")
-                    .id(shown.key)
-                    .opacity(ambient ? 0.32 : 1)
-                    .blur(radius: ambient ? 18 : 0)
+            if let displayedImage {
+                Color.clear
+                    .overlay {
+                        Image(nsImage: displayedImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    }
+                    .id(displayedKey ?? "bg")
+                    .clipped()
+                    .opacity(ambient ? (displayedIsWash ? 0.36 : 0.32) : (displayedIsWash ? 0.45 : 1.0))
                     .transition(.opacity)
             } else {
-                EmptyBackdrop(wash: wash)
-                    .opacity(ambient ? 0.45 : 1)
+                LinearGradient(colors: [Color(white: 0.14), Color(white: 0.08)], startPoint: .top, endPoint: .bottom)
             }
             if ambient {
                 LinearGradient(stops: [.init(color: .black.opacity(0.65), location: 0),
@@ -76,12 +182,72 @@ private struct TVBackground: View {
                 LinearGradient(colors: [.black.opacity(0.75), .clear], startPoint: .leading, endPoint: .center)
             }
         }
-        .animation(.easeInOut(duration: 0.35), value: shown?.key)
-        .task(id: source?.key) {
-            if shown == nil { shown = source; return }
-            try? await Task.sleep(nanoseconds: 220_000_000)
+        .animation(.easeInOut(duration: 0.35), value: displayedKey)
+        .task(id: "\(desired?.key ?? "nil")|\(wash?.key ?? "nil")|\(ambient)") {
+            guard let target = desired else {
+                displayedImage = nil
+                displayedKey = nil
+                displayedIsWash = false
+                return
+            }
+            // Keep the previous image on screen until the debounced replacement is decoded,
+            // preventing placeholder or black flashes between items.
+            if displayedImage != nil {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let loaded: NSImage?
+            if ambient || target.isWash {
+                let radius: CGFloat = target.isWash ? 12 : 6
+                let sat: CGFloat = target.isWash ? 1.2 : 1.0
+                if let cached = ArtworkLoader.shared.cachedAmbient(target.source, maxPixel: 256, blurRadius: radius, saturation: sat) {
+                    loaded = cached
+                } else {
+                    loaded = await ArtworkLoader.shared.ambientImage(for: target.source,
+                                                                     maxPixel: 256,
+                                                                     blurRadius: radius,
+                                                                     saturation: sat,
+                                                                     allowBackendFallback: !ambient)
+                }
+            } else {
+                let pixel = ArtworkLoader.bucket(for: NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080))
+                if let cached = ArtworkLoader.shared.cached(target.source, maxPixel: pixel) {
+                    loaded = cached
+                } else {
+                    loaded = await ArtworkLoader.shared.image(for: target.source, maxPixel: pixel)
+                }
+            }
             guard !Task.isCancelled else { return }
-            shown = source
+            if let loaded {
+                displayedImage = loaded
+                displayedKey = target.key
+                displayedIsWash = target.isWash
+            } else if !target.isWash, let wash, wash.hasContent {
+                let washLoaded: NSImage?
+                if let cached = ArtworkLoader.shared.cachedAmbient(wash, maxPixel: 256, blurRadius: 12, saturation: 1.2) {
+                    washLoaded = cached
+                } else {
+                    washLoaded = await ArtworkLoader.shared.ambientImage(for: wash,
+                                                                         maxPixel: 256,
+                                                                         blurRadius: 12,
+                                                                         saturation: 1.2,
+                                                                         allowBackendFallback: !ambient)
+                }
+                guard !Task.isCancelled else { return }
+                if let washLoaded {
+                    displayedImage = washLoaded
+                    displayedKey = "w-\(wash.key)"
+                    displayedIsWash = true
+                } else {
+                    displayedImage = nil
+                    displayedKey = nil
+                    displayedIsWash = false
+                }
+            } else {
+                displayedImage = nil
+                displayedKey = nil
+                displayedIsWash = false
+            }
         }
         .ignoresSafeArea()
     }
@@ -90,46 +256,49 @@ private struct TVBackground: View {
 private struct TVTabBar: View {
     @EnvironmentObject var tv: TVMode
     let scale: CGFloat
+
     var body: some View {
-        HStack(spacing: 10 * scale) {
+        HStack(spacing: 8 * scale) {
             ForEach(tv.visibleTabs) { t in
                 let current = tv.tab == t
-                let focused = tv.focusRow == -1 && current && !tv.desktopButtonFocused
+                let focused = tv.focusRow == -1 && current && tv.topBarTarget == .tab && !tv.showSourceDropdown
                 HStack(spacing: 8 * scale) {
                     if let sym = t.symbol { Image(systemName: sym) }
                     if t.symbol == nil || current { Text(t.title) }
                 }
-                .font(.system(size: 26 * scale, weight: current ? .semibold : .regular))
-                .foregroundStyle(focused ? .black : .white.opacity(current ? 1 : 0.6))
-                .padding(.horizontal, 26 * scale).padding(.vertical, 10 * scale)
+                .font(.system(size: 24 * scale, weight: current ? .semibold : .regular))
+                .foregroundStyle(focused ? .black : .white.opacity(current ? 1 : 0.62))
+                .padding(.horizontal, 22 * scale).padding(.vertical, 10 * scale)
                 .background(Capsule().fill(focused ? Color.white : (current ? Color.white.opacity(0.16) : .clear)))
                 .scaleEffect(focused ? 1.06 : 1)
                 .animation(.easeOut(duration: 0.18), value: focused)
+                .contentShape(Capsule())
                 .onTapGesture { tv.select(tab: t, immediate: true) }
             }
         }
-        .padding(8 * scale)
+        .padding(7 * scale)
         .background(.ultraThinMaterial, in: Capsule())
-        .frame(maxWidth: .infinity)
+        .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 1))
     }
 }
 
-/// Top-right button that leaves TV mode for the normal desktop window. Reachable with the remote
-/// by pressing right past the last tab; clickable with the mouse anywhere.
+/// Top-right button that leaves TV mode for the normal desktop window.
 private struct TVDesktopButton: View {
     @EnvironmentObject var tv: TVMode
     let scale: CGFloat
+
     var body: some View {
-        let focused = tv.focusRow == -1 && tv.desktopButtonFocused
-        HStack(spacing: 10 * scale) {
+        let focused = tv.focusRow == -1 && tv.topBarTarget == .desktopButton && !tv.showSourceDropdown
+        HStack(spacing: 8 * scale) {
             Image(systemName: "macwindow")
-            Text("桌面模式")
+            Text("桌面")
         }
-        .font(.system(size: 24 * scale, weight: .semibold))
-        .foregroundStyle(focused ? .black : .white.opacity(0.85))
-        .padding(.horizontal, 24 * scale).padding(.vertical, 12 * scale)
+        .font(.system(size: 21 * scale, weight: .semibold))
+        .foregroundStyle(focused ? .black : .white.opacity(0.86))
+        .padding(.horizontal, 20 * scale).padding(.vertical, 11 * scale)
         .background(Capsule().fill(focused ? Color.white : Color.white.opacity(0.12)))
         .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(.white.opacity(focused ? 0 : 0.14), lineWidth: 1))
         .scaleEffect(focused ? 1.06 : 1)
         .animation(.easeOut(duration: 0.18), value: focused)
         .contentShape(Capsule())
@@ -138,10 +307,11 @@ private struct TVDesktopButton: View {
     }
 }
 
-/// Upper half: logo or title, facts, overview, ratings — for the detail header or the focused shelf item.
+/// Upper half of full detail screens: logo or title, facts, overview, ratings.
 private struct TVInfoPanel: View {
     @EnvironmentObject var tv: TVMode
     let scale: CGFloat
+
     var body: some View {
         let h = tv.header
         let item = tv.infoItem
@@ -152,12 +322,7 @@ private struct TVInfoPanel: View {
 
         VStack(alignment: .leading, spacing: 12 * scale) {
             Spacer(minLength: 0)
-            if tv.isSearch {
-                TVSearchField(scale: scale)
-            } else if tv.screen == .tab(.settings) {
-                Text("设置").font(.system(size: 64 * scale, weight: .heavy))
-                Text("用遥控器上下选择，OK 切换。更多选项在主窗口的设置里。").font(.system(size: 22 * scale)).foregroundStyle(.white.opacity(0.7))
-            } else if onEpisodeRow, let ep = item, let h {
+            if onEpisodeRow, let ep = item, let h {
                 TVTitle(title: h.title, logo: h.logo, scale: scale * 0.78)
                 Text(ep.title).font(.system(size: 32 * scale, weight: .bold)).lineLimit(1)
                 HStack(spacing: 12 * scale) {
@@ -204,6 +369,7 @@ private struct TVTitle: View {
     let logo: URL?
     let scale: CGFloat
     @State private var image: NSImage?
+
     var body: some View {
         Group {
             if let image {
@@ -217,138 +383,224 @@ private struct TVTitle: View {
     }
 }
 
-// MARK: - 3D Cover Flow Screen (Movies / Shows)
+// MARK: - iPod 3D Cover Flow Screen (Movies / Shows / Favorites / Watchlist)
 
 private struct TVCoverFlowScreen: View {
     @EnvironmentObject var tv: TVMode
     let scale: CGFloat
+    let viewportSize: CGSize
 
     var body: some View {
-        let sourceIndex = tv.rows.firstIndex { $0.style == .pills }
-        let sourceRow = sourceIndex.flatMap { tv.rows[safe: $0] }
-        let coverIndex = tv.coverFlowRowIndex
-        let coverRow = coverIndex.flatMap { tv.rows[safe: $0] }
+        let coverRow = tv.coverFlowRowIndex.flatMap { tv.rows[safe: $0] }
         let items = coverRow?.items ?? []
-        let centered = items[safe: tv.coverFlow.centeredIndex]
+        let isFlipped = tv.flippedCard != nil
 
-        VStack(spacing: 0) {
-            TVTabBar(scale: scale)
-                .padding(.top, 34 * scale)
-                .padding(.bottom, 10 * scale)
+        GeometryReader { geo in
+            let totalH = max(1, geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom)
+            let topChromeBottom = geo.safeAreaInsets.top + TVTopChrome.bottomEdge(scale: scale)
+            let topSafeFraction = min(0.24, max(0.08, topChromeBottom / totalH))
+            let bottomCaptionHeight = TVCoverFlowCaption.totalHeight(scale: scale) + 42 * scale + geo.safeAreaInsets.bottom
+            let bottomSafeFraction = min(0.24, max(0.10, bottomCaptionHeight / totalH))
 
-            if tv.isDemo {
-                Link("\(countLabel(items.count)) · TVmaze", destination: TVDemoCatalog.creditURL)
-                    .font(.system(size: 16 * scale, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .padding(.vertical, 8 * scale)
-            } else if let sourceRow, let sourceIndex {
-                TVSourceBar(row: sourceRow, rowIndex: sourceIndex,
-                            countText: countLabel(items.count),
-                            scale: scale)
-            }
-
-            if items.isEmpty && !tv.loading {
-                Spacer()
-                VStack(spacing: 12 * scale) {
-                    Image(systemName: "film.stack")
-                        .font(.system(size: 54 * scale, weight: .light))
-                        .foregroundStyle(.white.opacity(0.22))
-                    Text("这个来源还没有内容")
-                        .font(.system(size: 26 * scale, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                    Text("按上方向键换一个来源，或选择“全部来源”")
-                        .font(.system(size: 20 * scale))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-                Spacer()
-            } else {
-                ZStack {
-                    // Subtle theatrical floor spotlight
-                    RadialGradient(colors: [.white.opacity(0.09), .clear],
-                                   center: UnitPoint(x: 0.5, y: 0.78),
-                                   startRadius: 10,
-                                   endRadius: 560 * scale)
-                        .allowsHitTesting(false)
-
-                    TVCoverFlow3DView(flow: tv.coverFlow, items: items, shape: tv.isDemo ? .poster : tv.coverShape) { idx in
-                        tv.openCover(at: idx)
+            ZStack {
+                if items.isEmpty && !tv.loading {
+                    VStack(spacing: 12 * scale) {
+                        Image(systemName: emptySymbol)
+                            .font(.system(size: 56 * scale, weight: .light))
+                            .foregroundStyle(.white.opacity(0.24))
+                        Text(emptyTitle)
+                            .font(.system(size: 28 * scale, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                        Text("点击右上角来源菜单切换其他来源，或选择“聚合全部来源”")
+                            .font(.system(size: 20 * scale))
+                            .foregroundStyle(.white.opacity(0.55))
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    // Full-bleed 3D Cover Flow canvas so poster reflections extend seamlessly
+                    // below the covers and dissolve naturally with zero bottom clipping line.
+                    ZStack {
+                        RadialGradient(colors: [.white.opacity(0.08), .clear],
+                                       center: UnitPoint(x: 0.5, y: 0.72),
+                                       startRadius: 10,
+                                       endRadius: 600 * scale)
+                            .allowsHitTesting(false)
 
-                VStack(spacing: 8 * scale) {
-                    if let item = centered {
-                        Text(item.title)
-                            .font(.system(size: 38 * scale, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .shadow(color: .black.opacity(0.6), radius: 10)
-                        if let sub = [item.meta, item.subtitle].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
-                            Text(sub)
-                                .font(.system(size: 20 * scale, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.72))
-                                .lineLimit(1)
-                        }
-                        if let overview = item.overview, !overview.isEmpty {
-                            Text(overview)
-                                .font(.system(size: 17 * scale))
-                                .foregroundStyle(.white.opacity(0.55))
-                                .lineLimit(1)
-                                .frame(maxWidth: 820 * scale)
+                        TVCoverFlow3DView(
+                            flow: tv.coverFlow,
+                            items: items,
+                            itemsRevision: tv.rowsRevision,
+                            shape: tv.isDemo ? .poster : tv.coverShape,
+                            topSafeFraction: topSafeFraction,
+                            bottomSafeFraction: bottomSafeFraction,
+                            isFlipped: isFlipped,
+                            isInteractive: !isFlipped && !tv.showSourceDropdown
+                        ) { idx in
+                            tv.openCover(at: idx)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
 
-                    Text(tv.isDemo ? "左右旋转 · 触控板滑动" : "OK 打开 · 左右旋转 · 触控板滑动")
-                        .font(.system(size: 16 * scale, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.38))
+                    // Soft bottom vignette under the floating title caption (no hard horizontal seam)
+                    VStack {
+                        Spacer()
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black.opacity(0.32), location: 0.55),
+                                .init(color: .black.opacity(0.62), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 220 * scale)
+                    }
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea(edges: .bottom)
+
+                    // Floating bilingual caption at bottom (never clips the SCNView above it)
+                    VStack {
+                        Spacer()
+                        TVCoverFlowCaption(flow: tv.coverFlow, items: items, isFlipped: isFlipped, scale: scale)
+                    }
+                    .allowsHitTesting(false)
                 }
-                .padding(.horizontal, 90 * scale)
-                .padding(.bottom, 34 * scale)
-                .animation(.easeOut(duration: 0.18), value: centered?.id)
+
+                // Floating top chrome & quick-scroll HUD (fades cleanly while expanded detail stage is open)
+                VStack(spacing: 0) {
+                    TVTopChrome(scale: scale)
+                        .padding(.top, TVTopChrome.topPadding(scale: scale))
+
+                    if !isFlipped && !items.isEmpty {
+                        TVCoverFlowHUDOverlay(flow: tv.coverFlow, items: items, scale: scale)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .opacity(isFlipped ? 0 : 1)
+                .allowsHitTesting(!isFlipped)
+                .animation(.easeOut(duration: 0.18), value: isFlipped)
+
+                // Full-bleed Apple TV+ expanded detail stage (episodes + inline details & cast)
+                if let flipped = tv.flippedCard {
+                    TVCoverFlipOverlay(state: flipped, scale: scale, viewportSize: viewportSize)
+                        .id(ObjectIdentifier(flipped))
+                        .zIndex(20)
+                }
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
-    private func countLabel(_ count: Int) -> String {
+    private var emptySymbol: String {
         switch tv.tab {
-        case .movies: "\(count) 部电影"
-        case .shows: "\(count) 部剧集"
-        default: "\(count) 项"
+        case .favorites: "star"
+        case .watchlist: "bookmark"
+        default: "film.stack"
+        }
+    }
+
+    private var emptyTitle: String {
+        switch tv.tab {
+        case .favorites: "当前来源还没有收藏内容"
+        case .watchlist: "稍后观看为空"
+        default: "当前来源还没有内容"
         }
     }
 }
 
-// MARK: - Grid Screen (Movies / Shows / Watchlist / Favorites)
+/// Observes `flow` locally for the iPod Quick-Scroll HUD so rapid glides never rebuild `TVCoverFlowScreen`.
+private struct TVCoverFlowHUDOverlay: View {
+    @ObservedObject var flow: TVCoverFlowController
+    let items: [TVItem]
+    let scale: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if flow.isQuickScrolling, let item = items[safe: flow.centeredIndex] {
+                TVQuickScrollHUD(
+                    title: item.title,
+                    index: flow.centeredIndex,
+                    total: items.count,
+                    visible: true,
+                    scale: scale
+                )
+                .padding(.top, 10 * scale)
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            }
+        }
+        .animation(.easeOut(duration: 0.22), value: flow.isQuickScrolling)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Fixed-height bilingual title caption below 3D Cover Flow. Both primary and secondary lines reserve
+/// full CJK metric height (60 + 6 + 30 = 96 * scale) so switching between Latin titles (SF Pro) and
+/// CJK titles (PingFang SC) or single/bilingual items never alters the `SCNView` height.
+private struct TVCoverFlowCaption: View {
+    @ObservedObject var flow: TVCoverFlowController
+    let items: [TVItem]
+    let isFlipped: Bool
+    let scale: CGFloat
+
+    static func totalHeight(scale: CGFloat) -> CGFloat {
+        (60 + 6 + 30) * scale
+    }
+
+    var body: some View {
+        let item = items[safe: flow.centeredIndex]
+        let original = item?.distinctOriginalTitle
+
+        VStack(spacing: 6 * scale) {
+            Text(item?.title ?? " ")
+                .font(.system(size: 42 * scale, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .shadow(color: .black.opacity(0.55), radius: 14, y: 4)
+                .frame(maxWidth: .infinity, minHeight: 60 * scale, maxHeight: 60 * scale, alignment: .center)
+
+            Group {
+                if let original {
+                    Text(original)
+                        .font(.system(size: 21 * scale, weight: .regular))
+                        .tracking(1.1)
+                        .foregroundStyle(.white.opacity(0.66))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .shadow(color: .black.opacity(0.45), radius: 8, y: 2)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 30 * scale, maxHeight: 30 * scale, alignment: .center)
+        }
+        .frame(maxWidth: .infinity,
+               minHeight: Self.totalHeight(scale: scale),
+               maxHeight: Self.totalHeight(scale: scale),
+               alignment: .top)
+        .transaction { $0.animation = nil }
+        .padding(.horizontal, 110 * scale)
+        .padding(.bottom, 42 * scale)
+        .opacity(isFlipped ? 0 : 1)
+        .animation(.easeOut(duration: 0.18), value: isFlipped)
+    }
+}
+
+// MARK: - Grid Screen (Optional Poster Wall View)
 
 private struct TVGridScreen: View {
     @EnvironmentObject var tv: TVMode
     let scale: CGFloat
 
     var body: some View {
-        let sourceIndex = tv.rows.firstIndex { $0.style == .pills }
-        let sourceRow = sourceIndex.flatMap { tv.rows[safe: $0] }
         let gridIndex = tv.rows.firstIndex { $0.style == .grid }
         let gridRow = gridIndex.flatMap { tv.rows[safe: $0] }
 
         VStack(alignment: .leading, spacing: 0) {
-            TVTabBar(scale: scale)
-                .padding(.top, 34 * scale)
-                .padding(.bottom, 12 * scale)
-
-            if let sourceRow, let sourceIndex {
-                TVSourceBar(row: sourceRow, rowIndex: sourceIndex,
-                            countText: gridRow.map { countLabel($0.items.count) } ?? "",
-                            scale: scale)
-            } else if let gridRow {
-                HStack {
-                    Spacer()
-                    Text(countLabel(gridRow.items.count))
-                        .font(.system(size: 19 * scale, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.55))
-                        .padding(.trailing, 90 * scale)
-                        .padding(.vertical, 6 * scale)
-                }
-            }
+            TVTopChrome(scale: scale)
+                .padding(.top, TVTopChrome.topPadding(scale: scale))
+                .padding(.bottom, 16 * scale)
 
             if let gridRow, let gridIndex {
                 TVPosterGridView(row: gridRow, rowIndex: gridIndex, scale: scale)
@@ -361,14 +613,6 @@ private struct TVGridScreen: View {
                     .frame(maxWidth: .infinity)
                 Spacer()
             }
-        }
-    }
-
-    private func countLabel(_ count: Int) -> String {
-        switch tv.tab {
-        case .movies: "\(count) 部电影"
-        case .shows: "\(count) 部剧集"
-        default: "\(count) 项"
         }
     }
 }
@@ -392,10 +636,10 @@ private struct TVPosterGridView: View {
                         Image(systemName: "film.stack")
                             .font(.system(size: 54 * scale, weight: .light))
                             .foregroundStyle(.white.opacity(0.22))
-                        Text("这个来源还没有内容")
+                        Text("当前来源还没有内容")
                             .font(.system(size: 26 * scale, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.85))
-                        Text("按上方向键换一个来源，或选择“全部来源”")
+                        Text("点击右上角来源菜单切换其他来源，或选择“聚合全部来源”")
                             .font(.system(size: 20 * scale))
                             .foregroundStyle(.white.opacity(0.55))
                     }
@@ -403,14 +647,14 @@ private struct TVPosterGridView: View {
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: true) {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: minWidth, maximum: 260 * scale), spacing: spacing)],
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: cols),
                                       spacing: 30 * scale) {
                                 ForEach(Array(row.items.enumerated()), id: \.element.id) { c, item in
                                     let focused = tv.focusRow == rowIndex && tv.focusCol == c
                                     TVCard(item: item, focused: focused, width: nil, aspect: 1.5, scale: scale)
                                         .id(item.id)
                                         .contentShape(Rectangle())
-                                        .onHover { if $0 { tv.hover(row: rowIndex, col: c) } }
+                                        .onHover { if $0 && !tv.showSourceDropdown && tv.flippedCard == nil { tv.hover(row: rowIndex, col: c) } }
                                         .onTapGesture {
                                             tv.focusRow = rowIndex
                                             tv.focusCol = c
@@ -443,136 +687,12 @@ private struct TVPosterGridView: View {
     }
 }
 
-// MARK: - Source & Sort Bar
-
-/// Compact source & sort switcher above the Movies / Shows grid. It is a normal `TVRow` of `.pills`,
-/// so up/down and left/right use the same focus engine as the rest of TV mode.
-struct TVSourceBar: View {
-    @EnvironmentObject var tv: TVMode
-    let row: TVRow
-    let rowIndex: Int
-    let countText: String
-    let scale: CGFloat
-
-    private var indexedScopes: [(Int, TVItem)] {
-        row.items.enumerated().compactMap { i, item in
-            if case .scope = item.action { return (i, item) }
-            return nil
-        }
-    }
-
-    private var indexedSorts: [(Int, TVItem)] {
-        row.items.enumerated().compactMap { i, item in
-            switch item.action {
-            case .toggleBrowseStyle, .toggleSort, .toggleSortDirection: return (i, item)
-            default: return nil
-            }
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 16 * scale) {
-            Text("来源")
-                .font(.system(size: 22 * scale, weight: .semibold))
-                .foregroundStyle(.white.opacity(tv.focusRow == rowIndex ? 0.95 : 0.55))
-                .padding(.leading, 90 * scale)
-
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10 * scale) {
-                        ForEach(indexedScopes, id: \.1.id) { c, item in
-                            pill(item, focused: tv.focusRow == rowIndex && tv.focusCol == c)
-                                .id(item.id)
-                                .contentShape(Capsule())
-                                .onTapGesture {
-                                    tv.focusRow = rowIndex
-                                    tv.focusCol = c
-                                    tv.perform(item.action)
-                                }
-                                .onHover { if $0 { tv.hover(row: rowIndex, col: c) } }
-                        }
-                    }
-                    .padding(.vertical, 6 * scale)
-                }
-                .onAppear { scrollToSelected(proxy) }
-                .onChange(of: selectedID) { _, _ in scrollToSelected(proxy) }
-                .onChange(of: tv.focusCol) { _, c in
-                    guard tv.focusRow == rowIndex, let item = row.items[safe: c],
-                          case .scope = item.action else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(item.id, anchor: .center) }
-                }
-                .onChange(of: tv.focusRow) { _, r in
-                    guard r == rowIndex, let item = row.items[safe: tv.focusCol],
-                          case .scope = item.action else { return }
-                    proxy.scrollTo(item.id, anchor: .center)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 8 * scale) {
-                ForEach(indexedSorts, id: \.1.id) { c, item in
-                    pill(item, focused: tv.focusRow == rowIndex && tv.focusCol == c)
-                        .contentShape(Capsule())
-                        .onTapGesture {
-                            tv.focusRow = rowIndex
-                            tv.focusCol = c
-                            tv.perform(item.action)
-                        }
-                        .onHover { if $0 { tv.hover(row: rowIndex, col: c) } }
-                }
-                if !countText.isEmpty {
-                    Text(countText)
-                        .font(.system(size: 19 * scale, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.50))
-                        .lineLimit(1)
-                        .padding(.leading, 8 * scale)
-                }
-            }
-            .padding(.trailing, 90 * scale)
-        }
-        .frame(height: 62 * scale)
-        .background(LinearGradient(colors: [.black.opacity(0), .black.opacity(0.18)],
-                                   startPoint: .top, endPoint: .bottom))
-    }
-
-    private var selectedID: String? {
-        row.items.first(where: \.selected)?.id
-    }
-
-    private func scrollToSelected(_ proxy: ScrollViewProxy) {
-        guard let id = selectedID else { return }
-        DispatchQueue.main.async {
-            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
-        }
-    }
-
-    private func pill(_ item: TVItem, focused: Bool) -> some View {
-        HStack(spacing: 7 * scale) {
-            if let symbol = item.symbol {
-                Image(systemName: symbol).font(.system(size: 15 * scale, weight: .semibold))
-            }
-            Text(item.title)
-                .font(.system(size: 19 * scale, weight: item.selected ? .semibold : .regular))
-                .lineLimit(1)
-            if item.selected {
-                Image(systemName: "checkmark").font(.system(size: 12 * scale, weight: .bold))
-            }
-        }
-        .foregroundStyle(focused ? .black : .white.opacity(item.selected ? 1 : 0.72))
-        .padding(.horizontal, 16 * scale)
-        .padding(.vertical, 8 * scale)
-        .background(Capsule().fill(focused ? Color.white : Color.white.opacity(item.selected ? 0.16 : 0.07)))
-        .overlay(Capsule().stroke(.white.opacity(item.selected && !focused ? 0.22 : 0), lineWidth: 1))
-        .scaleEffect(focused ? 1.05 : 1)
-        .animation(.easeOut(duration: 0.16), value: focused)
-    }
-}
-
-// MARK: - Shelves (Home / Search / Settings / Detail)
+// MARK: - Shelves (Detail Screens)
 
 private struct TVShelves: View {
     @EnvironmentObject var tv: TVMode
     let scale: CGFloat
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -621,7 +741,7 @@ private struct TVShelf: View {
                         TVCard(item: item, focused: focused, width: nil, aspect: 1.5, scale: scale)
                             .id(item.id)
                             .contentShape(Rectangle())
-                            .onHover { if $0 { tv.hover(row: rowIndex, col: c) } }
+                            .onHover { if $0 && !tv.showSourceDropdown && tv.flippedCard == nil { tv.hover(row: rowIndex, col: c) } }
                             .onTapGesture { tv.focusRow = rowIndex; tv.focusCol = c; tv.perform(item.action) }
                     }
                 }
@@ -636,7 +756,7 @@ private struct TVShelf: View {
                                 card(item, focused: focused)
                                     .id(item.id)
                                     .contentShape(Rectangle())
-                                    .onHover { if $0 { tv.hover(row: rowIndex, col: c) } }
+                                    .onHover { if $0 && !tv.showSourceDropdown && tv.flippedCard == nil { tv.hover(row: rowIndex, col: c) } }
                                     .onTapGesture { tv.focusRow = rowIndex; tv.focusCol = c; tv.perform(item.action) }
                             }
                         }
@@ -670,34 +790,13 @@ private struct TVShelf: View {
         case .landscape: TVCard(item: item, focused: focused, width: 440 * scale, aspect: 9 / 16, scale: scale)
         case .poster: TVCard(item: item, focused: focused, width: 230 * scale, aspect: 1.5, scale: scale)
         case .buttons: TVButton(item: item, focused: focused, scale: scale)
-        case .keys:
-            Group {
-                if let s = item.symbol { Image(systemName: s) } else { Text(item.title.uppercased()) }
-            }
-            .font(.system(size: 26 * scale, weight: .medium))
-            .foregroundStyle(focused ? .black : .white.opacity(0.85))
-            .frame(width: (item.symbol == nil ? 46 : 70) * scale, height: 56 * scale)
-            .background(RoundedRectangle(cornerRadius: 10 * scale).fill(focused ? Color.white : Color.white.opacity(0.08)))
-            .scaleEffect(focused ? 1.18 : 1)
-        case .setting:
-            let interactive = item.action != .none
-            HStack {
-                Text(item.title).font(.system(size: 26 * scale, weight: interactive ? .medium : .regular))
-                Spacer()
-                if let v = item.subtitle, !v.isEmpty { Text(v).font(.system(size: 24 * scale)).opacity(0.75) }
-            }
-            .foregroundStyle(interactive ? (focused ? .black : .white) : .white.opacity(0.65))
-            .padding(.horizontal, 30 * scale).frame(width: 1100 * scale, height: 66 * scale)
-            .background(RoundedRectangle(cornerRadius: 14 * scale).fill(interactive ? (focused ? Color.white : Color.white.opacity(0.08)) : Color.white.opacity(0.04)))
-            .overlay(RoundedRectangle(cornerRadius: 14 * scale).stroke(!interactive && focused ? Color.white.opacity(0.4) : .clear, lineWidth: 2))
-            .scaleEffect(interactive && focused ? 1.02 : 1)
         case .pills:
             Text(item.title).font(.system(size: 24 * scale, weight: item.selected ? .semibold : .regular))
                 .foregroundStyle(focused ? .black : .white.opacity(item.selected ? 1 : 0.65))
                 .padding(.horizontal, 24 * scale).padding(.vertical, 10 * scale)
                 .background(Capsule().fill(focused ? Color.white : (item.selected ? Color.white.opacity(0.18) : .clear)))
                 .scaleEffect(focused ? 1.08 : 1)
-        case .grid, .coverflow:
+        case .hero, .keys, .setting, .grid, .coverflow:
             EmptyView()
         }
     }
@@ -735,8 +834,21 @@ private struct TVCard: View {
                 .scaleEffect(focused ? 1.08 : 1, anchor: .center)
                 .zIndex(focused ? 1 : 0)
             VStack(alignment: .leading, spacing: 3 * scale) {
-                Text(item.title).font(.system(size: 20 * scale, weight: .semibold)).lineLimit(1)
-                if let s = item.subtitle, !s.isEmpty { Text(s).font(.system(size: 17 * scale)).foregroundStyle(.white.opacity(0.6)).lineLimit(1) }
+                Text(item.title)
+                    .font(.system(size: 20 * scale, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 28 * scale, maxHeight: 28 * scale, alignment: .leading)
+                Group {
+                    if let secondary = item.distinctOriginalTitle ?? (item.subtitle?.isEmpty == false ? item.subtitle : nil) {
+                        Text(secondary)
+                            .font(.system(size: 16 * scale))
+                            .foregroundStyle(.white.opacity(0.58))
+                            .lineLimit(1)
+                    } else {
+                        Color.clear
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 22 * scale, maxHeight: 22 * scale, alignment: .leading)
             }
             .foregroundStyle(.white)
             .opacity(focused ? 1 : 0.75)
@@ -747,8 +859,9 @@ private struct TVCard: View {
     }
 
     @ViewBuilder private var artwork: some View {
-        let img = ArtworkImage(source: item.image ?? .remote(nil), placeholderSymbol: aspect > 1 ? "film" : "play.rectangle")
-            .blur(radius: item.blur ? 24 : 0)
+        let img = ArtworkImage(source: item.image ?? .remote(nil),
+                               placeholderSymbol: aspect > 1 ? "film" : "play.rectangle",
+                               blur: item.blur)
         if let width {
             img.frame(width: width, height: width * aspect)
         } else {
@@ -761,6 +874,7 @@ private struct TVButton: View {
     let item: TVItem
     let focused: Bool
     let scale: CGFloat
+
     var body: some View {
         HStack(spacing: 10 * scale) {
             if let s = item.symbol { Image(systemName: s).font(.system(size: 22 * scale, weight: .semibold)) }
@@ -776,31 +890,11 @@ private struct TVButton: View {
     }
 }
 
-/// Big query line of the search screen, with a hint about typing and voice.
-private struct TVSearchField: View {
-    @EnvironmentObject var tv: TVMode
-    @ObservedObject private var voice = VoiceDictation.shared
-    let scale: CGFloat
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12 * scale) {
-            HStack(spacing: 16 * scale) {
-                Image(systemName: "magnifyingglass").font(.system(size: 44 * scale, weight: .semibold)).opacity(0.7)
-                Text(tv.query.isEmpty ? "电影、剧集名称" : tv.query)
-                    .font(.system(size: 56 * scale, weight: .bold))
-                    .foregroundStyle(.white.opacity(tv.query.isEmpty ? 0.35 : 1))
-                    .lineLimit(1)
-                if !tv.query.isEmpty { Rectangle().fill(Theme.accent).frame(width: 4 * scale, height: 56 * scale) }
-            }
-            Text("按遥控器语音键说出片名，或用键盘直接输入。中文请用语音。")
-                .font(.system(size: 20 * scale)).foregroundStyle(.white.opacity(0.6))
-        }
-    }
-}
-
 /// "正在聆听…" capsule while dictating (or the reason it cannot).
 private struct TVVoiceOverlay: View {
     @ObservedObject private var voice = VoiceDictation.shared
     let scale: CGFloat
+
     var body: some View {
         VStack {
             Spacer()

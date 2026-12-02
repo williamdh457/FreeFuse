@@ -33,6 +33,13 @@ public struct PlaybackStats: Sendable, Codable {
     public var networkBytes: Int64 = 0
     public var networkThroughput: Double = 0
     public var cacheAhead: Int64 = 0
+    public var httpRequests = 0
+    public var httpReconnects = 0
+    public var httpRateLimits = 0
+    public var cacheMemoryBytes: Int64 = 0
+    public var cacheDiskBytes: Int64 = 0
+    public var cacheDiskHits: Int64 = 0
+    public var cacheReFetches: Int64 = 0
     public var hdr = "SDR"
     public var renderPath = "Metal"
     public var videoRouteReason = ""
@@ -55,8 +62,16 @@ public final class PlayerEngine: @unchecked Sendable {
         defer { stateLock.unlock() }
         return _discMenu
     }
-    public private(set) var info: MediaInfo?
-    public private(set) var systemVideo: SystemVideoRenderer?
+    private var _info: MediaInfo?
+    public private(set) var info: MediaInfo? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _info }
+        set { stateLock.lock(); _info = newValue; stateLock.unlock() }
+    }
+    private var _systemVideo: SystemVideoRenderer?
+    public var systemVideo: SystemVideoRenderer? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _systemVideo }
+        set { stateLock.lock(); _systemVideo = newValue; stateLock.unlock() }
+    }
     public private(set) var videoDecoder: VideoDecoder? {
         didSet { videoDecoder?.setClosedCaptions(captionSelection) }
     }
@@ -81,8 +96,20 @@ public final class PlayerEngine: @unchecked Sendable {
     private var lastCaptionFlashVisible = true
     /// Shared render settings (tone mapping, HDR, Dolby Vision) applied by every presentation surface.
     public var renderSettings = RenderSettings()
-    public private(set) var subtitleSource: SubtitleSource?
-    public private(set) var secondarySubtitleSource: SubtitleSource?
+    private var _subtitleSource: SubtitleSource?
+    public var subtitleSource: SubtitleSource? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _subtitleSource }
+        set { stateLock.lock(); _subtitleSource = newValue; stateLock.unlock() }
+    }
+    private var _secondarySubtitleSource: SubtitleSource?
+    public var secondarySubtitleSource: SubtitleSource? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _secondarySubtitleSource }
+        set { stateLock.lock(); _secondarySubtitleSource = newValue; stateLock.unlock() }
+    }
+    private var subtitleSelectionGeneration: UInt64 = 0
+    private var secondarySubtitleSelectionGeneration: UInt64 = 0
+    private var targetSubtitleSource: SubtitleSource?
+    private var targetSecondarySubtitleSource: SubtitleSource?
     public private(set) var danmakuPath: String?
     public var danmakuSettings = DanmakuSettings()
     private var danmakuItems: [DanmakuItem] = []
@@ -97,7 +124,11 @@ public final class PlayerEngine: @unchecked Sendable {
     public private(set) var spatialAudioMode: SpatialAudioMode = .automatic
     private var hdmiTrueHDEnabled = false
     private var audioVolume: Float = 1
-    private var audioMuted = false
+    private var _audioMuted = false
+    private var audioMuted: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _audioMuted }
+        set { stateLock.lock(); _audioMuted = newValue; stateLock.unlock() }
+    }
     private var storedAudioPCMTap: (@Sendable (AudioFrame) -> Void)?
     public var preserveAudioPitch = true
     public private(set) var audioOutputMode: AudioOutputMode = .automatic
@@ -159,8 +190,17 @@ public final class PlayerEngine: @unchecked Sendable {
         stateLock.unlock()
     }
     private var lastOpenRequest: OpenRequest?
-    private var wantsPlay = true
+    private var openGeneration: UInt64 = 0
+    private var activeOpenCancellation: CancellationToken?
+    private var _wantsPlay = true
+    private var wantsPlay: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _wantsPlay }
+        set { stateLock.lock(); _wantsPlay = newValue; stateLock.unlock() }
+    }
     private var seekGeneration = 0
+    public var localPrerollTimeout: TimeInterval = 10
+    public var networkPrerollStallTimeout: TimeInterval = 35
+    public var networkPrerollHardTimeout: TimeInterval = 90
     private var lastDiscProgramGeneration: UInt64 = 0
     private struct PendingDiscTrackSelection {
         var generation: UInt64
@@ -169,6 +209,9 @@ public final class PlayerEngine: @unchecked Sendable {
     }
     private var pendingDiscTrackSelection: PendingDiscTrackSelection?
     private var bufferReloads = 0
+    private var recentRebufferTimestamps: [Date] = []
+    private var lastPrerollCompletedAt: Date?
+    private var lastRebufferAt: Date?
     private var decoderPreference: DecoderPreference = .automatic
     private var fallbackReason: String?
     private var audioRecoveryWork: DispatchWorkItem?
@@ -230,7 +273,7 @@ public final class PlayerEngine: @unchecked Sendable {
     }
     public var isPlaying: Bool { state == .playing }
     /// User intent survives preroll, buffering and output reconfiguration.
-    public var playbackRequested: Bool { serialized { wantsPlay } }
+    public var playbackRequested: Bool { wantsPlay }
 
     // MARK: open / close
 
@@ -250,39 +293,115 @@ public final class PlayerEngine: @unchecked Sendable {
         public init(url: String) { self.url = url }
     }
 
-    public func open(_ req: OpenRequest) throws { try serialized { try _open(req) } }
-
-    private func _open(_ req: OpenRequest) throws {
-        close()
-        advanceRenderEpoch()
-        lastOpenRequest = req
-        decoderPreference = req.hardwareDecoding ? req.decoderPreference : .software; fallbackReason = nil
-        compressedAudioRejected = false
-        hdmiTrueHDRejected = false
-        audioRecoveryWindow = (ProcessInfo.processInfo.systemUptime, 0)
-        renderPreference = req.renderPreference
-        videoOutputCapabilities = req.videoOutput.systemLayerAvailable ? req.videoOutput : (hostVideoOutput ?? req.videoOutput)
-        requiresComposition = req.requiresVideoComposition
-        audioCapabilities = .current(deviceUID: audioOutputDeviceUID); audioRouteReason = ""; videoRouteReason = ""
-        checkAndApplyAudioDeviceFallbackLocked()
-        setState(.opening)
-        do {
-            let d: Demuxer
-            if req.options.discInteractiveMenus {
-                do {
-                    d = try Demuxer(url: req.url, options: req.options)
-                } catch let menuError {
-                    req.options.source?.cancel()
-                    var fallbackOpts = req.options
-                    fallbackOpts.discInteractiveMenus = false
-                    fallbackOpts.source = nil
-                    fallbackOpts.formatHint = nil
-                    fallbackReason = "disc-menu-open-fallback: \(menuError)"
-                    d = try Demuxer(url: req.url, options: fallbackOpts)
-                }
-            } else {
-                d = try Demuxer(url: req.url, options: req.options)
+    public func open(_ req: OpenRequest) throws {
+        let openCancellation = CancellationToken()
+        let externalCancellation = req.options.cancellationToken
+        let externalSource = req.options.source
+        externalCancellation?.onCancel {
+            openCancellation.cancel()
+        }
+        if let externalSource {
+            openCancellation.onCancel {
+                externalSource.cancel()
             }
+        }
+
+        let gen: UInt64 = serialized {
+            _close()
+            openGeneration &+= 1
+            let currentGen = openGeneration
+            activeOpenCancellation = openCancellation
+            advanceRenderEpoch()
+            lastOpenRequest = req
+            decoderPreference = req.hardwareDecoding ? req.decoderPreference : .software
+            fallbackReason = nil
+            compressedAudioRejected = false
+            hdmiTrueHDRejected = false
+            audioRecoveryWindow = (ProcessInfo.processInfo.systemUptime, 0)
+            renderPreference = req.renderPreference
+            videoOutputCapabilities = req.videoOutput.systemLayerAvailable ? req.videoOutput : (hostVideoOutput ?? req.videoOutput)
+            requiresComposition = req.requiresVideoComposition
+            audioCapabilities = .current(deviceUID: audioOutputDeviceUID)
+            audioRouteReason = ""
+            videoRouteReason = ""
+            checkAndApplyAudioDeviceFallbackLocked()
+            wantsPlay = req.autoplay
+            setState(.opening)
+            return currentGen
+        }
+
+        // Build Demuxer outside the serial control queue so slow network probing / avformat_find_stream_info
+        // never blocks main-thread controls, state queries, or close().
+        var demuxerOptions = req.options
+        demuxerOptions.cancellationToken = openCancellation
+
+        let openedDemuxer: Demuxer?
+        let openError: Error?
+        var menuFallbackReason: String?
+        if openCancellation.isCancelled {
+            openedDemuxer = nil
+            openError = FFError(code: ff_averror(ECANCELED), context: "open cancelled")
+        } else {
+            do {
+                let d: Demuxer
+                if demuxerOptions.discInteractiveMenus {
+                    do {
+                        d = try Demuxer(url: req.url, options: demuxerOptions)
+                    } catch let menuError {
+                        if openCancellation.isCancelled {
+                            throw FFError(code: ff_averror(ECANCELED), context: "open cancelled")
+                        }
+                        demuxerOptions.source?.cancel()
+                        var fallbackOpts = demuxerOptions
+                        fallbackOpts.discInteractiveMenus = false
+                        fallbackOpts.source = nil
+                        fallbackOpts.formatHint = nil
+                        menuFallbackReason = "disc-menu-open-fallback: \(menuError)"
+                        d = try Demuxer(url: req.url, options: fallbackOpts)
+                    }
+                } else {
+                    d = try Demuxer(url: req.url, options: demuxerOptions)
+                }
+                openedDemuxer = d
+                openError = nil
+            } catch {
+                openedDemuxer = nil
+                openError = error
+            }
+        }
+
+        var staleDemuxerToStop: Demuxer?
+        do {
+            try serialized {
+                guard openGeneration == gen && !openCancellation.isCancelled else {
+                    staleDemuxerToStop = openedDemuxer
+                    throw FFError(code: ff_averror(ECANCELED), context: "open cancelled")
+                }
+                activeOpenCancellation = nil
+                if let openError {
+                    releaseFailedHDMIOutput()
+                    setState(.failed("\(openError)"))
+                    throw openError
+                }
+                guard let d = openedDemuxer else {
+                    let err = FFError(code: -1, context: "demuxer unavailable after open")
+                    releaseFailedHDMIOutput()
+                    setState(.failed("\(err)"))
+                    throw err
+                }
+                if let menuFallbackReason {
+                    fallbackReason = menuFallbackReason
+                }
+                try finishOpenLocked(req, demuxer: d)
+            }
+        } catch {
+            staleDemuxerToStop?.stop()
+            throw error
+        }
+    }
+
+    private func finishOpenLocked(_ req: OpenRequest, demuxer d: Demuxer) throws {
+        do {
             demuxer = d; info = d.info
             d.captionPrerollEnabled = (captionSelection != .off)
             d.onSeekCaptionPreroll = { [weak self] items, serial in
@@ -299,7 +418,6 @@ public final class PlayerEngine: @unchecked Sendable {
                 }
             }
             if let menu = menu as? (any DiscMenuController & ByteSource), menu.hasPendingProgramSwitch {
-                wantsPlay = req.autoplay
                 rebuildForDiscProgramSwitch(menu: menu)
                 return
             }
@@ -311,9 +429,9 @@ public final class PlayerEngine: @unchecked Sendable {
             if v >= 0, !(d.info.streams[Int(v)].isAttachedPic) {
                 tracks.video = Int(v)
                 let st = d.info.streams[Int(v)]
-                let route = PlaybackPolicy.video(preference: req.renderPreference, codec: st.codec, color: st.color,
+                let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
                     output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                    needsComposition: req.subtitle != nil || secondarySubtitleSource != nil || danmakuPath != nil || menu != nil || req.requiresVideoComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+                    needsComposition: menu != nil || requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
                     interlaced: st.isInterlaced,
                     rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
                 videoRouteReason = route.reason
@@ -341,9 +459,8 @@ public final class PlayerEngine: @unchecked Sendable {
                 secondarySubtitles.storageSize = sz
                 danmakuOverlay.storageSize = CGSize(width: 1920, height: 1080)
             }
-            if let s = req.subtitle { try? attachSubtitle(s, refresh: false) }
+            if let s = req.subtitle { _selectSubtitle(s) }
             clock.setTime(req.startTime, running: false)
-            wantsPlay = req.autoplay
             videoDecoder?.start(); systemVideo?.start()
             audioDecoder?.start(); passthrough?.start()
             if req.startTime > 0 {
@@ -358,6 +475,16 @@ public final class PlayerEngine: @unchecked Sendable {
             prerollThenStart(at: req.startTime, generation: seekGeneration, minVideoSerial: initialSerial, minAudioSerial: initialSerial)
         } catch {
             releaseFailedHDMIOutput()
+            audioOutput?.detach()
+            systemVideo?.stop(); systemVideo = nil
+            videoDecoder?.stop(); videoDecoder = nil
+            audioDecoder?.stop(); audioDecoder = nil
+            passthrough?.stop(); passthrough = nil
+            presenter.attach(nil)
+            d.stop()
+            demuxer = nil; info = nil
+            stateLock.lock(); _discMenu?.onProgramChange = nil; _discMenu = nil; stateLock.unlock()
+            tracks = PlayerTracks()
             setState(.failed("\(error)"))
             throw error
         }
@@ -455,15 +582,23 @@ public final class PlayerEngine: @unchecked Sendable {
     public func close() { serialized { _close() } }
 
     private func _close() {
+        openGeneration &+= 1
+        let pendingOpen = activeOpenCancellation
+        activeOpenCancellation = nil
+        pendingOpen?.cancel()
         endPlaybackActivity()
         audioRecoveryEpoch += 1; audioRecoveryWork?.cancel(); audioRecoveryWork = nil; audioNeedsReconfiguration = false
         seekGeneration += 1
         lastDiscProgramGeneration = 0
         pendingDiscTrackSelection = nil
         isSeeking = false; bufferReloads = 0
+        recentRebufferTimestamps.removeAll(); lastPrerollCompletedAt = nil; lastRebufferAt = nil
         audioDemuxer?.stop(); audioDemuxer = nil; externalAudioURL = nil
         subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil
         secondarySubtitles.track?.close(); secondarySubtitles.track = nil; secondarySubtitleSource = nil
+        targetSubtitleSource = nil; targetSecondarySubtitleSource = nil
+        subtitleSelectionGeneration &+= 1
+        secondarySubtitleSelectionGeneration &+= 1
         danmakuOverlay.track?.close(); danmakuOverlay.track = nil; danmakuPath = nil; danmakuItems = []
         audioOutput?.detach()
         systemVideo?.stop(); systemVideo = nil
@@ -555,14 +690,47 @@ public final class PlayerEngine: @unchecked Sendable {
     }
 
     /// Captures the currently presented video frame (with optional subtitle/danmaku overlays) as a CGImage.
+    /// Uses isolated overlay clones so offscreen snapshot rendering never races with live display-link drawing,
+    /// and decodes a single frame on demand when `AVSampleBufferDisplayLayer` system output is active.
     public func captureCurrentFrame(includeSubtitles: Bool, display: DisplayCapabilities = .init(headroom: 1, edrAllowed: false)) throws -> CGImage {
-        let (frame, time, settings, primary, secondary, danmaku) = serialized {
-            (presenter.current, currentTime, renderSettings,
-             includeSubtitles ? subtitles : nil,
-             includeSubtitles ? secondarySubtitles : nil,
-             includeSubtitles ? danmakuOverlay : nil)
+        let (presentedFrame, time, settings, openReq, videoStreamIdx, primary, secondary, captions, danmaku) = serialized {
+            let primaryClone = includeSubtitles ? subtitles.makeSnapshotClone() : nil
+            let secondaryClone = includeSubtitles ? secondarySubtitles.makeSnapshotClone() : nil
+            let captionsClone = (includeSubtitles && captionSelection != .off) ? closedCaptions.makeSnapshotClone() : nil
+            let danmakuClone = includeSubtitles ? danmakuOverlay.makeSnapshotClone() : nil
+            if includeSubtitles {
+                let mapOverlay: (SubtitleOverlay) -> SubtitleOverlay? = { original in
+                    if original === self.subtitles { return primaryClone }
+                    if original === self.secondarySubtitles { return secondaryClone }
+                    if original === self.closedCaptions { return captionsClone }
+                    if original === self.danmakuOverlay { return danmakuClone }
+                    return nil
+                }
+                if let s = secondaryClone {
+                    s.stackAbove = secondarySubtitles.stackAbove.flatMap(mapOverlay)
+                    s.stackAboveAny = secondarySubtitles.stackAboveAny.compactMap(mapOverlay)
+                    s.avoidDrawingOver = secondarySubtitles.avoidDrawingOver.compactMap(mapOverlay)
+                }
+                if let c = captionsClone {
+                    c.stackAbove = closedCaptions.stackAbove.flatMap(mapOverlay)
+                    c.stackAboveAny = closedCaptions.stackAboveAny.compactMap(mapOverlay)
+                    c.avoidDrawingOver = closedCaptions.avoidDrawingOver.compactMap(mapOverlay)
+                }
+                if let d = danmakuClone {
+                    d.stackAbove = danmakuOverlay.stackAbove.flatMap(mapOverlay)
+                    d.stackAboveAny = danmakuOverlay.stackAboveAny.compactMap(mapOverlay)
+                    d.avoidDrawingOver = danmakuOverlay.avoidDrawingOver.compactMap(mapOverlay)
+                }
+            }
+            return (presenter.current, currentTime, renderSettings, lastOpenRequest, tracks.video,
+                    primaryClone, secondaryClone, captionsClone, danmakuClone)
         }
-        guard let frame else {
+        let frame: VideoFrame
+        if let presentedFrame {
+            frame = presentedFrame
+        } else if let openReq {
+            frame = try Self.decodeSingleSnapshotFrame(request: openReq, videoStreamIndex: videoStreamIdx, at: time)
+        } else {
             throw FFError(code: -1, context: "no decoded video frame available for snapshot")
         }
         let offscreen = OffscreenRenderer()
@@ -576,53 +744,207 @@ public final class PlayerEngine: @unchecked Sendable {
             if let secondary, secondary.visible, secondary.track != nil {
                 secondary.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: rect, time: time)
             }
+            if let captions, captions.visible, captions.track != nil {
+                captions.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: rect, time: time)
+            }
             if let danmaku, danmaku.visible, danmaku.track != nil {
                 danmaku.encodeOverlay(encoder: enc, target: cfg, viewport: size, videoRect: rect, time: time)
             }
         }
     }
 
+    private static func decodeSingleSnapshotFrame(request: OpenRequest, videoStreamIndex: Int?, at time: Double) throws -> VideoFrame {
+        var opts = request.options
+        opts.cacheMB = min(opts.cacheMB, 8)
+        opts.discInteractiveMenus = false
+        opts.streamingCache = nil
+        opts.cancellationToken = nil
+        if opts.source != nil {
+            let isLocalURL: Bool = {
+                if request.url.hasPrefix("/") { return true }
+                if let parsed = URL(string: request.url), parsed.isFileURL { return true }
+                return false
+            }()
+            if isLocalURL {
+                opts.source = nil
+                opts.formatHint = nil
+            } else {
+                throw FFError(code: ff_averror(ENOTSUP), context: "snapshot fallback cannot reopen non-local custom byte source")
+            }
+        }
+        let d = try Demuxer(url: request.url, options: opts)
+        guard let fmt = d.ctx else { throw FFError(code: -1, context: "snapshot demuxer missing context") }
+        let idx: Int
+        if let v = videoStreamIndex, d.info.streams.indices.contains(v), d.info.streams[v].type == .video {
+            idx = v
+        } else {
+            let best = Int(av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0))
+            guard best >= 0 else { throw FFError(code: -1, context: "no video stream for snapshot") }
+            idx = best
+        }
+        let st = d.stream(idx).pointee
+        guard let par = st.codecpar, let codec = avcodec_find_decoder(par.pointee.codec_id) else {
+            throw FFError(code: -1, context: "no decoder for snapshot")
+        }
+        var c = avcodec_alloc_context3(codec)
+        guard let ctx = c else { throw FFError(code: ff_averror(ENOMEM), context: "snapshot codec alloc") }
+        defer { avcodec_free_context(&c) }
+        try check(avcodec_parameters_to_context(ctx, par), "snapshot params")
+        ctx.pointee.pkt_timebase = st.time_base
+        ctx.pointee.thread_count = 2
+        try check(avcodec_open2(ctx, codec, nil), "snapshot codec open")
+
+        let start = fmt.pointee.start_time == AV_NOPTS ? 0 : Double(fmt.pointee.start_time) / Double(AV_TIME_BASE)
+        let seekTarget = Int64(max(0, time) * Double(AV_TIME_BASE)) + (fmt.pointee.start_time == AV_NOPTS ? 0 : fmt.pointee.start_time)
+        _ = av_seek_frame(fmt, -1, seekTarget, AVSEEK_FLAG_BACKWARD)
+        avcodec_flush_buffers(ctx)
+
+        let pkt = av_packet_alloc()!
+        defer { var p: UnsafeMutablePointer<AVPacket>? = pkt; av_packet_free(&p) }
+        let rawFrame = Frame()
+        var bestFrame: Frame?
+        var bestPTS: Double = time
+        let stInfo = d.info.streams[idx]
+        var decoded = 0
+        var packetsRead = 0
+        var reachedTarget = false
+        while decoded < 600, packetsRead < 16_000, av_read_frame(fmt, pkt) >= 0 {
+            packetsRead += 1
+            defer { av_packet_unref(pkt) }
+            guard Int(pkt.pointee.stream_index) == idx else { continue }
+            if avcodec_send_packet(ctx, pkt) < 0 { continue }
+            while avcodec_receive_frame(ctx, rawFrame.ptr) == 0 {
+                decoded += 1
+                let ptsRaw = rawFrame.ptr.pointee.best_effort_timestamp
+                let pts = (ptsRaw != AV_NOPTS ? Double(ptsRaw) * st.time_base.double - start : time)
+                bestFrame = rawFrame.clone()
+                bestPTS = pts
+                if pts >= time - 0.04 {
+                    reachedTarget = true
+                    break
+                }
+            }
+            if reachedTarget { break }
+        }
+        if !reachedTarget, avcodec_send_packet(ctx, nil) >= 0 {
+            while decoded < 600, avcodec_receive_frame(ctx, rawFrame.ptr) == 0 {
+                decoded += 1
+                let ptsRaw = rawFrame.ptr.pointee.best_effort_timestamp
+                let pts = (ptsRaw != AV_NOPTS ? Double(ptsRaw) * st.time_base.double - start : time)
+                bestFrame = rawFrame.clone()
+                bestPTS = pts
+                if pts >= time - 0.04 { break }
+            }
+        }
+        guard let chosen = bestFrame else {
+            throw FFError(code: -1, context: "no decoded video frame available for snapshot")
+        }
+        let duration = stInfo.frameRate > 0 ? 1.0 / stInfo.frameRate : (1.0 / 24.0)
+        return VideoFrame(frame: chosen, pts: bestPTS, duration: duration, serial: 0,
+                          streamColor: stInfo.color, rotation: stInfo.clockwiseRotation,
+                          streamStereo3D: stInfo.stereo3D,
+                          streamStereo3DPacking: stInfo.stereo3DPacking)
+    }
+
+    private func isRemoteNetworkSource(demuxer: Demuxer?) -> Bool {
+        guard let d = demuxer else { return false }
+        if let input = d.input {
+            if input.source is HTTPSource { return true }
+            if input.source is BluraySource || input.source is DVDSource || input.source is DiscImageSource {
+                return false
+            }
+            return true
+        }
+        if d.url.contains("://"), URL(string: d.url)?.isFileURL == false {
+            return true
+        }
+        return false
+    }
+
+    private func permanentInputFailure(for d: Demuxer) -> Error? {
+        guard let err = d.input?.lastError else { return nil }
+        if err as? HTTPSourceError == .resourceChanged { return nil }
+        return err
+    }
+
     /// Waits (off the caller's thread) until the first frame after a seek/open is decoded, then starts the clock.
     private func prerollThenStart(at t: Double, generation gen: Int, minVideoSerial: Int = 0, minAudioSerial: Int = 0) {
-        let deadline = Date().addingTimeInterval(10)
+        let startedAt = Date()
+        let isRemote = isRemoteNetworkSource(demuxer: demuxer)
+        let localTimeout = max(0.1, localPrerollTimeout)
+        let remoteStallTimeout = max(0.1, networkPrerollStallTimeout)
+        let remoteHardTimeout = max(remoteStallTimeout, networkPrerollHardTimeout)
+        var lastProgressAt = startedAt
+        var lastBytesFetched = demuxer?.input?.bytesFetched ?? 0
+        var lastDemuxBytes = demuxer?.bytesRead ?? 0
+        var lastVideoCount = 0
+        var lastAudioCount = 0
+        var lastHasValidFrame = false
         var firstVideoAt: Date?
         let fps = tracks.video.flatMap { info?.streams[safe: $0]?.frameRate } ?? 24.0
         let queueCap = videoDecoder?.output.capacity ?? 12
         let videoTarget = min(VideoDecoder.prerollTargetFrames(forFPS: fps), max(3, queueCap - 2))
         func poll() {
-            guard gen == seekGeneration else { return }
+            guard gen == seekGeneration, let d = demuxer else { return }
             if let failure = audioOutput?.failure { handleAudioOutputFailure(failure); return }
             if let failure = systemVideo?.failure { if !fallbackFromSystemVideo(failure) { fail(failure) }; return }
-            if let failure = demuxer?.failure ?? audioDecoder?.failure { fail(failure); return }
+            if let failure = d.failure ?? permanentInputFailure(for: d) ?? audioDecoder?.failure { fail(failure); return }
             if let failure = videoDecoder?.failure {
                 if !fallbackToSoftware(failure) { fail(failure) }; return
             }
+            let now = Date()
             let videoQueue = videoDecoder?.output.preroll(minimumSerial: minVideoSerial)
             let frame = videoQueue?.frame
             let hasValidFrame = frame != nil
-            if hasValidFrame && firstVideoAt == nil { firstVideoAt = Date() }
+            if hasValidFrame && firstVideoAt == nil { firstVideoAt = now }
             let videoReady = systemVideo.map { $0.readyForPreroll(minimumSerial: minVideoSerial, time: t) } ?? (
                 videoDecoder == nil
                 || videoQueue?.eof == true
                 || (hasValidFrame && ((videoQueue?.count ?? 0) >= videoTarget
-                    || (demuxer?.reachedEOF == true && (firstVideoAt.map { Date().timeIntervalSince($0) >= 0.05 } ?? false))
-                    || (firstVideoAt.map { Date().timeIntervalSince($0) >= 0.35 } ?? false)))
+                    || (d.reachedEOF && (firstVideoAt.map { now.timeIntervalSince($0) >= 0.05 } ?? false))
+                    || (firstVideoAt.map { now.timeIntervalSince($0) >= 0.35 } ?? false)))
             )
             let pcmQueue = audioDecoder?.output.preroll(minimumSerial: minAudioSerial)
             let compressedQueue = passthrough?.output.preroll(minimumSerial: minAudioSerial)
+            let audioCount = pcmQueue?.count ?? compressedQueue?.count ?? 0
             let audioReady = (audioDecoder == nil && passthrough == nil)
                 || audioOutput?.readyForPreroll(minimumSerial: minAudioSerial, time: t) == true
-                || (pcmQueue?.count ?? compressedQueue?.count ?? 0) >= 3
+                || audioCount >= 3
                 || pcmQueue?.eof == true || compressedQueue?.eof == true
             if videoReady && audioReady {
                 let start = frame.map { abs($0.pts - t) < 0.5 ? max(t, $0.pts) : $0.pts } ?? t
                 _ = presenter.frame(for: start, force: true)
                 clock.setTime(start, running: wantsPlay)
+                lastPrerollCompletedAt = Date()
                 isSeeking = false; setState(wantsPlay ? .playing : .paused)
-            } else if Date() >= deadline {
+                return
+            }
+            if isRemote {
+                let curBytesFetched = d.input?.bytesFetched ?? 0
+                let curDemuxBytes = d.bytesRead
+                let curVideoCount = videoQueue?.count ?? 0
+                if curBytesFetched > lastBytesFetched
+                    || curDemuxBytes > lastDemuxBytes
+                    || curVideoCount > lastVideoCount
+                    || audioCount > lastAudioCount
+                    || (hasValidFrame && !lastHasValidFrame) {
+                    lastBytesFetched = curBytesFetched
+                    lastDemuxBytes = curDemuxBytes
+                    lastVideoCount = curVideoCount
+                    lastAudioCount = audioCount
+                    lastHasValidFrame = hasValidFrame
+                    lastProgressAt = now
+                }
+            }
+            let elapsed = now.timeIntervalSince(startedAt)
+            let timedOut: Bool = isRemote
+                ? (now.timeIntervalSince(lastProgressAt) >= remoteStallTimeout || elapsed >= remoteHardTimeout)
+                : (elapsed >= localTimeout)
+            if timedOut {
                 fail(FFError(code: -1, context: "preroll timed out"))
             } else {
-                control.asyncAfter(deadline: .now() + 0.005) { [weak self] in
+                let interval: TimeInterval = (isRemote && elapsed >= 1.0) ? 0.02 : 0.005
+                control.asyncAfter(deadline: .now() + interval) { [weak self] in
                     guard self != nil else { return }; poll()
                 }
             }
@@ -682,22 +1004,75 @@ public final class PlayerEngine: @unchecked Sendable {
     private var dropWindow: (start: Date, drops: Int) = (Date(), 0)
     private var skipUntil: Date?
 
+    /// Adaptive rebuffer hysteresis (Infuse-style): scales resume buffer target up when repeated
+    /// stalls occur within a short window, bounded safely below the demuxer queue ceiling.
+    public static func adaptiveResumeSeconds(base: Double, recentRebuffers: Int, maxDemuxBufferSeconds: Double) -> Double {
+        let clampedBase = max(0.25, base)
+        let cap = max(clampedBase, maxDemuxBufferSeconds * 0.65)
+        let factor: Double
+        switch recentRebuffers {
+        case ...1: factor = 1.0
+        case 2: factor = 1.8
+        default: factor = 2.8
+        }
+        return min(cap, clampedBase * factor)
+    }
+
+    public var currentBufferResumeSeconds: Double {
+        serialized {
+            let maxBuf = demuxer?.maxBufferSeconds ?? 12.0
+            let now = Date()
+            let activeRecent = recentRebufferTimestamps.filter { now.timeIntervalSince($0) <= 90 }
+            return Self.adaptiveResumeSeconds(base: bufferResumeSeconds, recentRebuffers: activeRecent.count, maxDemuxBufferSeconds: maxBuf)
+        }
+    }
+
     /// Network underrun handling: pause the clock while queues refill (Infuse shows 缓冲中).
     private func checkBuffering() {
         guard let d = demuxer else { return }
+        let now = Date()
+        let isRemote = isRemoteNetworkSource(demuxer: d)
         if state == .playing && !d.reachedEOF {
+            // Brief grace window right after preroll handoff avoids false-positive rebuffer ticks.
+            if let handedOff = lastPrerollCompletedAt, now.timeIntervalSince(handedOff) < 0.25 {
+                return
+            }
+            if let lastStall = lastRebufferAt, now.timeIntervalSince(lastStall) >= 90, !recentRebufferTimestamps.isEmpty {
+                recentRebufferTimestamps.removeAll(keepingCapacity: true)
+            }
+            let demuxBuffered = d.bufferedSeconds
             let videoStarved = systemVideo.map { $0.bufferedAhead < 0.05 && !$0.reachedEOF }
-                ?? (videoDecoder.map { $0.output.count == 0 && d.bufferedSeconds < 0.1 } ?? false)
+                ?? (videoDecoder.map { $0.output.count == 0 && demuxBuffered < 0.1 } ?? false)
             let audioStarved = audioOutput.map { $0.bufferedAhead < 0.05 && !(audioOutput?.reachedEOF ?? false) } ?? false
                 && (audioDecoder?.output.count ?? passthrough?.output.count ?? 0) == 0
+                && (!isRemote || demuxBuffered < 0.1)
             if videoStarved || audioStarved {
-                clock.pause(); bufferReloads += 1; setState(.buffering)
+                clock.pause()
+                bufferReloads += 1
+                lastRebufferAt = now
+                recentRebufferTimestamps.append(now)
+                recentRebufferTimestamps.removeAll { now.timeIntervalSince($0) > 90 }
+                setState(.buffering)
             }
         } else if state == .buffering && wantsPlay && !isSeeking {
-            if d.bufferedSeconds >= bufferResumeSeconds || d.reachedEOF { clock.resume(); setState(.playing) }
+            let activeRecent = recentRebufferTimestamps.filter { now.timeIntervalSince($0) <= 90 }
+            let target = isRemote
+                ? Self.adaptiveResumeSeconds(
+                    base: bufferResumeSeconds,
+                    recentRebuffers: activeRecent.count,
+                    maxDemuxBufferSeconds: d.maxBufferSeconds
+                )
+                : min(bufferResumeSeconds, 0.5)
+            let resumeBuffered = isRemote ? d.minAVBufferedSeconds : d.bufferedSeconds
+            let demuxReady = resumeBuffered >= target || d.reachedEOF
+            let videoOutputReady = systemVideo != nil || videoDecoder == nil || (videoDecoder?.output.count ?? 0) > 0 || d.reachedEOF
+            if demuxReady && videoOutputReady {
+                clock.resume()
+                setState(.playing)
+            }
         }
     }
-    public var bufferResumeSeconds: Double = 2
+    public var bufferResumeSeconds: Double = 2.5
     private var isSeeking = false
 
     public func tick() { serialized { _tick() } }
@@ -907,11 +1282,11 @@ public final class PlayerEngine: @unchecked Sendable {
             }
             if generation < menu.programGeneration { return }
             guard let rawIndex, rawIndex != 0xfff else {
-                try? attachSubtitle(nil, refresh: true)
+                _selectSubtitle(nil)
                 return
             }
             if let resolved = resolveDiscSubtitleStreamIndex(rawIndex) {
-                try? attachSubtitle(.embedded(resolved), refresh: true)
+                _selectSubtitle(.embedded(resolved))
             }
         case .programChanged(let generation), .jumpTitle(_, let generation):
             // Ignore stale or duplicate program-switch notifications, as well as events already superseded
@@ -948,9 +1323,13 @@ public final class PlayerEngine: @unchecked Sendable {
         seekGeneration += 1
         let gen = seekGeneration
         isSeeking = false; bufferReloads = 0
+        recentRebufferTimestamps.removeAll(); lastPrerollCompletedAt = nil; lastRebufferAt = nil
         audioDemuxer?.stop(); audioDemuxer = nil; externalAudioURL = nil
         subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil
         secondarySubtitles.track?.close(); secondarySubtitles.track = nil; secondarySubtitleSource = nil
+        targetSubtitleSource = nil; targetSecondarySubtitleSource = nil
+        subtitleSelectionGeneration &+= 1
+        secondarySubtitleSelectionGeneration &+= 1
         audioOutput?.detach()
         systemVideo?.stop(); systemVideo = nil
         demuxer?.stop()
@@ -1050,7 +1429,7 @@ public final class PlayerEngine: @unchecked Sendable {
             let st = d.info.streams[Int(v)]
             let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
                 output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-                needsComposition: activeMenu != nil || requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+                needsComposition: activeMenu != nil || requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
                 interlaced: st.isInterlaced,
                 rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
             videoRouteReason = route.reason
@@ -1080,9 +1459,9 @@ public final class PlayerEngine: @unchecked Sendable {
         }
         if let pendingSub = appliedPendingTrackSelection?.subtitle {
             if let rawSub = pendingSub, let resolvedSub = resolveDiscSubtitleStreamIndex(rawSub) {
-                try? attachSubtitle(.embedded(resolvedSub), refresh: false)
+                _selectSubtitle(.embedded(resolvedSub))
             } else {
-                try? attachSubtitle(nil, refresh: false)
+                _selectSubtitle(nil)
             }
         }
         clock.setTime(0, running: false)
@@ -1098,7 +1477,7 @@ public final class PlayerEngine: @unchecked Sendable {
         let st = demuxer.info.streams[index]
         let route = PlaybackPolicy.video(preference: renderPreference, codec: st.codec, color: st.color,
             output: videoOutputCapabilities, hardwareAllowed: decoderPreference != .software,
-            needsComposition: requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || subtitleSource != nil || secondarySubtitleSource != nil || danmakuPath != nil || discMenu != nil || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
+            needsComposition: requiresComposition || postProcessActive || captionSelection != .off || (sdrColorCompositionActive && !st.color.isHDR) || discMenu != nil || renderSettings.requiresMetalComposition(streamStereo3D: st.stereo3D) || renderSettings.requiresMetalForDolbyVision(st.color.dolbyVision),
             interlaced: st.isInterlaced,
             rotation: st.clockwiseRotation, dolbyVisionEnabled: renderSettings.dolbyVisionEnabled, hdrEnabled: renderSettings.hdrEnabled)
         guard (route.path == .system) != (systemVideo != nil) else { return }
@@ -1286,24 +1665,209 @@ public final class PlayerEngine: @unchecked Sendable {
     /// Selects a subtitle (embedded stream or external file) or turns subtitles off.
     public func selectSubtitle(_ src: SubtitleSource?) { serialized { _selectSubtitle(src) } }
 
+    /// Prepares the subtitle track off the caller thread (decoding external file / opening codec / fonts)
+    /// and atomically attaches it without seeking video/audio or interrupting playback.
+    /// `completion` receives `(applied, finalSource, errorMessage)`; `applied == false` means superseded by a newer request.
+    public func selectSubtitleAsync(_ src: SubtitleSource?, completion: (@Sendable (Bool, SubtitleSource?, String?) -> Void)? = nil) {
+        let context: (demuxer: Demuxer?, style: SubtitleStyle, generation: UInt64, alreadySelected: Bool, current: SubtitleSource?) = serialized {
+            subtitleSelectionGeneration &+= 1
+            let gen = subtitleSelectionGeneration
+            targetSubtitleSource = src
+            if let src, src == secondarySubtitleSource || src == targetSecondarySubtitleSource {
+                _selectSecondarySubtitle(nil)
+            }
+            if src == subtitleSource {
+                return (nil, subtitles.style, gen, true, subtitleSource)
+            }
+            guard src != nil else {
+                lastSubtitleError = nil
+                try? attachSubtitle(nil)
+                return (nil, subtitles.style, gen, true, nil)
+            }
+            return (demuxer, subtitles.style, gen, false, subtitleSource)
+        }
+        if context.alreadySelected {
+            completion?(true, context.current, nil)
+            return
+        }
+        guard let d = context.demuxer, let src else {
+            completion?(true, nil, nil)
+            return
+        }
+        let gen = context.generation
+        let style = context.style
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let prepared: Result<SubtitleTrack, Error>
+            do {
+                let track: SubtitleTrack
+                switch src {
+                case .embedded(let i):
+                    track = try SubtitleTrack(demuxer: d, streamIndex: i, attachImmediately: false)
+                case .external(let url):
+                    track = try SubtitleTrack(externalURL: url, videoURL: d.url)
+                }
+                track.ass.setStyle(style)
+                prepared = .success(track)
+            } catch {
+                prepared = .failure(error)
+            }
+            guard let self else {
+                if case .success(let track) = prepared { track.close() }
+                return
+            }
+            let outcome: (Bool, SubtitleSource?, String?) = self.serialized {
+                guard self.demuxer === d, self.subtitleSelectionGeneration == gen else {
+                    if case .success(let track) = prepared { track.close() }
+                    return (false, nil, nil)
+                }
+                switch prepared {
+                case .success(let track):
+                    if src == self.secondarySubtitleSource || src == self.targetSecondarySubtitleSource {
+                        self._selectSecondarySubtitle(nil)
+                    }
+                    self.lastSubtitleError = nil
+                    self.subtitles.track?.close()
+                    self.subtitles.track = nil
+                    if case .embedded(let i) = src {
+                        track.attach(to: d, streamIndex: i)
+                        self.tracks.subtitle = i
+                    } else {
+                        self.tracks.subtitle = nil
+                    }
+                    track.ass.setStyle(self.subtitles.style)
+                    self.subtitles.track = track
+                    self.subtitleSource = src
+                    return (true, src, nil)
+                case .failure(let error):
+                    let message = "\(error)"
+                    self.lastSubtitleError = message
+                    self.targetSubtitleSource = self.subtitleSource
+                    if let fallbackPrimary = self.subtitleSource,
+                       fallbackPrimary == self.secondarySubtitleSource || fallbackPrimary == self.targetSecondarySubtitleSource {
+                        self._selectSecondarySubtitle(nil)
+                    }
+                    fputs("[FuseCore] subtitle attach failed: \(error)\n", stderr)
+                    return (true, self.subtitleSource, message)
+                }
+            }
+            completion?(outcome.0, outcome.1, outcome.2)
+        }
+    }
+
     private func _selectSubtitle(_ src: SubtitleSource?) {
+        subtitleSelectionGeneration &+= 1
+        targetSubtitleSource = src
+        if let src, src == secondarySubtitleSource || src == targetSecondarySubtitleSource {
+            _selectSecondarySubtitle(nil)
+        }
         guard src != subtitleSource else { return }
-        if let src, src == secondarySubtitleSource { _selectSecondarySubtitle(nil) }
         lastSubtitleError = nil
-        do { try attachSubtitle(src, refresh: true) }
-        catch { lastSubtitleError = "\(error)"; fputs("[FuseCore] subtitle attach failed: \(error)\n", stderr) }
-        if src == nil { reconsiderVideoRoute() }
+        do { try attachSubtitle(src) }
+        catch {
+            lastSubtitleError = "\(error)"
+            targetSubtitleSource = subtitleSource
+            if let fallbackPrimary = subtitleSource,
+               fallbackPrimary == secondarySubtitleSource || fallbackPrimary == targetSecondarySubtitleSource {
+                _selectSecondarySubtitle(nil)
+            }
+            fputs("[FuseCore] subtitle attach failed: \(error)\n", stderr)
+        }
     }
 
     public func selectSecondarySubtitle(_ src: SubtitleSource?) { serialized { _selectSecondarySubtitle(src) } }
 
+    public func selectSecondarySubtitleAsync(_ src: SubtitleSource?, completion: (@Sendable (Bool, SubtitleSource?, String?) -> Void)? = nil) {
+        let context: (demuxer: Demuxer?, style: SubtitleStyle, generation: UInt64, immediate: (applied: Bool, current: SubtitleSource?)?) = serialized {
+            if let src, src == targetSubtitleSource {
+                return (nil, secondarySubtitles.style, secondarySubtitleSelectionGeneration, (false, secondarySubtitleSource))
+            }
+            secondarySubtitleSelectionGeneration &+= 1
+            let gen = secondarySubtitleSelectionGeneration
+            targetSecondarySubtitleSource = src
+            if src == secondarySubtitleSource {
+                return (nil, secondarySubtitles.style, gen, (true, secondarySubtitleSource))
+            }
+            guard src != nil else {
+                lastSecondarySubtitleError = nil
+                try? attachSecondarySubtitle(nil)
+                return (nil, secondarySubtitles.style, gen, (true, nil))
+            }
+            return (demuxer, secondarySubtitles.style, gen, nil)
+        }
+        if let immediate = context.immediate {
+            completion?(immediate.applied, immediate.current, nil)
+            return
+        }
+        guard let d = context.demuxer, let src else {
+            completion?(true, nil, nil)
+            return
+        }
+        let gen = context.generation
+        let style = context.style
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let prepared: Result<SubtitleTrack, Error>
+            do {
+                let track: SubtitleTrack
+                switch src {
+                case .embedded(let i):
+                    track = try SubtitleTrack(demuxer: d, streamIndex: i, attachImmediately: false)
+                case .external(let url):
+                    track = try SubtitleTrack(externalURL: url, videoURL: d.url)
+                }
+                track.ass.setStyle(style)
+                prepared = .success(track)
+            } catch {
+                prepared = .failure(error)
+            }
+            guard let self else {
+                if case .success(let track) = prepared { track.close() }
+                return
+            }
+            let outcome: (Bool, SubtitleSource?, String?) = self.serialized {
+                guard self.demuxer === d, self.secondarySubtitleSelectionGeneration == gen,
+                      src != self.targetSubtitleSource else {
+                    if case .success(let track) = prepared { track.close() }
+                    return (false, nil, nil)
+                }
+                switch prepared {
+                case .success(let track):
+                    self.lastSecondarySubtitleError = nil
+                    self.secondarySubtitles.track?.close()
+                    self.secondarySubtitles.track = nil
+                    if case .embedded(let i) = src {
+                        track.attach(to: d, streamIndex: i)
+                        self.tracks.secondarySubtitle = i
+                    } else {
+                        self.tracks.secondarySubtitle = nil
+                    }
+                    track.ass.setStyle(self.secondarySubtitles.style)
+                    self.secondarySubtitles.track = track
+                    self.secondarySubtitleSource = src
+                    return (true, src, nil)
+                case .failure(let error):
+                    let message = "\(error)"
+                    self.lastSecondarySubtitleError = message
+                    self.targetSecondarySubtitleSource = self.secondarySubtitleSource
+                    fputs("[FuseCore] secondary subtitle attach failed: \(error)\n", stderr)
+                    return (true, self.secondarySubtitleSource, message)
+                }
+            }
+            completion?(outcome.0, outcome.1, outcome.2)
+        }
+    }
+
     private func _selectSecondarySubtitle(_ src: SubtitleSource?) {
+        if let src, src == targetSubtitleSource { return }
+        secondarySubtitleSelectionGeneration &+= 1
+        targetSecondarySubtitleSource = src
         guard src != secondarySubtitleSource else { return }
-        if let src, src == subtitleSource { return }
         lastSecondarySubtitleError = nil
-        do { try attachSecondarySubtitle(src, refresh: true) }
-        catch { lastSecondarySubtitleError = "\(error)"; fputs("[FuseCore] secondary subtitle attach failed: \(error)\n", stderr) }
-        if src == nil { reconsiderVideoRoute() }
+        do { try attachSecondarySubtitle(src) }
+        catch {
+            lastSecondarySubtitleError = "\(error)"
+            targetSecondarySubtitleSource = secondarySubtitleSource
+            fputs("[FuseCore] secondary subtitle attach failed: \(error)\n", stderr)
+        }
     }
 
     /// Decodes the replacement before disturbing the existing selection.
@@ -1332,7 +1896,6 @@ public final class PlayerEngine: @unchecked Sendable {
             let assData = DanmakuParser.generateASS(items: items, settings: danmakuSettings)
             danmakuOverlay.track?.close()
             danmakuOverlay.track = SubtitleTrack(assScriptData: assData, label: url.lastPathComponent)
-            reconsiderVideoRoute()
         }
     }
 
@@ -1352,20 +1915,11 @@ public final class PlayerEngine: @unchecked Sendable {
             danmakuOverlay.track = nil
             danmakuPath = nil
             danmakuItems = []
-            reconsiderVideoRoute()
         }
     }
 
-    private func attachSubtitle(_ src: SubtitleSource?, refresh: Bool) throws {
+    private func attachSubtitle(_ src: SubtitleSource?) throws {
         guard let d = demuxer else { return }
-        var changedRenderer = false
-        if src != nil, let system = systemVideo, let index = tracks.video {
-            system.stop(); systemVideo = nil; d.removeQueue(for: index)
-            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
-            videoDecoder = decoder; presenter.attach(decoder.output); decoder.start(); changedRenderer = true
-            videoRouteReason = "subtitle-composition-requires-metal"
-        }
-        if case .embedded(let old)? = subtitleSource { d.removeQueue(for: old) }
         subtitles.track?.close(); subtitles.track = nil; subtitleSource = nil; tracks.subtitle = nil
         guard let src else { return }
         let track: SubtitleTrack
@@ -1375,23 +1929,10 @@ public final class PlayerEngine: @unchecked Sendable {
         }
         track.ass.setStyle(subtitles.style)
         subtitles.track = track; subtitleSource = src
-        // embedded packets before the read-ahead point were discarded: re-read from the current position
-        if changedRenderer { seek(to: currentTime) }
-        else if refresh, case .embedded = src { seek(to: currentTime) }
     }
 
-    private func attachSecondarySubtitle(_ src: SubtitleSource?, refresh: Bool) throws {
+    private func attachSecondarySubtitle(_ src: SubtitleSource?) throws {
         guard let d = demuxer else { return }
-        var changedRenderer = false
-        if src != nil, let system = systemVideo, let index = tracks.video {
-            system.stop(); systemVideo = nil; d.removeQueue(for: index)
-            let decoder = try VideoDecoder(demuxer: d, streamIndex: index, preference: decoderPreference, deinterlaceMode: initialDeinterlaceMode)
-            videoDecoder = decoder; presenter.attach(decoder.output); decoder.start(); changedRenderer = true
-            videoRouteReason = "subtitle-composition-requires-metal"
-        }
-        if case .embedded(let old)? = secondarySubtitleSource, subtitleSource != .embedded(old) {
-            d.removeQueue(for: old)
-        }
         secondarySubtitles.track?.close(); secondarySubtitles.track = nil; secondarySubtitleSource = nil; tracks.secondarySubtitle = nil
         guard let src else { return }
         let track: SubtitleTrack
@@ -1401,8 +1942,6 @@ public final class PlayerEngine: @unchecked Sendable {
         }
         track.ass.setStyle(secondarySubtitles.style)
         secondarySubtitles.track = track; secondarySubtitleSource = src
-        if changedRenderer { seek(to: currentTime) }
-        else if refresh, case .embedded = src { seek(to: currentTime) }
     }
 
     public func setAudioPCMTap(_ tap: (@Sendable (AudioFrame) -> Void)?) {
@@ -1412,7 +1951,7 @@ public final class PlayerEngine: @unchecked Sendable {
         }
     }
 
-    public var isMuted: Bool { serialized { audioMuted } }
+    public var isMuted: Bool { audioMuted }
 
     public func setMuted(_ muted: Bool) { serialized { _setMuted(muted) } }
 
@@ -1519,14 +2058,21 @@ public final class PlayerEngine: @unchecked Sendable {
         if let a = tracks.audio, let st = (audioDemuxer?.info ?? info).streams[safe: a] {
             s.audioInfo = "\(st.codec.uppercased()) \(st.channelLayout ?? "") \(st.sampleRate) Hz" + (passthrough != nil ? " passthrough" + (passthrough!.isAtmos ? " (Atmos)" : "") : "")
         }
-        switch subtitleSource {
-        case .embedded(let i)?:
-            if let st = info.streams[safe: i] {
-                s.subtitleInfo = [st.language, st.title, st.codec.uppercased()].compactMap { $0 }.joined(separator: " · ") + (subtitles.visible ? "" : "（隐藏）")
+        func subtitleLabel(_ src: SubtitleSource, visible: Bool) -> String {
+            switch src {
+            case .embedded(let i):
+                if let st = info.streams[safe: i] {
+                    return [st.language, st.title, st.codec.uppercased()].compactMap { $0 }.joined(separator: " · ") + (visible ? "" : "（隐藏）")
+                }
+                return "内嵌 #\(i)"
+            case .external(let url):
+                return "外挂 · \((url as NSString).lastPathComponent)" + (visible ? "" : "（隐藏）")
             }
-        case .external(let url)?: s.subtitleInfo = "外挂 · \((url as NSString).lastPathComponent)" + (subtitles.visible ? "" : "（隐藏）")
-        case nil: break
         }
+        var subParts: [String] = []
+        if let primary = subtitleSource { subParts.append(subtitleLabel(primary, visible: subtitles.visible)) }
+        if let secondary = secondarySubtitleSource { subParts.append("副：" + subtitleLabel(secondary, visible: secondarySubtitles.visible)) }
+        s.subtitleInfo = subParts.joined(separator: " + ")
         if abs(subtitles.delay) >= 0.001 { s.subtitleInfo += String(format: " · 延迟 %+.2fs", subtitles.delay) }
         s.videoDecoder = systemVideo != nil ? "system sample-buffer decoder" : (videoDecoder?.stats.decoderName ?? "")
         s.renderPath = systemVideo != nil ? "AVSampleBufferDisplayLayer" : "Metal"
@@ -1544,10 +2090,21 @@ public final class PlayerEngine: @unchecked Sendable {
         s.presentedFrames = presenter.presented
         s.bufferedSeconds = demuxer?.bufferedSeconds ?? 0
         s.bufferReloads = bufferReloads
-        s.networkBytes = demuxer?.input?.source is HTTPSource ? (demuxer?.input?.bytesFetched ?? 0) : 0
-        s.networkThroughput = demuxer?.input?.throughput ?? 0
-        s.cacheAhead = demuxer?.input?.bufferedAhead ?? 0
-        s.bufferReloads = bufferReloads
+        if let input = demuxer?.input {
+            let snap = input.snapshot
+            s.cacheMemoryBytes = snap.memoryBytes
+            s.cacheDiskBytes = snap.diskBytes
+            s.cacheDiskHits = snap.diskHits
+            s.cacheReFetches = snap.reFetches
+            s.networkThroughput = snap.throughput
+            s.cacheAhead = snap.bufferedAhead
+            if let http = input.source as? HTTPSource {
+                s.networkBytes = snap.bytesFetched
+                s.httpRequests = http.requestCount
+                s.httpReconnects = http.reconnects
+                s.httpRateLimits = http.rateLimitCount
+            }
+        }
         return s
     }
 }

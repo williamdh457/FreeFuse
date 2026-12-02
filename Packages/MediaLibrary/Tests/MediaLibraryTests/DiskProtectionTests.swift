@@ -67,7 +67,7 @@ struct DiskProtectionTests {
 
         let files = try await db.reader.read { try MediaFile.fetchAll($0) }
         #expect(files.count == 2)
-        #expect(files.allSatisfy { $0.probeState == "deferred" && $0.probedAt == nil })
+        #expect(files.allSatisfy { $0.probeState == "deferred" && $0.probedAt == nil && $0.hdrType == nil })
 
         // Incremental rescan preserves deferred without opening files.
         let rescan = try await scanner.scanAndWait(sourceID: source.id!)
@@ -182,6 +182,70 @@ struct DiskProtectionTests {
 
         let stored = try await db.reader.read { try MediaFile.fetchAll($0) }
         #expect(stored.count == 12)
-        #expect(stored.allSatisfy { $0.probeState == "deferred" && $0.duration == nil })
+        #expect(stored.allSatisfy { $0.probeState == "deferred" && $0.duration == nil && $0.hdrType == nil })
+    }
+
+    @Test func deferredProbeLeavesHDRTypeNilWhileReadyProbePersistsHDRType() {
+        let now = Date()
+        var deferredFile = MediaFile(
+            sourceID: 1, path: "Movies/Sample.mkv", url: "file:///Movies/Sample.mkv",
+            fileName: "Sample.mkv", size: 1024, modifiedAt: now, addedAt: now, updatedAt: now
+        )
+        deferredFile.apply(ProbeResult(), at: now)
+        #expect(deferredFile.probeState == "deferred")
+        #expect(deferredFile.probedAt == nil)
+        #expect(deferredFile.hdrType == nil)
+
+        var readyFile = deferredFile
+        readyFile.apply(ProbeResult(duration: 120, width: 3840, height: 2160, videoCodec: "hevc", hdrType: .sdr), at: now)
+        #expect(readyFile.probeState == "ready")
+        #expect(readyFile.probedAt == now)
+        #expect(readyFile.hdrType == .sdr)
+    }
+
+    @Test func zeroChangeIncrementalRescanSkipsDatabaseWrite() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Movies/Dune (2021).mkv")
+        try tmp.file("Movies/Arrival (2016).mkv")
+
+        let db = try LibraryDatabase.inMemory()
+        let detector = DiskProfileDetector { _ in .rotationalHDD }
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), probeConcurrency: 2, diskProfileDetector: detector)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+
+        let first = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(first.added == 2)
+        let afterFirst = try await db.reader.read { try Source.fetchOne($0, key: source.id!) }
+        let firstScannedAt = try #require(afterFirst?.lastScannedAt)
+
+        try await Task.sleep(for: .milliseconds(40))
+        let second = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(second.unchanged == 2)
+        #expect(second.added == 0)
+        #expect(second.updated == 0)
+
+        let afterSecond = try await db.reader.read { try Source.fetchOne($0, key: source.id!) }
+        #expect(afterSecond?.lastScannedAt == firstScannedAt)
+
+        // Removing all files must NOT take the zero-write fast path; files are marked missing and lastScannedAt advances.
+        try FileManager.default.removeItem(at: tmp.url.appendingPathComponent("Movies"))
+        try await Task.sleep(for: .milliseconds(20))
+        let third = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(third.missing == 2)
+        let afterThird = try await db.reader.read { try Source.fetchOne($0, key: source.id!) }
+        #expect(try #require(afterThird?.lastScannedAt) > firstScannedAt)
+    }
+
+    @Test func initialEmptyFolderScanPersistsLastScannedAt() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        let db = try LibraryDatabase.inMemory()
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), diskProfileDetector: DiskProfileDetector { _ in .rotationalHDD })
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        let summary = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(summary.filesFound == 0)
+        let updated = try await db.reader.read { try Source.fetchOne($0, key: source.id!) }
+        #expect(updated?.lastScannedAt != nil)
     }
 }

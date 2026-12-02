@@ -128,7 +128,16 @@ public struct PostWorkingSpace: Equatable, Sendable {
     /// Derives exact post-processing working space from `OutputConfig` and current display headroom.
     public static func from(outputConfig cfg: OutputConfig, displayHeadroom: Double = 1.0) -> PostWorkingSpace {
         let headroom = displayHeadroom.isFinite ? max(1.0, displayHeadroom) : 1.0
-        let lumaScale = Float(cfg.wantsEDR ? headroom : 1.0)
+        let lumaScale: Float
+        if let meta = cfg.edrMetadata {
+            // Anchor post-processing perceptual thresholds to a stable diffuse-white reference (independent of 1000 vs 4000 nit mastering metadata).
+            switch meta {
+            case .hlg: lumaScale = 3.1796
+            case .hdr10: lumaScale = 10.0
+            }
+        } else {
+            lumaScale = Float(cfg.wantsEDR ? headroom : 1.0)
+        }
         let isBT2020 = cfg.colorSpaceName == (CGColorSpace.itur_2020 as String)
             || cfg.colorSpaceName == (CGColorSpace.itur_2020_sRGBGamma as String)
             || cfg.colorSpaceName == (CGColorSpace.extendedLinearITUR_2020 as String)

@@ -348,6 +348,7 @@ struct RootView: View {
                         RouteView(route: model.route ?? .home)
                             .navigationDestination(for: Page.self) { PageView(page: $0) }
                     }
+                    .hideTopScrollEdgeEffect()
                 }
             } else {
                 LockView()

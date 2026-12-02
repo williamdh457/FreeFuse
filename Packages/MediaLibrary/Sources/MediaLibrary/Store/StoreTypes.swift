@@ -1,6 +1,11 @@
 import Foundation
 import GRDB
 
+/// Which media types `dailyPicks` draws from.
+public enum DailyPicksKind: Sendable, Hashable {
+    case all, movies, shows
+}
+
 /// Which sources a query looks at. `sourceIDs == nil` means every enabled source ("全部").
 public struct SourceScope: Sendable, Hashable, Codable {
     public var sourceIDs: Set<Int64>?
@@ -8,9 +13,29 @@ public struct SourceScope: Sendable, Hashable, Codable {
     public var hideOffline: Bool
     /// Versions on these sources sort first (the source the user is browsing).
     public var preferredSourceIDs: Set<Int64>?
-    public init(sourceIDs: Set<Int64>? = nil, hideOffline: Bool = false, preferredSourceIDs: Set<Int64>? = nil) {
-        self.sourceIDs = sourceIDs; self.hideOffline = hideOffline; self.preferredSourceIDs = preferredSourceIDs
+    /// Ordered source IDs reflecting the user's global source priority (index 0 = highest).
+    public var sourcePriority: [Int64]
+
+    public init(sourceIDs: Set<Int64>? = nil, hideOffline: Bool = false,
+                preferredSourceIDs: Set<Int64>? = nil, sourcePriority: [Int64] = []) {
+        self.sourceIDs = sourceIDs
+        self.hideOffline = hideOffline
+        self.preferredSourceIDs = preferredSourceIDs
+        self.sourcePriority = sourcePriority
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceIDs, hideOffline, preferredSourceIDs, sourcePriority
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceIDs = try c.decodeIfPresent(Set<Int64>.self, forKey: .sourceIDs)
+        hideOffline = try c.decodeIfPresent(Bool.self, forKey: .hideOffline) ?? false
+        preferredSourceIDs = try c.decodeIfPresent(Set<Int64>.self, forKey: .preferredSourceIDs)
+        sourcePriority = try c.decodeIfPresent([Int64].self, forKey: .sourcePriority) ?? []
+    }
+
     public static let all = SourceScope()
     public var isAll: Bool { sourceIDs == nil }
 

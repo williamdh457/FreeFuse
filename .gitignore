@@ -14,6 +14,7 @@ App/FreeFuse.xcodeproj/
 
 # 样片与生成的质量测试素材（scripts/quality_check.sh --regen 可重建）
 Samples/
+PromoVideo/
 
 # Android 构建产物
 Android/.gradle/

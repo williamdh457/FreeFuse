@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import FreeFuseBackend
 import FuseCore
+import MediaLibrary
 import Security
 
 enum ResumeMode: String, Codable, CaseIterable { case ask, resume, restart
@@ -22,6 +23,24 @@ enum LibrarySortOrder: String, Codable, CaseIterable { case title, dateAdded, re
 }
 enum PicksMode: String, Codable, CaseIterable { case moviesAndShows, movies, shows, off
     var title: String { switch self { case .moviesAndShows: "电影与剧集"; case .movies: "仅电影"; case .shows: "仅剧集"; case .off: "关" } }
+    var queryKind: DailyPicksKind {
+        switch self {
+        case .movies: .movies
+        case .shows: .shows
+        case .moviesAndShows, .off: .all
+        }
+    }
+}
+enum PosterSize: String, Codable, CaseIterable { case compact, regular, large
+    var title: String { switch self { case .compact: "紧凑"; case .regular: "标准"; case .large: "宽大" } }
+    var width: CGFloat { switch self { case .compact: 142; case .regular: 168; case .large: 202 } }
+    var gridSpacing: CGFloat { switch self { case .compact: 20; case .regular: 24; case .large: 28 } }
+}
+enum PosterBadgeStyle: String, Codable, CaseIterable { case off, onHover, always
+    var title: String { switch self { case .off: "关闭"; case .onHover: "仅悬停显示"; case .always: "始终显示" } }
+}
+enum DailyPicksStyle: String, Codable, CaseIterable { case landscape, poster
+    var title: String { switch self { case .landscape: "剧照横卡"; case .poster: "竖版海报" } }
 }
 enum TranscodeQuality: String, Codable, CaseIterable { case original, automatic, q1080, q720, q480
     var title: String {
@@ -73,11 +92,18 @@ struct Preferences: Codable, Equatable {
     var fileManagement = false
     var sortOrder: LibrarySortOrder = .title
     var showPosterTitles = true
+    var posterSize: PosterSize = .regular
+    var posterBadges: PosterBadgeStyle = .onHover
+    var showPosterQuickPlay = true
+    var showHomeHero = true
+    var homeHeroAutoRotate = true
+    var dailyPicksStyle: DailyPicksStyle = .landscape
     var theme: AppTheme = .system
     var downloadSubtitles = false
     var upNextList = true
     var watchedIndicators = true
     var picksOfTheDay: PicksMode = .moviesAndShows
+    var picksExcludeWatched = true
     var hideSpoilers = false
     var autoSelectNext = true
     var homeRows: [HomeRow] = HomeRow.allCases
@@ -97,6 +123,10 @@ struct Preferences: Codable, Equatable {
     var customCollections = true
     var smartGroups = true
     // Playback
+    var sidebarDefaultExpanded = false
+    var defaultShowSubtitles = true
+    var defaultEnableSecondarySubtitle = false
+    var defaultVideoGravity = VideoGravity.fit.rawValue
     var subtitleAuto: SubtitleAutoMode = .preferred
     var skipMode: SkipMode = .seconds
     var forwardSkip: Double = 10
@@ -109,9 +139,13 @@ struct Preferences: Codable, Equatable {
     var autoCropVideo = false
     var matchDisplayRefreshRate = false
     var compensateWirelessAudioLatency = false
-    var toneMapping = "bt2390"
-    var dynamicPeakDetection = false
+    var toneMapping = "appleEDR"
+    var dynamicPeakDetection = true
     var autoReferenceWhite = true
+    var hdrDisplayAdaptation = HDRDisplayAdaptation.balanced.rawValue
+    var hdrBrightnessEV: Double = 0
+    var hdrShadowLift: Double = 0
+    var hdrDarkAdaptationDefaultMigrated = true
     var dithering = true
     var upscale = UpscaleMode.auto.rawValue
     var ambient = AmbientMode.off.rawValue
@@ -156,6 +190,7 @@ struct Preferences: Codable, Equatable {
     var videoHifiAutoSampleRate = false
     var videoHifiExclusiveMode = false
     var audioEqualizer = AudioEqualizer()
+    var centerBoostDB: Double = 0
     var dolbyAtmos = true
     var audioPassthrough = true
     var hdmiTrueHDPassthrough = false
@@ -171,7 +206,8 @@ struct Preferences: Codable, Equatable {
     var artworkLanguage = "auto"
     // Subtitles & danmaku appearance
     var subtitleStyle = SubtitleStyle()
-    var secondarySubtitleAtBottom = true
+    var secondarySubtitleAtBottom = false
+    var secondarySubtitleTopDefaultMigrated = true
     var secondarySubtitleSpacing: Double = 9
     var closedCaptionSelection = ClosedCaptionSelection.off
     var danmakuSettings = DanmakuSettings()
@@ -212,13 +248,19 @@ struct Preferences: Codable, Equatable {
     func save() { ProfilePreferences.save(self) }
 
     var toneMappingValue: ToneMapping {
-        ["clip": .clip, "bt2390": .bt2390, "hable": .hable, "reinhard": .reinhard, "spline": .spline][toneMapping] ?? .bt2390
+        ["appleEDR": .appleEDR, "clip": .clip, "bt2390": .bt2390, "hable": .hable, "reinhard": .reinhard, "spline": .spline][toneMapping] ?? .appleEDR
+    }
+    var hdrDisplayAdaptationValue: HDRDisplayAdaptation {
+        HDRDisplayAdaptation(rawValue: hdrDisplayAdaptation) ?? .balanced
     }
     var renderSettings: RenderSettings {
         var r = RenderSettings()
         r.toneMapping = toneMappingValue
         r.dynamicPeakDetection = dynamicPeakDetection
         r.autoReferenceWhite = autoReferenceWhite
+        r.hdrDisplayAdaptation = hdrDisplayAdaptationValue
+        r.hdrBrightnessEV = Float(hdrBrightnessEV.isFinite ? min(1.5, max(-1.0, hdrBrightnessEV)) : 0)
+        r.hdrShadowLift = Float(hdrShadowLift.isFinite ? min(1.0, max(0.0, hdrShadowLift)) : 0)
         r.dithering = dithering
         r.hdrEnabled = hdrEnabled
         r.dolbyVisionEnabled = dolbyVision

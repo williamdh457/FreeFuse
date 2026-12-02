@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import GRDB
 import MediaLibrary
@@ -48,10 +49,23 @@ public struct LibraryScopeEntry: Sendable, Hashable, Identifiable {
 final class AvailabilityObservers: @unchecked Sendable {
     var tokens: [NSObjectProtocol] = []
     var path: NWPathMonitor?
+    var lastSatisfied: Bool?
     deinit {
         tokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         path?.cancel()
     }
+}
+
+enum VolumeEventKind: Sendable {
+    case mount
+    case unmount
+    case rename
+}
+
+struct MountedShareInfo: Sendable {
+    let fsType: String
+    let from: String
+    let on: String
 }
 
 extension FreeFuseBackend {
@@ -101,42 +115,96 @@ extension FreeFuseBackend {
         }
     }
 
+    /// Ordered `source.id` list reflecting the user's global source priority (`registry.configurations` order).
+    public func orderedSourceIDs() async -> [Int64] {
+        let configs = await registry.configurations
+        guard let entries = try? await scopeEntries(), !entries.isEmpty else { return [] }
+        var grouped: [UUID: [LibraryScopeEntry]] = [:]
+        for entry in entries { grouped[entry.connectionID, default: []].append(entry) }
+        var ordered: [Int64] = []
+        ordered.reserveCapacity(entries.count)
+        for config in configs {
+            if let list = grouped[config.id] {
+                ordered.append(contentsOf: list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map(\.sourceID))
+            }
+        }
+        return ordered
+    }
+
     /// Resolves the switcher selection to library source rows.
     public func sourceScope(for scope: LibraryScope, hideOffline: Bool = false) async throws -> SourceScope {
+        let priority = await orderedSourceIDs()
         switch scope {
-        case .all: return SourceScope(hideOffline: hideOffline)
+        case .all:
+            return SourceScope(hideOffline: hideOffline, sourcePriority: priority)
         case .connection(let id):
             let ids = try await scopeEntries().filter { $0.connectionID == id }.map(\.sourceID)
-            return SourceScope(sourceIDs: Set(ids), hideOffline: hideOffline, preferredSourceIDs: Set(ids))
+            return SourceScope(sourceIDs: Set(ids), hideOffline: hideOffline, preferredSourceIDs: Set(ids), sourcePriority: priority)
         case .library(let id, let library):
             let ids = try await scopeEntries().filter { $0.connectionID == id && $0.libraryID == library }.map(\.sourceID)
-            return SourceScope(sourceIDs: Set(ids), hideOffline: hideOffline, preferredSourceIDs: Set(ids))
+            return SourceScope(sourceIDs: Set(ids), hideOffline: hideOffline, preferredSourceIDs: Set(ids), sourcePriority: priority)
         }
     }
 
     // MARK: Monitor lifecycle
 
+    /// Initializes availability at startup without mounting or probing sleeping protected NAS shares.
+    /// Protected remote shares (SMB/NFS/WebDAV/FTP/SFTP) stay `.unknown` with `nextProbe = .distantFuture`
+    /// until explicitly browsed, played, or checked via "重新检测连接".
+    func initializeAvailabilityOnStartup() async {
+        let configs = await registry.configurations
+        await withTaskGroup(of: Void.self) { group in
+            for config in configs {
+                if config.kind != .local && isDiskProtected(config) {
+                    probeBackoff[config.id] = nil
+                    nextProbe[config.id] = .distantFuture
+                    if availabilityState[config.id] == nil {
+                        availabilityState[config.id] = .unknown
+                    }
+                    continue
+                }
+                group.addTask { await self.check(config, allowMount: true) }
+            }
+        }
+    }
+
     func startAvailabilityMonitor() {
         guard availabilityTask == nil else { return }
         let observers = AvailabilityObservers()
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
+        let volumeEvents: [(Notification.Name, VolumeEventKind)] = [
+            (NSWorkspace.didMountNotification, .mount),
+            (NSWorkspace.didUnmountNotification, .unmount),
+            (NSWorkspace.didRenameVolumeNotification, .rename),
+        ]
+        for (name, kind) in volumeEvents {
             observers.tokens.append(center.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
                 let eventURL = (note.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.standardizedFileURL
                 let oldURL = (note.userInfo?[NSWorkspace.oldVolumeURLUserInfoKey] as? URL)?.standardizedFileURL
                 let urls = [eventURL, oldURL].compactMap { $0 }
-                Task { await self?.handleVolumeNotification(urls: urls) }
+                Task { await self?.handleVolumeNotification(kind: kind, urls: urls) }
             })
         }
         let path = NWPathMonitor()
-        path.pathUpdateHandler = { [weak self] _ in Task { await self?.refreshKinds { $0 != .local } } }
+        path.pathUpdateHandler = { [weak self, weak observers] nwPath in
+            guard let observers else { return }
+            let satisfied = nwPath.status == .satisfied
+            guard let previous = observers.lastSatisfied else {
+                observers.lastSatisfied = satisfied
+                Task { await self?.seedInitialNetworkSatisfied(satisfied) }
+                return
+            }
+            guard previous != satisfied else { return }
+            observers.lastSatisfied = satisfied
+            Task { await self?.handleNetworkPathChange(isSatisfied: satisfied) }
+        }
         path.start(queue: DispatchQueue(label: "FreeFuse.availability.path"))
         observers.path = path
         availabilityObservers = observers
         availabilityTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.probeDueSources()
                 do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                await self?.probeDueSources()
             }
         }
     }
@@ -144,20 +212,50 @@ extension FreeFuseBackend {
     func stopAvailabilityMonitor() {
         availabilityTask?.cancel(); availabilityTask = nil
         availabilityObservers = nil
+        lastNetworkSatisfied = nil
+    }
+
+    private func seedInitialNetworkSatisfied(_ satisfied: Bool) {
+        if lastNetworkSatisfied == nil {
+            lastNetworkSatisfied = satisfied
+        }
     }
 
     private func removeAvailabilityContinuation(_ id: UUID) { availabilityContinuations[id] = nil }
 
-    private func handleVolumeNotification(urls: [URL]) async {
-        for config in await registry.configurations {
+    func handleVolumeNotification(kind: VolumeEventKind, urls: [URL], mountedShares: [MountedShareInfo]? = nil) async {
+        let configs = await registry.configurations
+        let shares = configs.contains(where: { $0.kind == .smb || $0.kind == .nfs })
+            ? (mountedShares ?? Self.mountedNetworkShares())
+            : []
+        for config in configs {
             if config.kind == .local {
                 guard Self.localConfigMatchesVolumeEvent(config, eventURLs: urls, availability: availabilityState[config.id]) else {
                     continue
                 }
                 await check(config, allowMount: false)
-            } else if !config.kind.isMediaServer && config.kind != .webdav {
-                shareMountRejected.remove(config.id)
-                await check(config, allowMount: false)
+            } else if config.kind == .smb || config.kind == .nfs {
+                switch kind {
+                case .unmount:
+                    // Never trigger NetFS remount or network I/O on unmount: check the local kernel mount table only.
+                    if availabilityState[config.id]?.isOnline == true,
+                       Self.matchingMountPoint(for: config, in: shares) == nil {
+                        shareMountRejected.insert(config.id)
+                        await record(.offline("共享未挂载"), for: config)
+                    }
+                case .mount, .rename:
+                    // Only inspect the specific share whose mount point matches this volume event so mounting
+                    // share A (or an unrelated local USB/DMG) never wakes sleeping NAS B.
+                    guard let mounted = Self.matchingMountPoint(for: config, in: shares) else { continue }
+                    if !urls.isEmpty {
+                        let normMounted = Self.normalizeMountPath(mounted.path)
+                        guard urls.contains(where: { Self.normalizeMountPath($0.path) == normMounted }) else { continue }
+                    } else if availabilityState[config.id]?.isOffline != true {
+                        continue
+                    }
+                    shareMountRejected.remove(config.id)
+                    await check(config, allowMount: false)
+                }
             }
         }
     }
@@ -191,11 +289,112 @@ extension FreeFuseBackend {
         return false
     }
 
-    private func refreshKinds(_ match: (MediaSources.SourceKind) -> Bool) async {
-        for config in await registry.configurations where match(config.kind) {
-            shareMountRejected.remove(config.id)
-            await check(config, allowMount: false)
+    func handleNetworkPathChange(isSatisfied: Bool) async {
+        guard lastNetworkSatisfied != isSatisfied else { return }
+        lastNetworkSatisfied = isSatisfied
+        for config in await registry.configurations where config.kind != .local {
+            if isDiskProtected(config) {
+                // Protected NAS shares stay untouched on network loss and while online/unknown so transient
+                // Wi-Fi/VPN changes never wake sleeping disks; only retry shares previously marked offline.
+                guard isSatisfied, availabilityState[config.id]?.isOffline == true else { continue }
+                shareMountRejected.remove(config.id)
+                await check(config, allowMount: false)
+            } else {
+                if isSatisfied { shareMountRejected.remove(config.id) }
+                await check(config, allowMount: false)
+            }
         }
+    }
+
+    static func mountedNetworkShares() -> [MountedShareInfo] {
+        var buf: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&buf, MNT_NOWAIT)
+        guard count > 0, let buf else { return [] }
+        var result: [MountedShareInfo] = []
+        for i in 0..<Int(count) {
+            var fs = buf[i]
+            let fsType = withUnsafePointer(to: &fs.f_fstypename) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            guard fsType == "smbfs" || fsType == "nfs" else { continue }
+            let from = withUnsafePointer(to: &fs.f_mntfromname) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            let on = withUnsafePointer(to: &fs.f_mntonname) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            result.append(MountedShareInfo(fsType: fsType, from: from, on: on))
+        }
+        return result
+    }
+
+    static func normalizeMountPath(_ path: String) -> String {
+        var p = URL(fileURLWithPath: path).standardizedFileURL.path
+        for pre in ["/var/", "/tmp/", "/etc/"] where p.hasPrefix(pre) { p = "/private" + p }
+        if p.count > 1, p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
+
+    static func matchingMountPoint(for config: SourceConfiguration, in mounts: [MountedShareInfo]) -> URL? {
+        let normCustomMP = config.mountPoint.map { normalizeMountPath($0.path) }
+        switch config.kind {
+        case .smb:
+            guard let host = config.host, let rawShare = config.share else { return nil }
+            let share = rawShare.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            for m in mounts where m.fsType == "smbfs" {
+                if let normCustomMP, normalizeMountPath(m.on) == normCustomMP {
+                    return URL(fileURLWithPath: m.on, isDirectory: true)
+                }
+                guard let parsed = parseSMBMountFrom(m.from) else { continue }
+                guard parsed.host.caseInsensitiveCompare(host) == .orderedSame,
+                      parsed.share.caseInsensitiveCompare(share) == .orderedSame else { continue }
+                if let port = config.port, let p = parsed.port, p != port { continue }
+                if let port = config.port, port != 445, parsed.port == nil { continue }
+                if let user = config.username, let u = parsed.user, u.caseInsensitiveCompare(user) != .orderedSame { continue }
+                return URL(fileURLWithPath: m.on, isDirectory: true)
+            }
+            return nil
+        case .nfs:
+            guard let host = config.host, let rawExport = config.share else { return nil }
+            let export = SourcePath.normalize(rawExport)
+            for m in mounts where m.fsType == "nfs" {
+                if let normCustomMP, normalizeMountPath(m.on) == normCustomMP {
+                    return URL(fileURLWithPath: m.on, isDirectory: true)
+                }
+                guard let parsed = parseNFSMountFrom(m.from),
+                      parsed.host.caseInsensitiveCompare(host) == .orderedSame,
+                      SourcePath.normalize(parsed.export) == export else { continue }
+                return URL(fileURLWithPath: m.on, isDirectory: true)
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    private static func parseSMBMountFrom(_ s: String) -> (user: String?, host: String, port: Int?, share: String)? {
+        guard s.hasPrefix("//") else { return nil }
+        var rest = Substring(s.dropFirst(2))
+        var user: String?
+        if let at = rest.lastIndex(of: "@") {
+            user = String(rest[..<at]).removingPercentEncoding
+            if let semi = user?.firstIndex(of: ";") { user = String(user![user!.index(after: semi)...]) }
+            rest = rest[rest.index(after: at)...]
+        }
+        guard let slash = rest.firstIndex(of: "/") else { return nil }
+        var hostPart = String(rest[..<slash])
+        let share = String(rest[rest.index(after: slash)...]).removingPercentEncoding ?? ""
+        var port: Int?
+        if let colon = hostPart.lastIndex(of: ":"), let p = Int(hostPart[hostPart.index(after: colon)...]) {
+            port = p
+            hostPart = String(hostPart[..<colon])
+        }
+        return (user, hostPart, port, share)
+    }
+
+    private static func parseNFSMountFrom(_ s: String) -> (host: String, export: String)? {
+        guard let colon = s.firstIndex(of: ":"), s[s.index(after: colon)...].hasPrefix("/") else { return nil }
+        return (String(s[..<colon]), String(s[s.index(after: colon)...]))
     }
 
     /// Local disks are cheap to stat; network sources back off while offline (30 s → 5 min) and re-check every 2 min online.
@@ -308,9 +507,10 @@ extension FreeFuseBackend {
     private func record(_ state: SourceAvailability, for config: SourceConfiguration) async {
         let previous = availabilityState[config.id]
         availabilityState[config.id] = state
-        let protectedLocal = config.kind == .local && isDiskProtected(config)
-        if protectedLocal {
-            // Protected external / mechanical local disks never poll on a timer: NSWorkspace mount/unmount/rename drives updates.
+        let protectedDisk = isDiskProtected(config)
+        if protectedDisk {
+            // Protected local/external disks and NAS file shares (SMB/NFS/WebDAV/FTP/SFTP) never poll on a timer:
+            // NSWorkspace mount/unmount events, NWPathMonitor network changes, and explicit playback/browse failures drive updates.
             probeBackoff[config.id] = nil
             nextProbe[config.id] = .distantFuture
         } else {
@@ -327,11 +527,11 @@ extension FreeFuseBackend {
         }) { try? await store.setOnline(state.isOnline, sourceIDs: ids) }
         let event = SourceAvailabilityEvent(connectionID: config.id, availability: state)
         for continuation in availabilityContinuations.values { continuation.yield(event) }
-        // A disk plugged back in may have new files: rescan shares that auto-scan (never while playing,
-        // and skip protected external/mechanical disks unless backgroundScanOnProtectedDisk == true).
-        let skipProtectedAutoScan = protectedLocal && config.indexing?.backgroundScanOnProtectedDisk != true
+        // A disk plugged back in may have new files: rescan shares that explicitly enabled auto-scan
+        // (never while playing, and skip protected disks/NAS unless backgroundScanOnProtectedDisk == true).
+        let skipProtectedAutoScan = protectedDisk && config.indexing?.backgroundScanOnProtectedDisk != true
         if previous?.isOffline == true, state.isOnline, !config.kind.isMediaServer, config.includedInLibrary,
-           config.indexing?.autoScan != false, !skipProtectedAutoScan, activePlayback == 0 {
+           config.indexing?.autoScan == true, !skipProtectedAutoScan, activePlayback == 0 {
             Task { _ = try? await self.scan(connectionID: config.id) }
         }
     }

@@ -20,12 +20,13 @@ final class PeakDetector {
     private var lastPTS: Double = -1
     private var lastFrameID: ObjectIdentifier?
     private var lastHlgPeakNits: Double = 1000
+    private var lastFloorNits: Double = 203
     private var lastResult: PeakMeasurement?
 
     /// Logarithmic/PQ-domain scene-cut threshold (~0.08 PQ ≈ 1.5–2 stops sudden average shift).
     private let sceneCutThreshold: Double = 0.08
-    /// Exponential smoothing factor within a single shot (~15 frames half-life at 24 fps).
-    private let smoothingFactor: Double = 0.92
+    /// Frame-rate-independent exponential decay time constant (seconds) for downward peak relaxation within a shot.
+    private let decayTauSeconds: Double = 0.50
 
     func reset() {
         serial = -1
@@ -37,22 +38,28 @@ final class PeakDetector {
         lastResult = nil
     }
 
-    func measure(_ frame: VideoFrame, hlgPeakNits: Double = 1000) -> PeakMeasurement? {
-        guard frame.color.isHDR, frame.color.dolbyVision == nil else { return nil }
+    func measure(_ frame: VideoFrame, hlgPeakNits: Double = 1000, floorNits: Double = 203.0) -> PeakMeasurement? {
+        guard frame.color.isHDR, frame.color.dolbyVision == nil else {
+            lastFrameID = nil
+            lastResult = nil
+            return nil
+        }
         let safeHLG = hlgPeakNits.isFinite && hlgPeakNits > 10 ? hlgPeakNits : 1000
+        let safeFloor = floorNits.isFinite && floorNits >= 50 ? floorNits : 203.0
         let frameID = ObjectIdentifier(frame)
-        if frameID == lastFrameID, abs(safeHLG - lastHlgPeakNits) < 1e-3, let cached = lastResult {
+        if frameID == lastFrameID, abs(safeHLG - lastHlgPeakNits) < 1e-3, abs(safeFloor - lastFloorNits) < 1e-3, let cached = lastResult {
             return cached
         }
-        if frame.serial != serial || abs(safeHLG - lastHlgPeakNits) >= 1e-3 || (lastPTS >= 0 && abs(frame.pts - lastPTS) > 0.5) {
+        let dt: Double
+        if frame.serial != serial || abs(safeHLG - lastHlgPeakNits) >= 1e-3 || abs(safeFloor - lastFloorNits) >= 1e-3 || (lastPTS >= 0 && abs(frame.pts - lastPTS) > 0.5) {
             serial = frame.serial
             smoothedPeak = nil
             smoothedAvgPQ = nil
             lastFrameAvgPQ = nil
+            dt = 0
+        } else {
+            dt = lastPTS >= 0 ? max(0, min(0.5, frame.pts - lastPTS)) : 0
         }
-        lastPTS = frame.pts
-        lastFrameID = frameID
-        lastHlgPeakNits = safeHLG
 
         let samples: [Double]
         if let buffer = frame.pixelBuffer {
@@ -60,19 +67,26 @@ final class PeakDetector {
         } else if let avFrame = frame.frame {
             samples = sampleSoftware(avFrame.ptr, color: frame.color, hlgPeakNits: safeHLG)
         } else {
+            lastFrameID = nil
+            lastResult = nil
             return smoothedPeak.map { PeakMeasurement(peakNits: $0, avgPQ: smoothedAvgPQ ?? 0) }
         }
 
         guard !samples.isEmpty else {
+            lastFrameID = nil
+            lastResult = nil
             return smoothedPeak.map { PeakMeasurement(peakNits: $0, avgPQ: smoothedAvgPQ ?? 0) }
         }
 
         let avgPQ = samples.reduce(0, +) / Double(samples.count)
         let sorted = samples.sorted()
-        // 99.5th percentile prevents a single noisy specular pixel from crushing an entire dark scene.
-        let p995Index = min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.995))
-        let framePeakPQ = sorted[p995Index]
-        let framePeakNits = max(203.0, ColorMath.pqEOTF(framePeakPQ))
+        // 99.9th percentile on the 48x27 grid rejects 1-2 isolated hot pixels without inflating
+        // from single-pixel impulse spikes, while preserving real small speculars (~0.2% of frame).
+        let p999Index = sorted.count > 1
+            ? min(sorted.count - 2, Int(Double(sorted.count - 1) * 0.999))
+            : 0
+        let p999Nits = ColorMath.pqEOTF(sorted[p999Index])
+        let framePeakNits = max(safeFloor, p999Nits)
 
         let sceneCut = lastFrameAvgPQ.map { abs(avgPQ - $0) >= sceneCutThreshold } ?? true
         lastFrameAvgPQ = avgPQ
@@ -82,16 +96,22 @@ final class PeakDetector {
             smoothedAvgPQ = avgPQ
         } else {
             // Rise immediately when a new highlight appears inside a shot so emerging speculars never clip;
-            // decay smoothly so dark scenes stay stable.
+            // decay smoothly using a frame-rate-independent PTS time constant so 24fps and 60fps behave identically.
+            let alpha = dt > 1e-4 ? exp(-dt / decayTauSeconds) : exp(-(1.0 / 24.0) / decayTauSeconds)
             let prevPeak = smoothedPeak!
             let nextPeak = framePeakNits > prevPeak
                 ? framePeakNits
-                : prevPeak * smoothingFactor + framePeakNits * (1.0 - smoothingFactor)
-            smoothedPeak = max(203.0, nextPeak)
+                : prevPeak * alpha + framePeakNits * (1.0 - alpha)
+            smoothedPeak = max(safeFloor, nextPeak)
             let prevAvg = smoothedAvgPQ ?? avgPQ
-            smoothedAvgPQ = prevAvg * smoothingFactor + avgPQ * (1.0 - smoothingFactor)
+            smoothedAvgPQ = prevAvg * alpha + avgPQ * (1.0 - alpha)
         }
         let result = PeakMeasurement(peakNits: smoothedPeak!, avgPQ: smoothedAvgPQ ?? avgPQ)
+        // Atomically commit cache key + result only after a valid measurement.
+        lastPTS = frame.pts
+        lastFrameID = frameID
+        lastHlgPeakNits = safeHLG
+        lastFloorNits = safeFloor
         lastResult = result
         return result
     }
@@ -120,10 +140,10 @@ final class PeakDetector {
         let bitDepth = is10 ? 10 : (is16 ? 16 : 8)
         let sampleMatrix: ColorMatrix = color.matrix == .bt2020c ? .bt2020nc : color.matrix
         let matrix = ColorMath.yuvToRGB(matrix: sampleMatrix, fullRange: color.fullRange, bitDepth: bitDepth)
-        let rowStep = max(1, height / 18)
-        let colStep = max(1, width / 32)
+        let rowStep = max(1, height / 27)
+        let colStep = max(1, width / 48)
         var out: [Double] = []
-        out.reserveCapacity(600)
+        out.reserveCapacity(1400)
 
         func readPlane(_ ptr: UnsafeMutableRawPointer, _ index: Int) -> Float {
             if is10 { return Float(ptr.load(fromByteOffset: index * 2, as: UInt16.self) >> 6) / 1023.0 }
@@ -188,10 +208,10 @@ final class PeakDetector {
             return Float(base[offset]) / 255.0
         }
 
-        let rowStep = max(1, h / 18)
-        let colStep = max(1, w / 32)
+        let rowStep = max(1, h / 27)
+        let colStep = max(1, w / 48)
         var out: [Double] = []
-        out.reserveCapacity(600)
+        out.reserveCapacity(1400)
         for row in stride(from: rowStep / 2, to: h, by: rowStep) {
             let yRow = p0.advanced(by: row * ls0)
             let cRow = min(ch - 1, (row * ch) / h)

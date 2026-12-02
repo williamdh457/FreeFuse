@@ -9,6 +9,35 @@ public protocol ByteSource: AnyObject, Sendable {
     func cancel()
 }
 
+/// Optional streaming read extension for random-access byte sources (such as `HTTPSource`).
+/// Delivers bytes incrementally from a single underlying request as they arrive, avoiding
+/// per-subchunk round-trip overhead while still waking consumers on the first received bytes.
+public protocol StreamingByteSource: ByteSource {
+    /// Streams up to `count` bytes starting at `offset`, invoking `onChunk` incrementally
+    /// as data arrives.
+    ///
+    /// Cancelling `cancellationToken` or returning `false` from `onChunk` aborts only this
+    /// in-flight request (throwing `HTTPSourceError.cancelled`) without cancelling the source.
+    @discardableResult
+    func readStreaming(
+        at offset: Int64,
+        count: Int,
+        cancellationToken: CancellationToken?,
+        onChunk: @escaping @Sendable (Data) -> Bool
+    ) throws -> Int
+}
+
+public extension StreamingByteSource {
+    @discardableResult
+    func readStreaming(
+        at offset: Int64,
+        count: Int,
+        onChunk: @escaping @Sendable (Data) -> Bool
+    ) throws -> Int {
+        try readStreaming(at: offset, count: count, cancellationToken: nil, onChunk: onChunk)
+    }
+}
+
 public final class FileSource: ByteSource, @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()

@@ -53,9 +53,12 @@ final class PlayerInteractionView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        player?.isMouseInsideWindow = true
-        player?.flashControls()
-        if let player, player.isInDiscMenu, let pt = normalizedVideoPoint(for: event) {
+        guard let player else { return }
+        player.isMouseInsideWindow = true
+        if !isPointInSidebar(event.locationInWindow, player: player) {
+            player.flashControls()
+        }
+        if player.isInDiscMenu, let pt = normalizedVideoPoint(for: event) {
             player.discMenuMouseMoved(normalized: pt)
         }
     }
@@ -151,8 +154,17 @@ final class PlayerInteractionView: NSView {
 
     // MARK: - Scroll Wheel (Volume & Seek)
 
+    private func isPointInSidebar(_ locationInWindow: NSPoint, player: PlayerController) -> Bool {
+        guard player.sidebar != .none else { return false }
+        if player.isHoveringSidebar { return true }
+        let local = convert(locationInWindow, from: nil)
+        return local.x >= bounds.width - PlayerOverlayLayout.sidebarWidth
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard let player else { return }
+        // Never hijack scroll wheel events originating inside the right sidebar (including overscroll bounce).
+        if isPointInSidebar(event.locationInWindow, player: player) { return }
         let dx = event.scrollingDeltaX
         let dy = event.scrollingDeltaY
         if abs(dy) >= abs(dx), abs(dy) > 0.2 {
@@ -174,6 +186,7 @@ final class PlayerInteractionView: NSView {
 
     override func magnify(with event: NSEvent) {
         guard let player else { return }
+        if isPointInSidebar(event.locationInWindow, player: player) { return }
         if event.phase == .began {
             pinchBaseZoom = player.zoom
         }
@@ -270,13 +283,22 @@ final class PlayerInteractionView: NSView {
         // Secondary Subtitle
         let secSubItem = NSMenuItem(title: "第二字幕", action: nil, keyEquivalent: "")
         let secSubMenu = NSMenu(title: "第二字幕")
-        secSubMenu.addItem(makeItem("关", checked: player.selectedSecondarySubtitle == nil) { player.selectSecondarySubtitle(nil) })
+        secSubMenu.addItem(makeItem("关", checked: !player.secondarySubtitleEnabled || player.selectedSecondarySubtitle == nil) {
+            player.setSecondarySubtitleEnabled(false)
+        })
         for t in player.subtitleOptions where t.source != player.selectedSubtitle {
             let title = t.detail.isEmpty ? t.title : "\(t.title)（\(t.detail)）"
-            secSubMenu.addItem(makeItem(title, checked: t.source == player.selectedSecondarySubtitle) {
+            secSubMenu.addItem(makeItem(title, checked: player.secondarySubtitleEnabled && t.source == player.selectedSecondarySubtitle) {
                 player.selectSecondarySubtitle(t.source)
             })
         }
+        secSubMenu.addItem(.separator())
+        secSubMenu.addItem(makeItem("顶部显示（默认）", checked: !player.secondarySubtitleAtBottom) {
+            player.setSecondarySubtitleLayout(atBottom: false)
+        })
+        secSubMenu.addItem(makeItem("底部双行显示", checked: player.secondarySubtitleAtBottom) {
+            player.setSecondarySubtitleLayout(atBottom: true)
+        })
         secSubMenu.addItem(.separator())
         secSubMenu.addItem(makeItem("载入第二外挂字幕…") { player.loadExternalSecondarySubtitle() })
         secSubItem.submenu = secSubMenu

@@ -13,35 +13,44 @@ struct MovieDetailView: View {
     @State private var versions: [MediaVersion] = []
     @State private var external: [ExternalRating] = []
     @State private var ensuredDetailsFileIDs: Set<Int64> = []
+    @State private var probingFileID: Int64? = nil
 
     var body: some View {
         ScrollView {
             if let d = detail {
                 VStack(alignment: .leading, spacing: 0) {
                     let resume = d.playback.flatMap { !$0.isWatched && $0.position > 5 ? $0.position : nil }
+                    let effectiveSelected = effectiveSelectedVersion(d)
+                    let effectiveSelectedID = effectiveSelected?.file.id
                     let currentVer = currentVersion(d)
                     let currentFileID = currentVer?.file.id
                     let versionDownloaded = model.offlineDownload(for: .movie(movieID), fileID: currentFileID)
-                    let canPlayOffline = selectedVersion != nil
+                    let canPlayOffline = effectiveSelectedID != nil
                         ? (versionDownloaded != nil)
                         : (model.offlineDownload(for: .movie(movieID)) != nil)
                     let offline = canPlayOffline
                         ? nil
-                        : model.offlineReason(selectedVersion != nil ? (currentVer.map { [$0] } ?? []) : allVersions(d))
+                        : model.offlineReason(effectiveSelected.map { [$0] } ?? allVersions(d))
+                    let playableNow = canPlayOffline || allVersions(d).contains(where: { !$0.file.isMissing })
+                    let loadingTech = currentVer?.isPlayable == true && currentFileID != nil && probingFileID == currentFileID && currentVer?.file.probeState == "deferred"
                     PrePlayHero(backdrop: d.movie.heroBackdrop, wash: d.movie.posterSource, logo: d.movie.logo,
                                 title: d.movie.title,
                                 heading: d.movie.tagline,
                                 facts: facts(d), badges: badges(d, downloaded: versionDownloaded != nil),
+                                loadingBadges: loadingTech,
                                 overview: d.movie.overview, ratings: ratings(d),
-                                playTitle: offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
+                                playTitle: !playableNow ? "不可用" : offline ?? (resume == nil ? "播放" : "继续播放"),
+                                playDetail: (playableNow && offline == nil) ? resume.map(formatTime) : nil,
                                 progress: resume.flatMap { r in currentVer?.file.duration.map { r / max($0, 1) } },
-                                playDisabled: offline != nil,
-                                restart: resume == nil || offline != nil ? nil : { model.play(.movie(movieID), fileID: selectedVersion, startOverride: 0) },
-                                play: { if let offline { model.lastError = offline + "。接回硬盘或恢复连接后即可播放。" } else { model.play(.movie(movieID), fileID: selectedVersion) } }) {
-                        actions(d, resuming: resume != nil)
+                                playDisabled: !playableNow || offline != nil,
+                                restart: (resume == nil || !playableNow || offline != nil) ? nil : { playMovie(d, start: 0) },
+                                play: { if let offline { model.lastError = offline + "。接回硬盘或恢复连接后即可播放。" } else if playableNow { playMovie(d, start: nil) } }) {
+                        actions(d)
                     }
                     VStack(alignment: .leading, spacing: 30) {
-                        if allVersions(d).count > 1 { VersionPicker(versions: allVersions(d), selection: $selectedVersion) }
+                        if visibleVersions(d).count > 1 {
+                            VersionPicker(versions: visibleVersions(d), selection: $selectedVersion, isDownloaded: isVersionDownloaded)
+                        }
                         if !d.cast.isEmpty { CastRow(cast: d.crew.filter { $0.role == .director } + d.cast) }
                         if !d.extras.isEmpty { ExtrasRow(extras: d.extras) }
                         if !shownCollections(d.collections).isEmpty {
@@ -57,7 +66,7 @@ struct MovieDetailView: View {
                                 }
                             }
                         }
-                        if let v = currentVersion(d) { TechInfo(file: v.file) }
+                        if let v = currentVersion(d) { TechInfo(file: v.file, isLoadingDetails: v.isPlayable && v.file.id != nil && probingFileID == v.file.id && v.file.probeState == "deferred") }
                     }
                     .padding(.horizontal, 44).padding(.top, 8).padding(.bottom, 40)
                 }
@@ -86,32 +95,95 @@ struct MovieDetailView: View {
             }
         }
         .task(id: model.refreshToken) {
-            detail = try? await model.store.movieDetail(id: movieID)
-            versions = (try? await model.store.versions(of: .movie(movieID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
-            if let s = selectedVersion, !versions.contains(where: { $0.file.id == s && $0.isPlayable }) { selectedVersion = nil }
+            let scope = model.resolvedScope
+            async let d = try? model.store.movieDetail(id: movieID, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+            async let v = (try? model.store.versions(of: .movie(movieID), prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)) ?? []
+            let (loadedDetail, loadedVersions) = await (d, v)
+            detail = loadedDetail
+            versions = loadedVersions
+            if let s = selectedVersion, !loadedVersions.contains(where: { $0.file.id == s && isEffectivelyPlayable($0) }) { selectedVersion = nil }
         }
         .task(id: movieID) {
-            if await model.backend.enrichPresentation(.movie(movieID)) { detail = try? await model.store.movieDetail(id: movieID) }
+            if await model.backend.enrichPresentation(.movie(movieID)) {
+                let scope = model.resolvedScope
+                detail = try? await model.store.movieDetail(id: movieID, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+            }
         }
-        .task(id: "\(movieID)-\(selectedVersion ?? -1)-\(detail?.movie.id ?? -1)") {
-            guard let d = detail, let file = currentVersion(d)?.file, let fid = file.id,
-                  file.probeState == "deferred", !ensuredDetailsFileIDs.contains(fid) else { return }
+        .task(id: "\(movieID)-\(detail.flatMap { currentVersion($0)?.file.id } ?? -1)-\(detail.flatMap { currentVersion($0)?.isPlayable } == true ? 1 : 0)") {
+            guard let d = detail, let ver = currentVersion(d), ver.isPlayable,
+                  let fid = ver.file.id, ver.file.probeState == "deferred",
+                  !ensuredDetailsFileIDs.contains(fid) else { return }
+            let indicatorTask = Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                probingFileID = fid
+            }
+            defer {
+                indicatorTask.cancel()
+                if probingFileID == fid { probingFileID = nil }
+            }
+            let result = try? await model.backend.ensureTechnicalDetails(fileID: fid)
+            guard !Task.isCancelled else { return }
             ensuredDetailsFileIDs.insert(fid)
-            if (try? await model.backend.ensureTechnicalDetails(fileID: fid)) != nil {
-                detail = try? await model.store.movieDetail(id: movieID)
-                versions = (try? await model.store.versions(of: .movie(movieID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
+            if result != nil {
+                let scope = model.resolvedScope
+                async let refreshedDetail = try? model.store.movieDetail(id: movieID, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+                async let refreshedVersions = try? model.store.versions(of: .movie(movieID), prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+                let (d2, v2) = await (refreshedDetail, refreshedVersions)
+                guard !Task.isCancelled else { return }
+                if let d2 { detail = d2 }
+                if let v2 { versions = v2 }
             }
         }
         .task(id: "\(movieID)-\(model.prefs.showExternalRatings)-\(model.prefs.ratingSources.joined(separator: ","))") {
             if model.prefs.showsRatings(series: false), let q = await model.backend.ratingQuery(for: .movie(movieID)) { external = await model.backend.externalRatings(q, sources: Set(model.prefs.ratingSources)) }
         }
+        .onChange(of: model.downloadItems) { _, _ in
+            if let d = detail, selectedVersion != nil, effectiveSelectedVersion(d) == nil {
+                selectedVersion = nil
+            }
+        }
     }
 
     private func allVersions(_ d: MovieDetail) -> [MediaVersion] { versions.isEmpty ? d.versions : versions }
 
+    private func isVersionDownloaded(_ v: MediaVersion) -> Bool {
+        model.offlineDownload(for: .movie(movieID), fileID: v.file.id) != nil
+    }
+
+    private func isEffectivelyPlayable(_ v: MediaVersion) -> Bool {
+        v.isPlayable || isVersionDownloaded(v)
+    }
+
+    /// Hide offline copies when at least one online or locally downloaded copy exists.
+    private func visibleVersions(_ d: MovieDetail) -> [MediaVersion] {
+        let all = allVersions(d).filter { !$0.file.isMissing }
+        let usable = all.filter(isEffectivelyPlayable)
+        return usable.isEmpty ? all : usable
+    }
+
+    private func effectiveSelectedVersion(_ d: MovieDetail) -> MediaVersion? {
+        guard let sid = selectedVersion else { return nil }
+        return visibleVersions(d).first { $0.file.id == sid && isEffectivelyPlayable($0) }
+    }
+
     private func currentVersion(_ d: MovieDetail) -> MediaVersion? {
+        if let explicit = effectiveSelectedVersion(d) { return explicit }
         let all = allVersions(d)
-        return all.first { $0.file.id == selectedVersion } ?? all.first(where: \.isPlayable) ?? all.first { !$0.file.isMissing } ?? all.first
+        return all.first(where: isEffectivelyPlayable) ?? all.first { !$0.file.isMissing } ?? all.first
+    }
+
+    private func playMovie(_ d: MovieDetail, start: Double?) {
+        let effectiveSelected = effectiveSelectedVersion(d)
+        let currentVer = currentVersion(d)
+        let currentFileID = currentVer?.file.id
+        let download = model.offlineDownload(for: .movie(movieID), fileID: currentFileID)
+            ?? (effectiveSelected == nil ? model.offlineDownload(for: .movie(movieID)) : nil)
+        if let dl = download, !(currentVer?.isPlayable ?? false) {
+            model.playDownload(dl, startOverride: start)
+        } else {
+            model.play(.movie(movieID), fileID: effectiveSelected?.file.id, startOverride: start)
+        }
     }
 
     private func facts(_ d: MovieDetail) -> [String] {
@@ -137,14 +209,16 @@ struct MovieDetailView: View {
         var b: [String] = []
         if downloaded { b.append("已下载（离线可用）") }
         guard let f = currentVersion(d)?.file else { return b }
-        b.append(ResolutionClass(width: f.width, height: f.height).displayName)
+        if f.width != nil || f.height != nil {
+            b.append(ResolutionClass(width: f.width, height: f.height).displayName)
+        }
         if let h = f.hdrType, h != .sdr { b.append(h.displayName) }
         if let a = f.audioCodec { b.append(a.uppercased()) }
         if let c = f.audioChannels { b.append(c >= 8 ? "7.1" : c >= 6 ? "5.1" : c == 2 ? "立体声" : "\(c)ch") }
         return b
     }
 
-    @ViewBuilder private func actions(_ d: MovieDetail, resuming: Bool) -> some View {
+    @ViewBuilder private func actions(_ d: MovieDetail) -> some View {
         let watched = d.playback?.isWatched ?? false
         HeroActionButtons(ref: .movie(movieID), watched: watched, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
                           localTrailer: d.extras.first(where: { $0.kind == .trailer }), onlineTrailer: d.movie.trailerURL.flatMap(URL.init(string:)))
@@ -225,18 +299,37 @@ struct ExtrasRow: View {
 
 struct TechInfo: View {
     let file: MediaFile
+    var isLoadingDetails = false
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(title: "文件信息")
             Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 8) {
                 row("文件", file.fileName)
                 row("容器", file.container?.uppercased())
-                row("视频", [file.videoCodec?.uppercased(), file.width.flatMap { w in file.height.map { "\(w)×\($0)" } }, file.hdrType?.displayName].compactMap { $0 }.joined(separator: " · "))
-                row("音频", [file.audioCodec?.uppercased(), file.audioChannels.map { "\($0) 声道" }].compactMap { $0 }.joined(separator: " · "))
+                let resolution = file.width.flatMap { w in file.height.map { "\(w)×\($0)" } }
+                let hdrDisplay: String? = {
+                    guard let hdr = file.hdrType else { return nil }
+                    if file.probeState == "deferred" { return nil }
+                    if hdr == .sdr && file.videoCodec == nil && resolution == nil { return nil }
+                    return hdr.displayName
+                }()
+                let videoSpec = [file.videoCodec?.uppercased(), resolution, hdrDisplay].compactMap { $0 }.joined(separator: " · ")
+                let audioSpec = [file.audioCodec?.uppercased(), file.audioChannels.map { "\($0) 声道" }].compactMap { $0 }.joined(separator: " · ")
+                if !videoSpec.isEmpty {
+                    row("视频", videoSpec)
+                } else if isLoadingDetails {
+                    GridRow { Text("视频").foregroundStyle(.secondary); SubtleSpecBar(width: 140) }
+                }
+                if !audioSpec.isEmpty {
+                    row("音频", audioSpec)
+                } else if isLoadingDetails {
+                    GridRow { Text("音频").foregroundStyle(.secondary); SubtleSpecBar(width: 96) }
+                }
                 row("码率", file.bitRate.map { String(format: "%.1f Mbps", Double($0) / 1_000_000) })
                 row("时长", file.duration.map(formatTime))
                 row("大小", formatBytes(file.size))
             }
+            .animation(.easeInOut(duration: 0.25), value: isLoadingDetails)
             .font(.system(size: 13))
             .padding(16)
             .frame(maxWidth: 720, alignment: .leading)
@@ -266,6 +359,7 @@ struct SeriesDetailView: View {
     /// `nil` = 全部（聚合）；non-nil = 聚焦本季中的单个来源（仍显示全季，缺失集提示切源或切回聚合）。
     @State private var selectedSourceID: Int64? = nil
     @State private var ensuredDetailsFileIDs: Set<Int64> = []
+    @State private var probingFileID: Int64? = nil
 
     init(seriesID: Int64, initialSeason: Int? = nil) {
         self.seriesID = seriesID
@@ -297,14 +391,27 @@ struct SeriesDetailView: View {
                 }
             }
         }
-        return counts.compactMap { sid, count in
+        let priorityMap: [Int64: Int] = {
+            var map: [Int64: Int] = [:]
+            for (idx, sid) in model.resolvedScope.sourcePriority.enumerated() where map[sid] == nil {
+                map[sid] = idx
+            }
+            return map
+        }()
+        let all = counts.compactMap { sid, count -> SeasonSourceSummary? in
             guard let m = meta[sid] else { return nil }
             return SeasonSourceSummary(id: sid, name: m.name, symbol: m.symbol, episodeCount: count, isOnline: m.online)
         }.sorted { a, b in
             if a.isOnline != b.isOnline { return a.isOnline }
+            let pa = priorityMap[a.id] ?? Int.max
+            let pb = priorityMap[b.id] ?? Int.max
+            if pa != pb { return pa < pb }
             if a.episodeCount != b.episodeCount { return a.episodeCount > b.episodeCount }
             return a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
+        // Hide offline sources whenever at least one online source exists for this season.
+        let online = all.filter(\.isOnline)
+        return online.isEmpty ? all : online
     }
 
     var body: some View {
@@ -315,9 +422,6 @@ struct SeriesDetailView: View {
                     VStack(alignment: .leading, spacing: 30) {
                         VStack(alignment: .leading, spacing: 14) {
                             seasonBar(d)
-                            if seasonSources.count >= 2 {
-                                sourceBar
-                            }
                             ScrollViewReader { proxy in
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     LazyHStack(alignment: .top, spacing: 18) {
@@ -348,20 +452,102 @@ struct SeriesDetailView: View {
             }
         }
         .task(id: model.refreshToken) {
-            detail = try? await model.store.seriesDetail(id: seriesID)
-            next = await model.nextEpisodeToPlay(seriesID: seriesID)
-            if season == nil { season = next?.episode.seasonNumber ?? detail?.seasons.first?.season.seasonNumber }
+            async let dTask = try? model.store.seriesDetail(id: seriesID)
+            async let nTask = model.nextEpisodeToPlay(seriesID: seriesID)
+            let (loadedDetail, loadedNext) = await (dTask, nTask)
+            guard !Task.isCancelled else { return }
+            let targetSeason = season ?? loadedNext?.episode.seasonNumber ?? loadedDetail?.seasons.first?.season.seasonNumber
+            let loadedEpisodes: [EpisodeListItem]?
+            if let s = targetSeason {
+                let scope = model.resolvedScope
+                loadedEpisodes = (try? await model.store.episodes(seriesID: seriesID, season: s, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)) ?? []
+            } else {
+                loadedEpisodes = nil
+            }
+            guard !Task.isCancelled else { return }
+            detail = loadedDetail
+            next = loadedNext
+            if season == nil {
+                season = targetSeason
+                if let loadedEpisodes { episodes = loadedEpisodes }
+            } else if season == targetSeason, let loadedEpisodes {
+                episodes = loadedEpisodes
+            }
+        }
+        .task(id: season) {
             await loadEpisodes()
         }
-        .onChange(of: season) { _, _ in Task { await loadEpisodes() } }
         .task(id: seriesID) {
-            if await model.backend.enrichPresentation(.series(seriesID)) { detail = try? await model.store.seriesDetail(id: seriesID) }
+            async let presentationUpdated = model.backend.enrichPresentation(.series(seriesID))
+            async let episodesBackfilled = model.backend.ensureSeriesEpisodeMetadataIfNeeded(seriesID: seriesID)
+            let (pres, epMeta) = await (presentationUpdated, episodesBackfilled)
+            guard !Task.isCancelled else { return }
+            if epMeta {
+                model.bump()
+            } else if pres {
+                detail = try? await model.store.seriesDetail(id: seriesID)
+            }
         }
         .task(id: "\(seriesID)-\(season ?? -1)-\(model.prefs.showExternalRatings)-\(model.prefs.ratingSources.joined(separator: ","))") {
             // Douban rates every season separately: follow the season pill.
             guard model.prefs.showsRatings(series: true), let season else { return }
             if let q = await model.backend.ratingQuery(for: .series(seriesID), season: season) { external = await model.backend.externalRatings(q, sources: Set(model.prefs.ratingSources)) }
         }
+        .task(id: "\(seriesID)-\(heroPreferredVersion().display?.file.id ?? -1)-\(heroPreferredVersion().display?.isPlayable == true ? 1 : 0)") {
+            guard let ver = heroPreferredVersion().display, ver.isPlayable,
+                  let fid = ver.file.id, ver.file.probeState == "deferred",
+                  !ensuredDetailsFileIDs.contains(fid) else { return }
+            let indicatorTask = Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                probingFileID = fid
+            }
+            defer {
+                indicatorTask.cancel()
+                if probingFileID == fid { probingFileID = nil }
+            }
+            let result = try? await model.backend.ensureTechnicalDetails(fileID: fid)
+            guard !Task.isCancelled else { return }
+            ensuredDetailsFileIDs.insert(fid)
+            if result != nil {
+                if let s = season {
+                    let scope = model.resolvedScope
+                    let refreshed = try? await model.store.episodes(seriesID: seriesID, season: s, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+                    guard !Task.isCancelled else { return }
+                    if season == s, let refreshed {
+                        episodes = refreshed
+                    }
+                }
+                let refreshedNext = await model.nextEpisodeToPlay(seriesID: seriesID)
+                guard !Task.isCancelled else { return }
+                if let refreshedNext { next = refreshedNext }
+            }
+        }
+    }
+
+    /// Active source filter; automatically falls back to `nil` (aggregated) whenever the source
+    /// switcher is hidden (≤ 1 online source or all offline) or the selected source is absent.
+    private var effectiveSourceID: Int64? {
+        guard let sid = selectedSourceID else { return nil }
+        let sources = seasonSources
+        guard sources.count >= 2, sources.contains(where: \.isOnline),
+              sources.contains(where: { $0.id == sid }) else { return nil }
+        return sid
+    }
+
+    private func heroPreferredVersion() -> (scoped: MediaVersion?, display: MediaVersion?, missingInSource: Bool) {
+        guard let n = next else { return (nil, nil, false) }
+        let available = n.versions.filter { !$0.file.isMissing }
+        if let sid = effectiveSourceID {
+            let scoped = available.filter { $0.file.sourceID == sid }
+            if scoped.isEmpty && !available.isEmpty {
+                return (nil, defaultVersion(for: n, scopedVersions: available), true)
+            }
+            let ver = defaultVersion(for: n, scopedVersions: scoped)
+            return (ver, ver, false)
+        }
+        let ver = defaultVersion(for: n, scopedVersions: available)
+        return (ver, ver, false)
     }
 
     private func allWatched(_ d: SeriesDetail) -> Bool {
@@ -369,9 +555,17 @@ struct SeriesDetailView: View {
     }
 
     private func defaultVersion(for e: EpisodeListItem, scopedVersions: [MediaVersion]) -> MediaVersion? {
-        if selectedSourceID == nil, let preferred = model.resolvedScope.preferredSourceIDs,
+        if effectiveSourceID == nil, let preferred = model.resolvedScope.preferredSourceIDs,
            let match = scopedVersions.first(where: { $0.isPlayable && preferred.contains($0.file.sourceID) }) {
             return match
+        }
+        if effectiveSourceID == nil, !model.resolvedScope.sourcePriority.isEmpty {
+            let playable = scopedVersions.filter(\.isPlayable)
+            for sid in model.resolvedScope.sourcePriority {
+                if let match = playable.first(where: { $0.file.sourceID == sid }) {
+                    return match
+                }
+            }
         }
         return scopedVersions.first(where: \.isPlayable) ?? scopedVersions.first
     }
@@ -379,25 +573,53 @@ struct SeriesDetailView: View {
     @ViewBuilder private func hero(_ d: SeriesDetail) -> some View {
         let watchedAll = allWatched(d)
         let resume = next?.playback.flatMap { $0.position > 5 && !$0.isWatched ? $0.position : nil }
-        let preferredVersion = next.flatMap { n in
-            let available = n.versions.filter { !$0.file.isMissing }
-            let scoped = selectedSourceID.map { sid in available.filter { $0.file.sourceID == sid } } ?? available
-            return defaultVersion(for: n, scopedVersions: scoped)
-        }
-        let duration = preferredVersion?.file.duration
-        let nextDownloaded = next.map { model.isDownloaded(episodeID: $0.id) } ?? false
+        let resolved = heroPreferredVersion()
+        let preferredVersion = resolved.scoped
+        let displayVersion = resolved.display
+        let nextMissingInSource = resolved.missingInSource
+        let duration = displayVersion?.file.duration
+        let nextDownload = next.flatMap { model.offlineDownload(for: .episode($0.id)) }
+        let nextDownloaded = nextDownload != nil
+        let nextBlockedBySource = nextMissingInSource && !nextDownloaded
+        let useNextOfflineDownload = nextDownload != nil && (nextMissingInSource || !(displayVersion?.isPlayable ?? false) || (effectiveSourceID != nil && !(preferredVersion?.isPlayable ?? false)))
         let offline = (!nextDownloaded && next == nil && episodes.contains(where: \.isOffline)) ? model.offlineReason(episodes.flatMap(\.versions)) : nil
+        let loadingTech = displayVersion?.isPlayable == true && displayVersion?.file.id != nil && probingFileID == displayVersion?.file.id && displayVersion?.file.probeState == "deferred"
+        let playTitle: String = {
+            if nextBlockedBySource { return "此来源无此集" }
+            if nextMissingInSource && nextDownloaded { return resume == nil ? "播放（已下载）" : "继续播放" }
+            return offline ?? (resume == nil ? "播放" : "继续播放")
+        }()
+        let playDisabled = next == nil || offline != nil || nextBlockedBySource
         PrePlayHero(backdrop: d.series.heroBackdrop, wash: d.series.posterSource, logo: d.series.logo, title: d.series.title,
                     heading: next.map { "S\($0.episode.seasonNumber) • E\($0.episode.episodeNumber)" + ($0.episode.title.map { " - \($0)" } ?? "") },
-                    facts: heroFacts(d, version: preferredVersion), badges: heroBadges(version: preferredVersion, downloaded: nextDownloaded),
+                    facts: heroFacts(d, version: displayVersion), badges: heroBadges(version: displayVersion, downloaded: nextDownloaded),
+                    loadingBadges: loadingTech,
                     overview: next?.episode.overview ?? d.series.overview,
                     ratings: ratings(d),
-                    playTitle: offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: resume.map(formatTime),
+                    playTitle: playTitle, playDetail: nextBlockedBySource ? nil : resume.map(formatTime),
                     progress: resume.flatMap { r in duration.map { r / max($0, 1) } },
-                    playDisabled: next == nil || offline != nil,
+                    playDisabled: playDisabled,
                     spoiler: model.prefs.hideSpoilers && next?.episode.overview != nil && !(next?.isWatched ?? true) && resume == nil,
-                    restart: next.flatMap { n in resume == nil ? nil : { playEpisode(n, explicitVersion: selectedSourceID != nil ? preferredVersion : nil, start: 0) } },
-                    play: { if let next { playEpisode(next, explicitVersion: selectedSourceID != nil ? preferredVersion : nil) } else if let offline { model.lastError = offline } }) {
+                    restart: next.flatMap { n in
+                        (resume == nil || nextBlockedBySource) ? nil : {
+                            if useNextOfflineDownload, let dl = nextDownload {
+                                playDownloadedEpisode(n, download: dl, start: 0)
+                            } else {
+                                playEpisode(n, explicitVersion: (effectiveSourceID != nil && !nextMissingInSource) ? preferredVersion : nil, start: 0)
+                            }
+                        }
+                    },
+                    play: {
+                        guard !nextBlockedBySource else { return }
+                        if let next {
+                            if useNextOfflineDownload, let dl = nextDownload {
+                                playDownloadedEpisode(next, download: dl)
+                            } else {
+                                playEpisode(next, explicitVersion: (effectiveSourceID != nil && !nextMissingInSource) ? preferredVersion : nil)
+                            }
+                        } else if let offline { model.lastError = offline }
+                    },
+                    playAccessory: { sourceSwitcherButton }) {
             HeroActionButtons(ref: .series(seriesID), watched: watchedAll, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
                               localTrailer: d.extras.first(where: { $0.kind == .trailer }), onlineTrailer: d.series.trailerURL.flatMap(URL.init(string:)))
         }
@@ -420,7 +642,9 @@ struct SeriesDetailView: View {
         var b: [String] = []
         if downloaded { b.append("已下载（离线可用）") }
         guard let f = version?.file else { return b }
-        b.append(ResolutionClass(width: f.width, height: f.height).displayName)
+        if f.width != nil || f.height != nil {
+            b.append(ResolutionClass(width: f.width, height: f.height).displayName)
+        }
         if let h = f.hdrType, h != .sdr { b.append(h.displayName) }
         return b
     }
@@ -438,27 +662,17 @@ struct SeriesDetailView: View {
     }
 
     private func loadEpisodes() async {
-        guard let season else { return }
-        episodes = (try? await model.store.episodes(seriesID: seriesID, season: season)) ?? []
-        if let sid = selectedSourceID, !seasonSources.contains(where: { $0.id == sid }) {
-            selectedSourceID = nil
-        }
-        if let file = next?.versions.first(where: { !$0.file.isMissing })?.file,
-           let fid = file.id,
-           file.probeState == "deferred",
-           !ensuredDetailsFileIDs.contains(fid) {
-            ensuredDetailsFileIDs.insert(fid)
-            if (try? await model.backend.ensureTechnicalDetails(fileID: fid)) != nil {
-                episodes = (try? await model.store.episodes(seriesID: seriesID, season: season)) ?? episodes
-                next = await model.nextEpisodeToPlay(seriesID: seriesID)
-            }
-        }
+        guard let targetSeason = season else { return }
+        let scope = model.resolvedScope
+        let loaded = (try? await model.store.episodes(seriesID: seriesID, season: targetSeason, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)) ?? []
+        guard !Task.isCancelled, season == targetSeason else { return }
+        episodes = loaded
     }
 
     private func playEpisode(_ e: EpisodeListItem, explicitVersion: MediaVersion? = nil, start: Double? = nil) {
-        let preferredSourceID = explicitVersion?.file.sourceID ?? selectedSourceID
+        let preferredSourceID = explicitVersion?.file.sourceID ?? effectiveSourceID
         let explicitFileID: Int64? = explicitVersion?.file.id
-            ?? (selectedSourceID.flatMap { sid in e.versions.first(where: { $0.file.sourceID == sid && $0.isPlayable })?.file.id })
+            ?? (effectiveSourceID.flatMap { sid in e.versions.first(where: { $0.file.sourceID == sid && $0.isPlayable })?.file.id })
         Task {
             let rest = await model.followingEpisodes(after: e.id, preferredSourceID: preferredSourceID)
             model.play(.episode(e.id), fileID: explicitFileID, preferredSourceID: preferredSourceID,
@@ -466,55 +680,57 @@ struct SeriesDetailView: View {
         }
     }
 
-    private var sourceBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                sourcePill(title: "全部（聚合）", count: episodes.count, symbol: "square.stack.3d.up",
-                           online: nil, selected: selectedSourceID == nil) {
-                    selectedSourceID = nil
-                }
-                ForEach(seasonSources) { src in
-                    sourcePill(title: src.isOnline ? src.name : "\(src.name)（离线）", count: src.episodeCount,
-                               symbol: src.symbol, online: src.isOnline, selected: selectedSourceID == src.id) {
-                        selectedSourceID = src.id
-                    }
-                }
-            }.padding(.vertical, 2)
+    private func playDownloadedEpisode(_ e: EpisodeListItem, download: DownloadItem, start: Double? = nil) {
+        let preferredSourceID = effectiveSourceID
+        Task {
+            let rest = await model.followingEpisodes(after: e.id, preferredSourceID: preferredSourceID)
+            model.playDownload(download, startOverride: start, queue: rest)
         }
     }
 
-    private func sourcePill(title: String, count: Int, symbol: String, online: Bool?, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let online {
-                    Circle().fill(online ? Color.green : Color.secondary.opacity(0.6)).frame(width: 6, height: 6)
+    /// 50×50 frosted round dropdown beside PlayCapsule; hidden when ≤ 1 online source is available.
+    @ViewBuilder
+    private var sourceSwitcherButton: some View {
+        let sources = seasonSources
+        if sources.count >= 2, sources.contains(where: \.isOnline) {
+            let active = effectiveSourceID.flatMap { sid in sources.first(where: { $0.id == sid }) }
+            PlayAccessoryCircleMenu(
+                symbol: active?.symbol ?? "square.stack.3d.up",
+                help: active.map { "来源：\($0.name)（点击切换）" } ?? "来源：全部（聚合）（点击切换）",
+                active: active != nil
+            ) {
+                Button { selectedSourceID = nil } label: {
+                    Label("全部（聚合） · \(episodes.count) 集",
+                          systemImage: effectiveSourceID == nil ? "checkmark" : "square.stack.3d.up")
                 }
-                Image(systemName: symbol).font(.system(size: 11, weight: .medium))
-                Text(title).font(.system(size: 12, weight: selected ? .semibold : .medium)).lineLimit(1)
-                Text("\(count)集").font(.system(size: 11)).foregroundStyle(selected ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                Divider()
+                ForEach(sources) { src in
+                    Button { selectedSourceID = src.id } label: {
+                        Label("\(src.name) · \(src.episodeCount) 集",
+                              systemImage: effectiveSourceID == src.id ? "checkmark" : src.symbol)
+                    }
+                }
             }
-            .padding(.horizontal, 11).padding(.vertical, 5.5)
-            .foregroundStyle(selected ? .white : .primary)
-            .background(selected ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Color.primary.opacity(0.06)), in: Capsule())
-            .overlay(Capsule().strokeBorder(selected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 0.5))
         }
-        .buttonStyle(.plain)
     }
 
     private func episodeCard(_ e: EpisodeListItem, series: Series) -> some View {
         let allVersions = e.versions.filter { !$0.file.isMissing }
-        let scopedVersions = selectedSourceID.map { sid in allVersions.filter { $0.file.sourceID == sid } } ?? allVersions
-        let missingInSource = selectedSourceID != nil && !allVersions.isEmpty && scopedVersions.isEmpty
+        let onlineVersions = allVersions.filter(\.isPlayable)
+        let visibleVersions = onlineVersions.isEmpty ? allVersions : onlineVersions
+        let scopedVersions = effectiveSourceID.map { sid in visibleVersions.filter { $0.file.sourceID == sid } } ?? visibleVersions
+        let missingInSource = effectiveSourceID != nil && !visibleVersions.isEmpty && scopedVersions.isEmpty
         let activeVersion = defaultVersion(for: e, scopedVersions: scopedVersions)
-        let epDownloaded = model.isDownloaded(episodeID: e.id)
+        let epDownload = model.offlineDownload(for: .episode(e.id))
+        let epDownloaded = epDownload != nil
         let epHasNonLocal = allVersions.contains { $0.isPlayable && $0.sourceKind != .local }
         let cardOffline: Bool = {
             if epDownloaded { return false }
             if missingInSource { return false }
-            if selectedSourceID != nil { return !allVersions.isEmpty && !(activeVersion?.isPlayable ?? false) }
+            if effectiveSourceID != nil { return !allVersions.isEmpty && !(activeVersion?.isPlayable ?? false) }
             return e.isOffline
         }()
-        let multiSourceSeason = seasonSources.count >= 2
+        let cardMissingInSource = missingInSource && !epDownloaded
         let canManage = !missingInSource && !cardOffline && model.canManageFile(for: activeVersion)
 
         return EpisodeCard(still: e.episode.stillSource, fallbacks: [series.backdropSource, series.posterSource],
@@ -522,30 +738,18 @@ struct SeriesDetailView: View {
                            placeholderTitle: series.title,
                            meta: [formatRuntime(minutes: e.episode.runtime) ?? activeVersion?.file.duration.map(formatTime), e.episode.airDate].compactMap { $0 }.joined(separator: " · "),
                            overview: e.episode.overview, progress: e.playback?.progress, watched: e.isWatched,
-                           available: e.isAvailable, offline: cardOffline, missingInSource: missingInSource,
+                           available: e.isAvailable || epDownloaded, offline: cardOffline, missingInSource: cardMissingInSource,
                            spoiler: model.prefs.hideSpoilers && !e.isWatched, isNext: e.id == next?.id,
-                           onPlay: {
-                               if epDownloaded {
-                                   playEpisode(e)
-                               } else if selectedSourceID != nil {
-                                   if let v = activeVersion, v.isPlayable { playEpisode(e, explicitVersion: v) }
-                                   else { model.path.append(.episode(e.id)) }
-                               } else if !e.isOffline {
-                                   playEpisode(e)
-                               } else {
-                                   model.path.append(.episode(e.id))
-                               }
-                           },
-                           onInfo: { model.path.append(.episode(e.id)) }) {
+                           onOpen: { model.path.append(.episode(e.id)) }) {
             VStack(alignment: .leading, spacing: 4) {
                 if epDownloaded {
                     Label("已下载（离线可用）", systemImage: "checkmark.circle.fill")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Theme.accent)
                 }
-                episodeSourceFooter(e, allVersions: allVersions, scopedVersions: scopedVersions,
-                                    activeVersion: activeVersion, missingInSource: missingInSource,
-                                    multiSourceSeason: multiSourceSeason)
+                if cardMissingInSource {
+                    episodeMissingSourceFooter(e, allVersions: visibleVersions)
+                }
             }
         }
         .contextMenu {
@@ -558,9 +762,9 @@ struct SeriesDetailView: View {
                 }
                 Divider()
             }
-            if allVersions.count > 1 {
+            if visibleVersions.count > 1 {
                 Menu("选择来源播放") {
-                    ForEach(allVersions) { v in
+                    ForEach(visibleVersions) { v in
                         Button { playEpisode(e, explicitVersion: v) } label: {
                             Label(versionMenuTitle(v), systemImage: model.symbol(for: v))
                         }
@@ -580,89 +784,47 @@ struct SeriesDetailView: View {
     }
 
     @ViewBuilder
-    private func episodeSourceFooter(_ e: EpisodeListItem, allVersions: [MediaVersion], scopedVersions: [MediaVersion],
-                                     activeVersion: MediaVersion?, missingInSource: Bool, multiSourceSeason: Bool) -> some View {
-        if missingInSource {
-            let otherPlayable = allVersions.filter(\.isPlayable)
-            HStack(spacing: 6) {
-                if otherPlayable.count == 1, let alt = otherPlayable.first {
-                    Button { playEpisode(e, explicitVersion: alt) } label: {
-                        Label("去 \(model.sourceLabel(for: alt)) 播放", systemImage: "play.fill")
-                            .font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                            .padding(.horizontal, 9).padding(.vertical, 4)
-                            .background(Theme.accent.opacity(0.16), in: Capsule())
-                            .foregroundStyle(Theme.accent)
-                    }.buttonStyle(.plain)
-                } else if otherPlayable.count > 1 {
-                    Menu {
-                        ForEach(otherPlayable) { v in
-                            Button { playEpisode(e, explicitVersion: v) } label: {
-                                Label(versionMenuTitle(v), systemImage: model.symbol(for: v))
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.branch").font(.system(size: 10, weight: .semibold))
-                            Text("切换来源播放 (\(otherPlayable.count))").font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                        }
+    private func episodeMissingSourceFooter(_ e: EpisodeListItem, allVersions: [MediaVersion]) -> some View {
+        let otherPlayable = allVersions.filter(\.isPlayable)
+        HStack(spacing: 6) {
+            if otherPlayable.count == 1, let alt = otherPlayable.first {
+                Button { playEpisode(e, explicitVersion: alt) } label: {
+                    Label("去 \(model.sourceLabel(for: alt)) 播放", systemImage: "play.fill")
+                        .font(.system(size: 11, weight: .semibold)).lineLimit(1)
                         .padding(.horizontal, 9).padding(.vertical, 4)
                         .background(Theme.accent.opacity(0.16), in: Capsule())
                         .foregroundStyle(Theme.accent)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                } else {
-                    Text("其他来源均离线").font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                Button { selectedSourceID = nil } label: {
-                    Text("切回聚合")
-                        .font(.system(size: 11, weight: .medium))
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                        .foregroundStyle(.secondary)
                 }.buttonStyle(.plain)
-            }
-            .padding(.top, 2)
-        } else if let primary = activeVersion, (selectedSourceID == nil && (multiSourceSeason || allVersions.count > 1)) || scopedVersions.count > 1 {
-            let choices = selectedSourceID == nil ? allVersions : scopedVersions
-            if choices.count > 1 {
+            } else if otherPlayable.count > 1 {
                 Menu {
-                    ForEach(choices) { v in
+                    ForEach(otherPlayable) { v in
                         Button { playEpisode(e, explicitVersion: v) } label: {
                             Label(versionMenuTitle(v), systemImage: model.symbol(for: v))
                         }
-                        .disabled(!v.isPlayable)
                     }
-                    Divider()
-                    Button("查看所有版本与文件信息…") { model.path.append(.episode(e.id)) }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: model.symbol(for: primary)).font(.system(size: 10)).foregroundStyle(Theme.accent)
-                        Text("\(model.sourceLabel(for: primary)) · \(model.versionQuality(primary))")
-                            .font(.system(size: 11, weight: .medium)).lineLimit(1)
-                        Text("+\(choices.count - 1)")
-                            .font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent)
-                        Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(.secondary)
+                        Image(systemName: "arrow.triangle.branch").font(.system(size: 10, weight: .semibold))
+                        Text("切换来源播放 (\(otherPlayable.count))").font(.system(size: 11, weight: .semibold)).lineLimit(1)
                     }
                     .padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                    .background(Theme.accent.opacity(0.16), in: Capsule())
+                    .foregroundStyle(Theme.accent)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .padding(.top, 2)
             } else {
-                HStack(spacing: 4) {
-                    Image(systemName: model.symbol(for: primary)).font(.system(size: 10))
-                        .foregroundStyle(primary.isPlayable ? Theme.accent : .secondary)
-                    Text("\(model.sourceLabel(for: primary)) · \(model.versionQuality(primary))")
-                        .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 3.5)
-                .background(Color.primary.opacity(0.05), in: Capsule())
-                .padding(.top, 2)
+                Text("其他来源均离线").font(.system(size: 11)).foregroundStyle(.secondary)
             }
+            Button { selectedSourceID = nil } label: {
+                Text("切回聚合")
+                    .font(.system(size: 11, weight: .medium))
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.primary.opacity(0.06), in: Capsule())
+                    .foregroundStyle(.secondary)
+            }.buttonStyle(.plain)
         }
+        .padding(.top, 2)
     }
 
     private func versionMenuTitle(_ v: MediaVersion) -> String {

@@ -48,18 +48,46 @@ enum TVCoverShape: String, CaseIterable, Identifiable {
 /// flooding SwiftUI with per-frame updates. SwiftUI only observes the discrete `centeredIndex`.
 @MainActor
 final class TVCoverFlowController: ObservableObject {
+    /// Unified decode bucket shared with `TVContent` prefetch so Cover Flow hits memory cache directly.
+    static let artworkMaxPixel = 768
+
     @Published private(set) var centeredIndex = 0
+    /// True while rapid scrolling / gliding is active, driving the iPod-style quick-scroll HUD.
+    @Published private(set) var isQuickScrolling = false
 
     private(set) var count = 0
     var onCenter: ((Int) -> Void)?
+    var onSettled: ((Int) -> Void)?
+    private var hudDismissWork: DispatchWorkItem?
 
-    // Continuous render-loop state (read directly by SCNSceneRendererDelegate on main thread)
+    // Continuous render-loop state (read directly by CADisplayLink on main thread)
     private(set) var position: Double = 0
     private var velocity: Double = 0
     private var targetIndex: Int = 0
     private var mode: MotionMode = .idle
     var isIdle: Bool { mode == .idle }
-    var onNeedsStep: (() -> Void)?
+    var isScrubbing: Bool { mode == .scrub }
+    var needsDisplayLink: Bool { mode == .spring || mode == .glide }
+    private weak var stepHandlerOwner: AnyObject?
+    private var onNeedsStep: ((StepSignal) -> Void)?
+
+    enum StepSignal {
+        case animate
+        case layoutNow
+        case stopDisplayLink
+    }
+
+    func setStepHandler(owner: AnyObject, _ handler: @escaping (StepSignal) -> Void) {
+        stepHandlerOwner = owner
+        onNeedsStep = handler
+    }
+
+    func clearStepHandler(owner: AnyObject) {
+        if stepHandlerOwner === owner {
+            stepHandlerOwner = nil
+            onNeedsStep = nil
+        }
+    }
 
     private var lastPressTime: CFTimeInterval = 0
     private var lastDirection = 0
@@ -82,15 +110,29 @@ final class TVCoverFlowController: ObservableObject {
 
     // MARK: Configuration
 
-    func configure(count: Int, start: Int, reset: Bool = false) {
+    func configure(count: Int, start: Int, reset: Bool = false, notifyStep: Bool = true) {
         let oldCount = self.count
         self.count = count
+        if reset || count <= 0 {
+            hudDismissWork?.cancel()
+            hudDismissWork = nil
+            if isQuickScrolling { isQuickScrolling = false }
+            rapidCount = 0
+            lastDirection = 0
+        }
         guard count > 0 else {
             position = 0
             velocity = 0
             targetIndex = 0
             mode = .idle
-            setCentered(0, force: true)
+            if centeredIndex != 0 {
+                centeredIndex = 0
+            }
+            if notifyStep {
+                onNeedsStep?(.layoutNow)
+            } else {
+                onNeedsStep?(.stopDisplayLink)
+            }
             return
         }
         let clamped = min(max(0, start), count - 1)
@@ -102,6 +144,11 @@ final class TVCoverFlowController: ObservableObject {
             mode = .idle
         }
         setCentered(Int(position.rounded()), force: true)
+        if notifyStep {
+            onNeedsStep?(.layoutNow)
+        } else if !needsDisplayLink {
+            onNeedsStep?(.stopDisplayLink)
+        }
     }
 
     func jump(to index: Int) {
@@ -112,22 +159,31 @@ final class TVCoverFlowController: ObservableObject {
         velocity = 0
         mode = .idle
         setCentered(clamped, force: true)
+        onSettled?(clamped)
+        onNeedsStep?(.layoutNow)
     }
 
     func jumpAnimated(to index: Int) {
         guard count > 0 else { return }
         targetIndex = min(max(0, index), count - 1)
         mode = .spring
-        onNeedsStep?()
+        onNeedsStep?(.animate)
     }
 
-    func stop() {
+    func stop(layout: Bool = true) {
+        hudDismissWork?.cancel()
+        hudDismissWork = nil
+        if isQuickScrolling { isQuickScrolling = false }
+        rapidCount = 0
+        lastDirection = 0
         velocity = 0
+        mode = .idle
         if count > 0 {
             targetIndex = min(max(0, Int(position.rounded())), count - 1)
             position = Double(targetIndex)
+            setCentered(targetIndex)
         }
-        mode = .idle
+        onNeedsStep?(layout ? .layoutNow : .stopDisplayLink)
     }
 
     // MARK: Remote / Keyboard Input
@@ -153,13 +209,14 @@ final class TVCoverFlowController: ObservableObject {
             let tierSpeed = min(maxGlideSpeed, 2.8 * pow(1.9, Double(min(rapidCount - 2, 2))))
             velocity = Double(direction) * tierSpeed
             mode = .glide
+            pulseQuickScrollHUD()
         } else {
             // Single press: exact 1-item spring step
             let base = mode == .spring ? targetIndex : Int(position.rounded())
             targetIndex = min(max(0, base + direction), count - 1)
             mode = .spring
         }
-        onNeedsStep?()
+        onNeedsStep?(.animate)
     }
 
     // MARK: Trackpad / Mouse Wheel
@@ -177,17 +234,29 @@ final class TVCoverFlowController: ObservableObject {
         }
         position = next
         setCentered(Int(position.rounded()))
-        onNeedsStep?()
+        if abs(delta) > 0.08 { pulseQuickScrollHUD() }
+        onNeedsStep?(.layoutNow)
+    }
+
+    private func pulseQuickScrollHUD() {
+        guard count > 5 else { return }
+        if !isQuickScrolling { isQuickScrolling = true }
+        hudDismissWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.isQuickScrolling = false
+        }
+        hudDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
     }
 
     func endScroll() {
         guard count > 0 else { return }
         targetIndex = min(max(0, Int(position.rounded())), count - 1)
         mode = .spring
-        onNeedsStep?()
+        onNeedsStep?(.animate)
     }
 
-    // MARK: Frame Step (called from SceneKit render thread on main)
+    // MARK: Frame Step (called from CADisplayLink on main thread)
 
     func step(dt rawDt: Double, now: CFTimeInterval) {
         guard count > 0 else { return }
@@ -226,6 +295,7 @@ final class TVCoverFlowController: ObservableObject {
                 velocity = 0
                 mode = .idle
                 setCentered(targetIndex, force: true)
+                onSettled?(targetIndex)
             }
         }
     }
@@ -251,9 +321,14 @@ final class TVCoverFlowController: ObservableObject {
 // MARK: - SceneKit 3D Cover Flow View
 
 struct TVCoverFlow3DView: NSViewRepresentable {
-    @ObservedObject var flow: TVCoverFlowController
+    let flow: TVCoverFlowController
     let items: [TVItem]
+    let itemsRevision: Int
     let shape: TVCoverShape
+    var topSafeFraction: CGFloat = 0.10
+    var bottomSafeFraction: CGFloat = 0.13
+    var isFlipped: Bool = false
+    var isInteractive: Bool = true
     let onOpen: (Int) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -266,24 +341,89 @@ struct TVCoverFlow3DView: NSViewRepresentable {
         ])
         view.coordinator = context.coordinator
         context.coordinator.attach(to: view)
-        context.coordinator.update(items: items, shape: shape)
+        context.coordinator.update(items: items,
+                                   revision: itemsRevision,
+                                   shape: shape,
+                                   topSafeFraction: topSafeFraction,
+                                   bottomSafeFraction: bottomSafeFraction,
+                                   isFlipped: isFlipped,
+                                   isInteractive: isInteractive)
         return view
     }
 
     func updateNSView(_ nsView: CoverFlowSCNView, context: Context) {
         context.coordinator.onOpen = onOpen
-        context.coordinator.update(items: items, shape: shape)
+        context.coordinator.update(items: items,
+                                   revision: itemsRevision,
+                                   shape: shape,
+                                   topSafeFraction: topSafeFraction,
+                                   bottomSafeFraction: bottomSafeFraction,
+                                   isFlipped: isFlipped,
+                                   isInteractive: isInteractive)
+    }
+
+    static func dismantleNSView(_ nsView: CoverFlowSCNView, coordinator: Coordinator) {
+        coordinator.teardown()
     }
 
     // MARK: Custom SCNView for Trackpad/Mouse
 
     final class CoverFlowSCNView: SCNView {
         weak var coordinator: Coordinator?
+        nonisolated(unsafe) private var screenObserver: NSObjectProtocol?
+        private weak var observedWindow: NSWindow?
 
         override var acceptsFirstResponder: Bool { false }
 
+        deinit {
+            if let screenObserver {
+                NotificationCenter.default.removeObserver(screenObserver)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if observedWindow !== window {
+                if let screenObserver {
+                    NotificationCenter.default.removeObserver(screenObserver)
+                    self.screenObserver = nil
+                }
+                observedWindow = window
+                if let window {
+                    screenObserver = NotificationCenter.default.addObserver(
+                        forName: NSWindow.didChangeScreenNotification,
+                        object: window,
+                        queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            self.updateAntialiasingForCurrentScreen()
+                            self.coordinator?.screenDidChange()
+                        }
+                    }
+                }
+            }
+            updateAntialiasingForCurrentScreen()
+            coordinator?.screenDidChange()
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            updateAntialiasingForCurrentScreen()
+            coordinator?.screenDidChange()
+        }
+
+        func updateAntialiasingForCurrentScreen() {
+            let backing = window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            let desired: SCNAntialiasingMode = backing >= 2 ? .multisampling2X : .multisampling4X
+            if antialiasingMode != desired {
+                antialiasingMode = desired
+            }
+        }
+
         override func scrollWheel(with event: NSEvent) {
             guard let coordinator else { super.scrollWheel(with: event); return }
+            if !coordinator.isInteractive || coordinator.isFlipped { return }
             let dx = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
                 ? event.scrollingDeltaX
                 : -event.scrollingDeltaY
@@ -302,9 +442,10 @@ struct TVCoverFlow3DView: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             guard let coordinator else { super.mouseDown(with: event); return }
+            if !coordinator.isInteractive || coordinator.isFlipped { return }
             let pt = convert(event.locationInWindow, from: nil)
+            // Default multi-hit search (front-to-back) skips reflectionNode hits so wing card lower edges stay clickable.
             let hits = hitTest(pt, options: [
-                .searchMode: SCNHitTestSearchMode.closest.rawValue,
                 .ignoreHiddenNodes: true
             ])
             for hit in hits {
@@ -334,19 +475,29 @@ struct TVCoverFlow3DView: NSViewRepresentable {
         private weak var scnView: SCNView?
 
         private var items: [TVItem] = []
+        private var lastRevision: Int = -1
+        private var lastItemsSignature: Int = 0
+        private var lastLayoutPosition: Double?
         private var shape: TVCoverShape = .poster
+        private var topSafeFraction: CGFloat = 0.10
+        private var bottomSafeFraction: CGFloat = 0.13
+        private(set) var isFlipped: Bool = false
+        private(set) var isInteractive: Bool = true
+        private var flipAnimatingUntil: CFTimeInterval = 0
 
-        /// 19 reusable 3D card slots covering [centered - 9, centered + 9].
+        /// 19 reusable 3D card slots mapped as a ring buffer (`idx % slots.count`) over [center - 9, center + 9].
         private var slots: [CardSlot] = []
         private let halfSlots = 9
 
-        private var imageCache: [String: NSImage] = [:]
-        private var imageCacheOrder: [String] = []
-        private var inFlightLoads: [String: Task<Void, Never>] = [:]
-        private let maxCachedImages = 64
+        private var textureCache: [String: Any] = [:]
+        private var textureCacheOrder: [String] = []
+        private var inFlightLoads: [String: (index: Int, token: UUID, task: Task<Void, Never>)] = [:]
+        private var prefetchLoads: [String: (index: Int, token: UUID, task: Task<Void, Never>)] = [:]
+        private var lastPrefetchCenter: Int?
+        private let maxCachedImages = 80
 
-        private let reflectionMask: NSImage
-        private let placeholderImage: NSImage
+        private let reflectionMask: Any
+        private let placeholderTexture: Any
         private var displayLink: CADisplayLink?
         private var lastTick: CFTimeInterval = 0
         private var discreteScrollSnap: DispatchWorkItem?
@@ -361,8 +512,11 @@ struct TVCoverFlow3DView: NSViewRepresentable {
             let reflectionGeo: SCNPlane
             var assignedIndex: Int?
             var assignedKey: String?
+            var lastShade: CGFloat = -1
+            var lastBorderOpacity: CGFloat = -1
+            var lastRootOpacity: CGFloat = -1
 
-            init(reflectionMask: NSImage, placeholder: NSImage) {
+            init(reflectionMask: Any, placeholder: Any) {
                 cardGeo = SCNPlane(width: 1.15, height: 1.725)
                 cardGeo.cornerRadius = 0.055
                 cardGeo.cornerSegmentCount = 8
@@ -371,7 +525,7 @@ struct TVCoverFlow3DView: NSViewRepresentable {
                 cardMat.shininess = 0.22
                 cardMat.specular.contents = NSColor(white: 0.22, alpha: 1)
                 cardMat.diffuse.contents = placeholder
-                cardMat.diffuse.maxAnisotropy = 16
+                cardMat.diffuse.maxAnisotropy = 8
                 cardMat.diffuse.mipFilter = .linear
                 cardMat.diffuse.minificationFilter = .linear
                 cardMat.diffuse.magnificationFilter = .linear
@@ -393,17 +547,19 @@ struct TVCoverFlow3DView: NSViewRepresentable {
                 borderNode.position = SCNVector3(0, 0, -0.004)
                 borderNode.opacity = 0
 
-                reflectionGeo = SCNPlane(width: 1.15, height: 1.725)
+                reflectionGeo = SCNPlane(width: 1.15, height: 1.725 * 0.44)
                 reflectionGeo.cornerRadius = 0.055
                 reflectionGeo.cornerSegmentCount = 8
                 let refMat = SCNMaterial()
                 refMat.lightingModel = .constant
                 refMat.diffuse.contents = placeholder
-                refMat.diffuse.maxAnisotropy = 8
+                refMat.diffuse.maxAnisotropy = 4
                 refMat.diffuse.mipFilter = .linear
                 refMat.transparent.contents = reflectionMask
                 refMat.transparencyMode = .aOne
-                refMat.writesToDepthBuffer = false
+                // Write depth and draw reflections front-to-back so nearer wing reflections cleanly occlude
+                // farther ones instead of bright rear reflections bleeding through dark front reflections.
+                refMat.writesToDepthBuffer = true
                 refMat.isDoubleSided = true
                 refMat.multiply.contents = NSColor(white: 0.88, alpha: 1)
                 reflectionGeo.materials = [refMat]
@@ -421,7 +577,8 @@ struct TVCoverFlow3DView: NSViewRepresentable {
             self.flow = flow
             self.onOpen = onOpen
             self.reflectionMask = Self.makeReflectionMask()
-            self.placeholderImage = Self.makePlaceholder()
+            let placeholder = Self.makePlaceholder()
+            self.placeholderTexture = Self.textureContent(from: placeholder)
             super.init()
             buildScene()
         }
@@ -434,8 +591,6 @@ struct TVCoverFlow3DView: NSViewRepresentable {
             cam.zNear = 0.1
             cam.zFar = 40
             cameraNode.camera = cam
-            cameraNode.position = SCNVector3(0, 0.10, 4.75)
-            cameraNode.look(at: SCNVector3(0, -0.10, 0))
             scene.rootNode.addChildNode(cameraNode)
 
             let keyLight = SCNNode()
@@ -455,43 +610,129 @@ struct TVCoverFlow3DView: NSViewRepresentable {
             scene.rootNode.addChildNode(stageNode)
 
             for _ in (-halfSlots)...halfSlots {
-                let slot = CardSlot(reflectionMask: reflectionMask, placeholder: placeholderImage)
+                let slot = CardSlot(reflectionMask: reflectionMask, placeholder: placeholderTexture)
                 slots.append(slot)
                 stageNode.addChildNode(slot.root)
             }
+            applySlotGeometry()
+            updateCameraFraming()
         }
 
-        func attach(to view: SCNView) {
+        /// Solves camera distance and stage Y in closed form so the centered cover always clears
+        /// the floating top navigation bar with generous breathing room and leaves unobstructed
+        /// space below for reflections and the bottom bilingual title across any screen aspect ratio.
+        private func updateCameraFraming() {
+            let cardH: Double = shape == .poster ? 1.725 : 1.38
+            let borderH = (cardH + 0.024) * 1.08
+            let centerZ = 0.72
+            let centerLocalY = 0.04
+
+            let topClearance: Double = shape == .poster ? 0.065 : 0.095
+            let desiredTop = min(0.26, Double(topSafeFraction) + topClearance)
+
+            let maxBottom = max(desiredTop + 0.36, 1.0 - Double(bottomSafeFraction) - 0.145)
+            let preferredHeightFraction: Double = shape == .poster ? 0.545 : 0.465
+            let heightFraction = min(preferredHeightFraction, maxBottom - desiredTop)
+            let targetCenterV = desiredTop + heightFraction * 0.5
+
+            let fovRad = 36.0 * Double.pi / 180.0
+            let halfTan = tan(fovRad * 0.5)
+            let frustumHeightAtCenter = borderH / max(0.25, heightFraction)
+            let distToCenter = (frustumHeightAtCenter * 0.5) / halfTan
+            let camZ = centerZ + distToCenter
+
+            let camY = 0.04
+            let lookAtY = -0.14
+
+            SCNTransaction.begin()
+            SCNTransaction.disableActions = true
+            cameraNode.position = SCNVector3(0, Float(camY), Float(camZ))
+            cameraNode.look(at: SCNVector3(0, Float(lookAtY), 0))
+
+            let t = distToCenter / max(0.001, camZ)
+            let axisYAtCenter = camY + (lookAtY - camY) * t
+            let desiredWorldCenterY = axisYAtCenter + (0.5 - targetCenterV) * frustumHeightAtCenter
+            stageNode.position = SCNVector3(0, Float(desiredWorldCenterY - centerLocalY), 0)
+            SCNTransaction.commit()
+        }
+
+        func attach(to view: CoverFlowSCNView) {
             self.scnView = view
             view.scene = scene
             view.pointOfView = cameraNode
             view.backgroundColor = .clear
-            view.antialiasingMode = .multisampling4X
+            view.updateAntialiasingForCurrentScreen()
             view.isPlaying = false
             view.loops = false
             view.rendersContinuously = false
             view.allowsCameraControl = false
-            flow.onNeedsStep = { [weak self] in
-                self?.ensureDisplayLink()
-                self?.layoutSlots(at: self?.flow.position ?? 0)
+            flow.setStepHandler(owner: self) { [weak self] signal in
+                guard let self else { return }
+                switch signal {
+                case .animate:
+                    if self.flow.needsDisplayLink {
+                        self.ensureDisplayLink()
+                    }
+                    if self.displayLink == nil {
+                        self.layoutSlots(at: self.flow.position)
+                    }
+                case .layoutNow:
+                    if self.flow.needsDisplayLink {
+                        self.ensureDisplayLink()
+                    } else if self.displayLink != nil {
+                        self.displayLink?.invalidate()
+                        self.displayLink = nil
+                    }
+                    self.layoutSlots(at: self.flow.position)
+                case .stopDisplayLink:
+                    if self.displayLink != nil {
+                        self.displayLink?.invalidate()
+                        self.displayLink = nil
+                    }
+                }
             }
         }
 
+        func screenDidChange() {
+            if let link = displayLink {
+                link.invalidate()
+                displayLink = nil
+            }
+            if flow.needsDisplayLink {
+                ensureDisplayLink()
+            }
+        }
+
+        func teardown() {
+            displayLink?.invalidate()
+            displayLink = nil
+            discreteScrollSnap?.cancel()
+            discreteScrollSnap = nil
+            for entry in prefetchLoads.values { entry.task.cancel() }
+            prefetchLoads.removeAll()
+            for entry in inFlightLoads.values { entry.task.cancel() }
+            inFlightLoads.removeAll()
+            flow.clearStepHandler(owner: self)
+        }
+
         private func ensureDisplayLink() {
-            guard displayLink == nil, let screen = scnView?.window?.screen ?? NSScreen.main else { return }
+            guard displayLink == nil, let screen = scnView?.window?.screen else { return }
             let link = screen.displayLink(target: self, selector: #selector(stepDisplayLink(_:)))
+            let maxFps = Float(max(60, screen.maximumFramesPerSecond))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: maxFps, preferred: maxFps)
             link.add(to: .main, forMode: .common)
-            lastTick = CACurrentMediaTime()
+            lastTick = 0
             displayLink = link
         }
 
         @objc private func stepDisplayLink(_ link: CADisplayLink) {
             let now = link.timestamp
-            let dt = lastTick > 0 ? now - lastTick : (1.0 / 60.0)
+            let nominalDt = max(1.0 / 120.0, link.targetTimestamp - link.timestamp)
+            let dt = lastTick > 0 ? max(1.0 / 240.0, now - lastTick) : nominalDt
             lastTick = now
             flow.step(dt: dt, now: CACurrentMediaTime())
             layoutSlots(at: flow.position)
-            if flow.isIdle {
+            if !flow.needsDisplayLink {
                 displayLink?.invalidate()
                 displayLink = nil
             }
@@ -506,33 +747,173 @@ struct TVCoverFlow3DView: NSViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
         }
 
-        func update(items: [TVItem], shape: TVCoverShape) {
-            let oldIDs = self.items.map(\.id)
-            let newIDs = items.map(\.id)
-            let shapeChanged = self.shape != shape
-            self.items = items
-            self.shape = shape
-
-            if shapeChanged || oldIDs != newIDs {
-                for slot in slots {
-                    slot.assignedIndex = nil
-                    slot.assignedKey = nil
-                }
-                applySlotGeometry()
+        private static func signature(for items: [TVItem]) -> Int {
+            var hasher = Hasher()
+            hasher.combine(items.count)
+            for item in items {
+                hasher.combine(item.id)
+                hasher.combine(item.image?.key)
+                hasher.combine(item.dimmed)
             }
-            layoutSlots(at: flow.position)
+            return hasher.finalize()
         }
 
+        func update(items: [TVItem],
+                    revision: Int,
+                    shape: TVCoverShape,
+                    topSafeFraction: CGFloat,
+                    bottomSafeFraction: CGFloat,
+                    isFlipped: Bool,
+                    isInteractive: Bool) {
+            let wasInteractive = self.isInteractive
+            self.isInteractive = isInteractive
+            if wasInteractive && !isInteractive {
+                discreteScrollSnap?.cancel()
+                discreteScrollSnap = nil
+                if flow.isScrubbing {
+                    flow.endScroll()
+                }
+            }
+            let shapeChanged = self.shape != shape
+            let framingChanged = abs(self.topSafeFraction - topSafeFraction) > 0.002
+                || abs(self.bottomSafeFraction - bottomSafeFraction) > 0.002
+            let flipChanged = self.isFlipped != isFlipped
+            let contentChanged: Bool
+            let newSignature: Int
+            if self.lastRevision != revision || self.items.count != items.count {
+                newSignature = Self.signature(for: items)
+                contentChanged = self.items.count != items.count || newSignature != self.lastItemsSignature
+            } else {
+                newSignature = self.lastItemsSignature
+                contentChanged = false
+            }
+            self.lastRevision = revision
+            let positionChanged = self.lastLayoutPosition != flow.position
+            guard shapeChanged || framingChanged || flipChanged || contentChanged || positionChanged else { return }
+
+            self.shape = shape
+            self.topSafeFraction = topSafeFraction
+            self.bottomSafeFraction = bottomSafeFraction
+            self.isFlipped = isFlipped
+
+            if shapeChanged {
+                applySlotGeometry()
+            }
+            if shapeChanged || framingChanged {
+                updateCameraFraming()
+            }
+            if contentChanged {
+                self.items = items
+                self.lastItemsSignature = newSignature
+                for entry in prefetchLoads.values { entry.task.cancel() }
+                prefetchLoads.removeAll()
+                lastPrefetchCenter = nil
+                var nearbyIndexByKey: [String: Int] = [:]
+                if !items.isEmpty {
+                    let center = min(max(0, Int(flow.position.rounded())), items.count - 1)
+                    let keepRadius = halfSlots + 6
+                    let lo = max(0, center - keepRadius)
+                    let hi = min(items.count - 1, center + keepRadius)
+                    nearbyIndexByKey.reserveCapacity(hi - lo + 1)
+                    for idx in lo...hi {
+                        guard let img = items[idx].image, img.hasContent else { continue }
+                        let key = img.key
+                        if let prev = nearbyIndexByKey[key] {
+                            if abs(idx - center) < abs(prev - center) {
+                                nearbyIndexByKey[key] = idx
+                            }
+                        } else {
+                            nearbyIndexByKey[key] = idx
+                        }
+                    }
+                }
+                for (key, entry) in inFlightLoads {
+                    if let newIdx = nearbyIndexByKey[key] {
+                        inFlightLoads[key] = (newIdx, entry.token, entry.task)
+                    } else {
+                        entry.task.cancel()
+                        inFlightLoads[key] = nil
+                    }
+                }
+            } else if self.items.count == items.count {
+                self.items = items
+            }
+            layoutSlots(at: flow.position, animateFlip: flipChanged)
+        }
+
+        private static let reflectionRatio: CGFloat = 0.56
+
         private func applySlotGeometry() {
+            SCNTransaction.begin()
+            SCNTransaction.disableActions = true
             let (w, h): (CGFloat, CGFloat) = shape == .poster ? (1.15, 1.725) : (1.38, 1.38)
+            let refH = h * Self.reflectionRatio
             for slot in slots {
                 slot.cardGeo.width = w
                 slot.cardGeo.height = h
                 slot.borderGeo.width = w + 0.024
                 slot.borderGeo.height = h + 0.024
                 slot.reflectionGeo.width = w
-                slot.reflectionGeo.height = h
-                slot.reflectionNode.position = SCNVector3(0, Float(-(h + 0.025)), 0)
+                slot.reflectionGeo.height = refH
+                slot.reflectionNode.position = SCNVector3(0, Float(-(h * 0.5 + refH * 0.5 + 0.025)), 0)
+                applyTextureTransform(to: slot, texture: slot.cardGeo.firstMaterial?.diffuse.contents)
+            }
+            SCNTransaction.commit()
+        }
+
+        private static func textureAspectRatio(of texture: Any?) -> CGFloat? {
+            guard let texture else { return nil }
+            let cf = texture as AnyObject
+            if CFGetTypeID(cf) == CGImage.typeID {
+                let cg = texture as! CGImage
+                guard cg.height > 0 else { return nil }
+                return CGFloat(cg.width) / CGFloat(cg.height)
+            }
+            if let img = texture as? NSImage, img.size.height > 0 {
+                return img.size.width / img.size.height
+            }
+            return nil
+        }
+
+        private func applyTextureTransform(to slot: CardSlot, texture: Any?) {
+            let planeAspect: CGFloat = shape == .poster ? (1.15 / 1.725) : 1.0
+            let texAspect = Self.textureAspectRatio(of: texture) ?? (2.0 / 3.0)
+            var sx: CGFloat = 1
+            var sy: CGFloat = 1
+            var tx: CGFloat = 0
+            var ty: CGFloat = 0
+            if abs(texAspect - planeAspect) >= 0.02 {
+                if texAspect < planeAspect {
+                    // Center-crop vertically (e.g. 2:3 poster inside 1:1 square frame) without distortion.
+                    sy = texAspect / planeAspect
+                    ty = (1 - sy) * 0.5
+                } else {
+                    // Center-crop horizontally (e.g. 16:9 still inside 2:3 or 1:1 frame) without distortion.
+                    sx = planeAspect / texAspect
+                    tx = (1 - sx) * 0.5
+                }
+            }
+            var cardTransform = SCNMatrix4MakeScale(sx, sy, 1)
+            cardTransform.m41 = tx
+            cardTransform.m42 = ty
+
+            // Reflection plane height is `reflectionRatio * h` and flipped vertically (scale.y = -1),
+            // so sample only the bottom `reflectionRatio` band of the card's cropped UV range.
+            let refSy = sy * Self.reflectionRatio
+            let refTy = ty + sy * (1 - Self.reflectionRatio)
+            var refTransform = SCNMatrix4MakeScale(sx, refSy, 1)
+            refTransform.m41 = tx
+            refTransform.m42 = refTy
+
+            if let diffuse = slot.cardGeo.firstMaterial?.diffuse {
+                diffuse.wrapS = .clamp
+                diffuse.wrapT = .clamp
+                diffuse.contentsTransform = cardTransform
+            }
+            if let refDiffuse = slot.reflectionGeo.firstMaterial?.diffuse {
+                refDiffuse.wrapS = .clamp
+                refDiffuse.wrapT = .clamp
+                refDiffuse.contentsTransform = refTransform
             }
         }
 
@@ -545,35 +926,92 @@ struct TVCoverFlow3DView: NSViewRepresentable {
             return nil
         }
 
-        // MARK: C1 Continuous 3D Cover Flow Curve
+        // MARK: C1 Continuous 3D Cover Flow Curve (Ring-Buffer Slot Pool)
 
-        private func layoutSlots(at pos: Double) {
+        private func layoutSlots(at pos: Double, animateFlip: Bool = false) {
             guard !items.isEmpty else {
-                for slot in slots { slot.root.isHidden = true }
+                for slot in slots {
+                    if !slot.root.isHidden { slot.root.isHidden = true }
+                    slot.assignedIndex = nil
+                    slot.assignedKey = nil
+                }
+                lastLayoutPosition = pos
+                scnView?.needsDisplay = true
                 return
             }
+            let slotCount = slots.count
             let center = min(max(0, Int(pos.rounded())), items.count - 1)
+            let minIdx = max(0, center - halfSlots)
+            let maxIdx = min(items.count - 1, center + halfSlots)
+
             let cardW: Double = shape == .poster ? 1.15 : 1.38
             let wingGap = cardW * 0.94
             let wingStep = cardW * 0.31
             let m0 = wingGap * 1.25
             let maxAngle = 62.0 * Double.pi / 180.0
 
-            SCNTransaction.begin()
-            SCNTransaction.disableActions = true
+            var usedMask: UInt32 = 0
 
-            for (offset, slot) in zip((-halfSlots)...halfSlots, slots) {
-                let idx = center + offset
-                guard idx >= 0, idx < items.count else {
-                    slot.root.isHidden = true
-                    slot.assignedIndex = nil
-                    continue
+            SCNTransaction.begin()
+            let now = CACurrentMediaTime()
+            if animateFlip {
+                flipAnimatingUntil = now + 0.30
+                SCNTransaction.disableActions = false
+                SCNTransaction.animationDuration = 0.28
+                SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            } else {
+                SCNTransaction.disableActions = true
+                if now < flipAnimatingUntil {
+                    for slot in slots {
+                        slot.root.removeAllAnimations()
+                        slot.borderNode.removeAllAnimations()
+                    }
+                    flipAnimatingUntil = 0
                 }
+            }
+
+            for idx in minIdx...maxIdx {
+                let slotIdx = idx % slotCount
+                usedMask |= (1 << slotIdx)
+                let slot = slots[slotIdx]
                 let item = items[idx]
+
+                // Always bind/warm artwork for any index in the ring window (even at opacity 0 on the edge)
+                // so textures finish uploading before the cover slides into view.
+                let validSource = item.image?.hasContent == true ? item.image : nil
+                let key = validSource?.key ?? "none-\(item.id)"
+                if slot.assignedIndex != idx || slot.assignedKey != key {
+                    slot.assignedIndex = idx
+                    slot.assignedKey = key
+                    assignArtwork(validSource, to: slot, key: key, index: idx)
+                }
+
                 let d = Double(idx) - pos
                 let a = abs(d)
-                let sign: Double = d >= 0 ? 1.0 : -1.0
+                let baseOpacity: CGFloat
+                if a <= 5.5 {
+                    baseOpacity = 1
+                } else if a >= 8.2 {
+                    baseOpacity = 0
+                } else {
+                    baseOpacity = CGFloat(1 - (a - 5.5) / 2.7)
+                }
 
+                let isCenteredSlot = (idx == center && a < 0.35)
+                let flipOpacity: CGFloat = if isFlipped {
+                    isCenteredSlot ? 0.0 : 0.34
+                } else {
+                    1.0
+                }
+                let opacity = baseOpacity * flipOpacity
+
+                let shouldHide = !isCenteredSlot && opacity <= 0.01
+                if shouldHide {
+                    if !slot.root.isHidden { slot.root.isHidden = true }
+                    continue
+                }
+
+                let sign: Double = d >= 0 ? 1.0 : -1.0
                 // Smootherstep u in [0, 1] over a in [0, 1]
                 let t = min(max(a, 0), 1)
                 let u = t * t * t * (t * (6 * t - 15) + 10)
@@ -588,108 +1026,242 @@ struct TVCoverFlow3DView: NSViewRepresentable {
                     xMag = wingGap + (a - 1) * wingStep
                 }
 
-                let x = Float(sign * xMag)
-                let yRot = Float(-sign * u * maxAngle)
-                let z = Float(0.72 * (1 - u) - 0.42 * u - 0.055 * max(0, a - 1))
-                let s = Float(1.0 + 0.08 * (1 - u))
+                // When the centered cover expands into the full-bleed Apple TV+ detail stage,
+                // smoothly zoom the centered cover forward from screen center as it fades out,
+                // while flanking covers gently part and dim around it.
+                let spread = (isFlipped && !isCenteredSlot) ? 0.84 : 0.0
+                let x = Float(sign * (xMag + spread))
+                let yRot = isFlipped && isCenteredSlot
+                    ? Float(0)
+                    : Float(-sign * u * maxAngle)
+                let zBoost: Double = (isFlipped && isCenteredSlot) ? 0.36 : 0.0
+                let z = Float(0.72 * (1 - u) - 0.42 * u - 0.055 * max(0, a - 1) - (isFlipped && !isCenteredSlot ? 0.45 : 0) + zBoost)
+                let s = Float((1.0 + 0.08 * (1 - u)) * (isFlipped && isCenteredSlot ? 1.12 : 1.0))
 
-                let opacity: CGFloat
-                if a <= 5.5 {
-                    opacity = 1
-                } else if a >= 8.2 {
-                    opacity = 0
-                } else {
-                    opacity = CGFloat(1 - (a - 5.5) / 2.7)
-                }
-
-                slot.root.isHidden = opacity <= 0.01
+                if slot.root.isHidden != shouldHide { slot.root.isHidden = shouldHide }
                 slot.root.position = SCNVector3(x, 0.04 * Float(1 - u), z)
                 slot.root.eulerAngles = SCNVector3(0, yRot, 0)
                 slot.root.scale = SCNVector3(s, s, s)
-                slot.root.opacity = opacity * (item.dimmed ? 0.52 : 1.0)
+
+                // Draw main cards first (writing depth), then reflections front-to-back with depth writes
+                // so nearer wing reflections cleanly occlude farther reflections with zero bleed-through.
+                let distBucket = Int((a * 100).rounded())
+                slot.borderNode.renderingOrder = -1
+                slot.cardNode.renderingOrder = 0
+                slot.reflectionNode.renderingOrder = 100 + distBucket
+
+                let rootOpacity = opacity * (item.dimmed ? 0.52 : 1.0)
+                if animateFlip || abs(slot.lastRootOpacity - rootOpacity) > 0.004 {
+                    slot.lastRootOpacity = rootOpacity
+                    slot.root.opacity = rootOpacity
+                }
 
                 // Subtle spotlight falloff on wing covers + crisp highlight rim on centered cover
                 let shade = CGFloat(1.0 - 0.36 * u - 0.04 * min(max(0, a - 1), 3))
-                slot.cardGeo.firstMaterial?.multiply.contents = NSColor(white: shade, alpha: 1)
-                slot.borderNode.opacity = CGFloat(max(0, 1 - a * 2.2)) * 0.85
-
-                let key = item.image?.key ?? "none-\(item.id)"
-                if slot.assignedIndex != idx || slot.assignedKey != key {
-                    slot.assignedIndex = idx
-                    slot.assignedKey = key
-                    assignArtwork(item.image, to: slot, key: key)
+                if abs(slot.lastShade - shade) > 0.004 {
+                    slot.lastShade = shade
+                    slot.cardGeo.firstMaterial?.multiply.contents = NSColor(white: shade, alpha: 1)
                 }
+                let borderOpacity = isFlipped ? 0 : CGFloat(max(0, 1 - a * 2.2)) * 0.85
+                if animateFlip || abs(slot.lastBorderOpacity - borderOpacity) > 0.004 {
+                    slot.lastBorderOpacity = borderOpacity
+                    slot.borderNode.opacity = borderOpacity
+                }
+            }
+
+            for i in 0..<slotCount where (usedMask & (1 << i)) == 0 {
+                let slot = slots[i]
+                if !slot.root.isHidden { slot.root.isHidden = true }
+                slot.assignedIndex = nil
+                slot.assignedKey = nil
             }
 
             SCNTransaction.commit()
+            lastLayoutPosition = pos
             scnView?.needsDisplay = true
+            updatePrefetchWindow(around: center)
         }
 
-        // MARK: Async Artwork Loading
+        // MARK: Async Artwork Loading & Sliding-Window Prefetch
 
-        private func assignArtwork(_ source: ArtworkSource?, to slot: CardSlot, key: String) {
-            if let cached = imageCache[key] {
-                applyImage(cached, to: slot)
+        private func assignArtwork(_ source: ArtworkSource?, to slot: CardSlot, key: String, index: Int) {
+            if let cached = textureCache[key] {
+                touchTextureCache(key)
+                applyTexture(cached, to: slot)
                 return
             }
-            applyImage(placeholderImage, to: slot)
-            guard let source else { return }
-            guard inFlightLoads[key] == nil else { return }
+            guard let source, source.hasContent else {
+                applyTexture(placeholderTexture, to: slot)
+                return
+            }
+            // Synchronous fast path: hit ArtworkLoader memory cache directly with zero placeholder flash.
+            if let memImg = ArtworkLoader.shared.cached(source, maxPixel: TVCoverFlowController.artworkMaxPixel) {
+                let tex = Self.textureContent(from: memImg)
+                cacheTexture(tex, for: key)
+                applyTexture(tex, to: slot)
+                return
+            }
+            if let fallbackImg = ArtworkLoader.shared.anyCached(source) {
+                applyTexture(Self.textureContent(from: fallbackImg), to: slot)
+            } else {
+                applyTexture(placeholderTexture, to: slot)
+            }
+            if var existing = inFlightLoads[key] {
+                existing.index = index
+                inFlightLoads[key] = existing
+                return
+            }
 
-            inFlightLoads[key] = Task { [weak self] in
-                let img = await ArtworkLoader.shared.image(for: source)
-                guard let self, !Task.isCancelled else { return }
-                self.inFlightLoads[key] = nil
-                guard let img else { return }
-                self.cacheImage(img, for: key)
+            let token = UUID()
+            let task = Task { [weak self] in
+                let img = await ArtworkLoader.shared.image(for: source, maxPixel: TVCoverFlowController.artworkMaxPixel)
+                guard let self else { return }
+                if self.inFlightLoads[key]?.token == token {
+                    self.inFlightLoads[key] = nil
+                }
+                guard !Task.isCancelled, let img else { return }
+                let tex = Self.textureContent(from: img)
+                self.cacheTexture(tex, for: key)
+                var updated = false
                 for s in self.slots where s.assignedKey == key {
-                    self.applyImage(img, to: s)
+                    self.applyTexture(tex, to: s)
+                    updated = true
+                }
+                if updated { self.scnView?.needsDisplay = true }
+            }
+            inFlightLoads[key] = (index, token, task)
+        }
+
+        private func updatePrefetchWindow(around center: Int) {
+            guard lastPrefetchCenter != center else { return }
+            lastPrefetchCenter = center
+
+            // Cancel stale out-of-window loads that are no longer assigned to any slot.
+            let cancelDistance = halfSlots + 6
+            let activeKeys = Set(slots.compactMap(\.assignedKey))
+            for (key, entry) in inFlightLoads where abs(entry.index - center) > cancelDistance && !activeKeys.contains(key) {
+                entry.task.cancel()
+                inFlightLoads[key] = nil
+            }
+            for (key, entry) in prefetchLoads where abs(entry.index - center) > cancelDistance {
+                entry.task.cancel()
+                prefetchLoads[key] = nil
+            }
+
+            // Incrementally warm covers just outside the ring window (offsets 10..14) without cancelling
+            // nearby prefetches already in progress; cap concurrent prefetches at 3.
+            let maxConcurrentPrefetch = 3
+            for dist in (halfSlots + 1)...(halfSlots + 5) {
+                guard prefetchLoads.count < maxConcurrentPrefetch else { break }
+                for candidateIdx in [center + dist, center - dist] {
+                    guard prefetchLoads.count < maxConcurrentPrefetch else { break }
+                    guard items.indices.contains(candidateIdx),
+                          let source = items[candidateIdx].image,
+                          source.hasContent else { continue }
+                    let key = source.key
+                    if textureCache[key] != nil || inFlightLoads[key] != nil || prefetchLoads[key] != nil { continue }
+                    if let cached = ArtworkLoader.shared.cached(source, maxPixel: TVCoverFlowController.artworkMaxPixel) {
+                        cacheTexture(Self.textureContent(from: cached), for: key)
+                        continue
+                    }
+                    let token = UUID()
+                    let task = Task { [weak self] in
+                        let img = await ArtworkLoader.shared.image(for: source,
+                                                                   maxPixel: TVCoverFlowController.artworkMaxPixel,
+                                                                   allowBackendFallback: false)
+                        guard let self else { return }
+                        if self.prefetchLoads[key]?.token == token {
+                            self.prefetchLoads[key] = nil
+                        }
+                        guard !Task.isCancelled, let img else { return }
+                        self.cacheTexture(Self.textureContent(from: img), for: key)
+                    }
+                    prefetchLoads[key] = (candidateIdx, token, task)
                 }
             }
         }
 
-        private func applyImage(_ image: NSImage, to slot: CardSlot) {
-            slot.cardGeo.firstMaterial?.diffuse.contents = image
-            slot.reflectionGeo.firstMaterial?.diffuse.contents = image
-            scnView?.needsDisplay = true
+        private func applyTexture(_ texture: Any, to slot: CardSlot) {
+            SCNTransaction.begin()
+            SCNTransaction.disableActions = true
+            slot.cardGeo.firstMaterial?.diffuse.contents = texture
+            slot.reflectionGeo.firstMaterial?.diffuse.contents = texture
+            applyTextureTransform(to: slot, texture: texture)
+            SCNTransaction.commit()
         }
 
-        private func cacheImage(_ image: NSImage, for key: String) {
-            if imageCache[key] == nil {
-                imageCacheOrder.append(key)
-                if imageCacheOrder.count > maxCachedImages {
-                    let evict = imageCacheOrder.removeFirst()
-                    imageCache.removeValue(forKey: evict)
+        private func touchTextureCache(_ key: String) {
+            if let idx = textureCacheOrder.firstIndex(of: key), idx != textureCacheOrder.count - 1 {
+                textureCacheOrder.remove(at: idx)
+                textureCacheOrder.append(key)
+            }
+        }
+
+        private func cacheTexture(_ texture: Any, for key: String) {
+            if textureCache[key] != nil {
+                touchTextureCache(key)
+            } else {
+                textureCacheOrder.append(key)
+                if textureCacheOrder.count > maxCachedImages {
+                    let activeKeys = Set(slots.compactMap(\.assignedKey))
+                    if let evictIdx = textureCacheOrder.firstIndex(where: { !activeKeys.contains($0) }) {
+                        let evict = textureCacheOrder.remove(at: evictIdx)
+                        textureCache.removeValue(forKey: evict)
+                    }
                 }
             }
-            imageCache[key] = image
+            textureCache[key] = texture
+        }
+
+        private static func textureContent(from image: NSImage) -> Any {
+            var rect = NSRect(origin: .zero, size: image.size)
+            if let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                return cg
+            }
+            return image
         }
 
         // MARK: Procedural Mask & Placeholder
 
-        private static func makeReflectionMask() -> NSImage {
-            let size = NSSize(width: 4, height: 256)
-            let img = NSImage(size: size)
-            img.lockFocus()
-            if let ctx = NSGraphicsContext.current?.cgContext {
-                let colorspace = CGColorSpaceCreateDeviceRGB()
-                // reflectionNode is flipped (scale.y = -1), so row=0 (bottom of image) sits right below
-                // the poster bottom edge; fade from 0.42 at row=0 to 0.0 over the bottom 44% of height.
-                let cutoff = 256.0 * 0.44
-                for row in 0..<256 {
-                    let alpha: CGFloat
-                    if Double(row) <= cutoff {
-                        let t = 1.0 - (Double(row) / cutoff)
-                        alpha = 0.42 * t * t
-                    } else {
-                        alpha = 0
-                    }
-                    ctx.setFillColor(CGColor(colorSpace: colorspace, components: [1, 1, 1, alpha])!)
-                    ctx.fill(CGRect(x: 0, y: CGFloat(row), width: 4, height: 1))
+        private static func makeReflectionMask() -> Any {
+            let width = 4
+            let height = 256
+            let bytesPerRow = width * 4
+            var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+            // reflectionNode is flipped (scale.y = -1) and sized to `reflectionRatio * h`,
+            // so bottom rows (bottomUpRow = 0) sit right below the poster bottom edge.
+            // Fade out smoothly to 0 by 86% of the reflection height so the bottom 14% is fully
+            // transparent, guaranteeing zero visible edge or clipping line at any angle.
+            let fadeSpan = Double(height - 1) * 0.86
+            for y in 0..<height {
+                let bottomUpRow = Double((height - 1) - y)
+                let t = max(0.0, 1.0 - (bottomUpRow / fadeSpan))
+                let alpha = UInt8(min(255, max(0, Int((0.38 * pow(t, 2.6) * 255.0).rounded()))))
+                for x in 0..<width {
+                    let off = y * bytesPerRow + x * 4
+                    pixels[off] = alpha
+                    pixels[off + 1] = alpha
+                    pixels[off + 2] = alpha
+                    pixels[off + 3] = alpha
                 }
             }
-            img.unlockFocus()
-            return img
+            let space = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let cgImage: CGImage? = pixels.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress,
+                      let ctx = CGContext(data: base,
+                                          width: width,
+                                          height: height,
+                                          bitsPerComponent: 8,
+                                          bytesPerRow: bytesPerRow,
+                                          space: space,
+                                          bitmapInfo: bitmapInfo) else { return nil }
+                return ctx.makeImage()
+            }
+            if let cgImage {
+                return cgImage
+            }
+            return NSImage(size: NSSize(width: width, height: height))
         }
 
         private static func makePlaceholder() -> NSImage {

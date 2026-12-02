@@ -13,7 +13,7 @@ struct HeroRating: Hashable {
     var url: URL? = nil
 }
 
-struct PrePlayHero<Buttons: View>: View {
+struct PrePlayHero<PlayAccessory: View, Buttons: View>: View {
     /// Landscape artwork only. nil → Infuse-style empty backdrop (never a stretched portrait poster).
     let backdrop: ArtworkSource?
     /// Optional poster used as a heavily blurred colour wash when there is no backdrop.
@@ -24,6 +24,7 @@ struct PrePlayHero<Buttons: View>: View {
     var heading: String? = nil
     var facts: [String] = []
     var badges: [String] = []
+    var loadingBadges = false
     var overview: String? = nil
     var ratings: [HeroRating] = []
     var playTitle: String = "播放"
@@ -33,9 +34,75 @@ struct PrePlayHero<Buttons: View>: View {
     var spoiler = false
     var restart: (() -> Void)? = nil
     let play: () -> Void
+    @ViewBuilder var playAccessory: PlayAccessory
     @ViewBuilder var buttons: Buttons
 
     @State private var showFullOverview = false
+
+    init(backdrop: ArtworkSource?,
+         wash: ArtworkSource? = nil,
+         logo: URL? = nil,
+         title: String,
+         heading: String? = nil,
+         facts: [String] = [],
+         badges: [String] = [],
+         loadingBadges: Bool = false,
+         overview: String? = nil,
+         ratings: [HeroRating] = [],
+         playTitle: String = "播放",
+         playDetail: String? = nil,
+         progress: Double? = nil,
+         playDisabled: Bool = false,
+         spoiler: Bool = false,
+         restart: (() -> Void)? = nil,
+         play: @escaping () -> Void,
+         @ViewBuilder playAccessory: () -> PlayAccessory,
+         @ViewBuilder buttons: () -> Buttons) {
+        self.backdrop = backdrop
+        self.wash = wash
+        self.logo = logo
+        self.title = title
+        self.heading = heading
+        self.facts = facts
+        self.badges = badges
+        self.loadingBadges = loadingBadges
+        self.overview = overview
+        self.ratings = ratings
+        self.playTitle = playTitle
+        self.playDetail = playDetail
+        self.progress = progress
+        self.playDisabled = playDisabled
+        self.spoiler = spoiler
+        self.restart = restart
+        self.play = play
+        self.playAccessory = playAccessory()
+        self.buttons = buttons()
+    }
+
+    init(backdrop: ArtworkSource?,
+         wash: ArtworkSource? = nil,
+         logo: URL? = nil,
+         title: String,
+         heading: String? = nil,
+         facts: [String] = [],
+         badges: [String] = [],
+         loadingBadges: Bool = false,
+         overview: String? = nil,
+         ratings: [HeroRating] = [],
+         playTitle: String = "播放",
+         playDetail: String? = nil,
+         progress: Double? = nil,
+         playDisabled: Bool = false,
+         spoiler: Bool = false,
+         restart: (() -> Void)? = nil,
+         play: @escaping () -> Void,
+         @ViewBuilder buttons: () -> Buttons) where PlayAccessory == EmptyView {
+        self.init(backdrop: backdrop, wash: wash, logo: logo, title: title, heading: heading,
+                  facts: facts, badges: badges, loadingBadges: loadingBadges, overview: overview,
+                  ratings: ratings, playTitle: playTitle, playDetail: playDetail, progress: progress,
+                  playDisabled: playDisabled, spoiler: spoiler, restart: restart, play: play,
+                  playAccessory: { EmptyView() }, buttons: buttons)
+    }
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -51,7 +118,11 @@ struct PrePlayHero<Buttons: View>: View {
             HStack(alignment: .bottom, spacing: 40) {
                 VStack(alignment: .center, spacing: 14) {
                     HeroTitle(title: title, logo: logo)
-                    PlayCapsule(title: playTitle, detail: playDetail, progress: progress, disabled: playDisabled, restart: restart, action: play)
+                    HStack(spacing: 10) {
+                        PlayCapsule(title: playTitle, detail: playDetail, progress: progress, disabled: playDisabled, restart: restart, action: play)
+                        playAccessory
+                    }
+                    .frame(width: 304)
                     HStack(spacing: 8) { buttons }
                 }
                 .frame(width: 304)
@@ -60,11 +131,19 @@ struct PrePlayHero<Buttons: View>: View {
                     if let heading, !heading.isEmpty {
                         Text(heading).font(.system(size: 22, weight: .bold)).lineLimit(1)
                     }
-                    if !facts.isEmpty || !badges.isEmpty {
+                    if !facts.isEmpty || !badges.isEmpty || loadingBadges {
                         HStack(spacing: 14) {
                             ForEach(facts, id: \.self) { Text($0) }
-                            ForEach(badges, id: \.self) { TechBadge(text: $0) }
+                            ForEach(badges, id: \.self) {
+                                TechBadge(text: $0)
+                                    .transition(.opacity)
+                            }
+                            if loadingBadges {
+                                SubtleBadgePlaceholder()
+                                    .transition(.opacity)
+                            }
                         }
+                        .animation(.easeInOut(duration: 0.22), value: loadingBadges)
                         .font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if let overview, !overview.isEmpty {
@@ -85,19 +164,58 @@ struct PrePlayHero<Buttons: View>: View {
     }
 }
 
-/// No landscape art: a soft dark field tinted by the (blurred) poster, like Infuse's empty hero.
+/// No landscape art: a soft dark field tinted by a pre-blurred low-res poster, like Infuse's empty hero.
 struct EmptyBackdrop: View {
     var wash: ArtworkSource?
+    @State private var image: NSImage?
+    @State private var shownKey: String?
+
     var body: some View {
+        // Keep the previous blurred wash visible while the next one loads so transitions never flash grey.
+        let validWash = wash?.hasContent == true ? wash : nil
+        let cached = validWash.flatMap { ArtworkLoader.shared.cachedAmbient($0, maxPixel: 256, blurRadius: 12, saturation: 1.2) }
+        let displayImage = (validWash != nil ? (cached ?? image) : nil)
+        let displayKey = cached != nil ? validWash?.key : shownKey
         ZStack {
             LinearGradient(colors: [Color(white: 0.16), Color(white: 0.30)], startPoint: .top, endPoint: .bottom)
-            if let wash {
-                ArtworkImage(source: wash, placeholderSymbol: "film")
-                    .blur(radius: 60).opacity(0.45).saturation(1.2)
+            if let displayImage {
+                Color.clear
+                    .overlay {
+                        Image(nsImage: displayImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    }
+                    .id(displayKey ?? "wash")
+                    .clipped()
+                    .opacity(0.45)
+                    .transition(.opacity)
                     .allowsHitTesting(false)
             }
         }
         .clipped()
+        .animation(.easeInOut(duration: 0.3), value: displayKey)
+        .task(id: validWash?.key) {
+            guard let wash = validWash else { image = nil; shownKey = nil; return }
+            let targetKey = wash.key
+            if let hit = ArtworkLoader.shared.cachedAmbient(wash, maxPixel: 256, blurRadius: 12, saturation: 1.2) {
+                image = hit
+                shownKey = targetKey
+                return
+            }
+            let loaded = await ArtworkLoader.shared.ambientImage(for: wash,
+                                                                 maxPixel: 256,
+                                                                 blurRadius: 12,
+                                                                 saturation: 1.2,
+                                                                 allowBackendFallback: true)
+            guard !Task.isCancelled else { return }
+            if let loaded {
+                image = loaded
+                shownKey = targetKey
+            } else {
+                image = nil
+                shownKey = nil
+            }
+        }
     }
 }
 
@@ -285,6 +403,37 @@ struct CircleMenu<Content: View>: View {
     }
 }
 
+/// 50×50 frosted round dropdown sitting beside PlayCapsule (matches PlayCapsule's 50pt height).
+struct PlayAccessoryCircleMenu<Content: View>: View {
+    let symbol: String
+    let help: String
+    var active = false
+    @ViewBuilder var content: Content
+    @State private var hover = false
+
+    var body: some View {
+        Menu { content } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(active ? Theme.accent : Color.black.opacity(0.85))
+                .frame(width: 50, height: 50)
+                .background(GlassCircle(hover: hover))
+                .overlay(
+                    Circle().strokeBorder(active ? Theme.accent.opacity(0.75) : Color.clear, lineWidth: 1.5)
+                )
+                .scaleEffect(hover ? 1.03 : 1)
+                .animation(.easeOut(duration: 0.14), value: hover)
+                .contentShape(Circle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hover = $0 }
+        .help(help)
+    }
+}
+
 /// One rating: a drawn source mark (no third-party artwork is bundled) + the score. Click opens the source page.
 struct RatingChip: View {
     let rating: HeroRating
@@ -335,15 +484,48 @@ struct RatingMark: View {
     }
 }
 
-/// Infuse section title ("Cast and Crew", "Favorites" + "See All").
+/// Infuse / Apple TV section title ("最近添加的电影 ›" + optional refresh + "查看全部").
 struct SectionHeader: View {
     let title: String
     var trailing: String? = nil
     var action: (() -> Void)? = nil
+    var onRefresh: (() -> Void)? = nil
+    @State private var hoverTitle = false
+    @State private var hoverRefresh = false
+
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title).font(.system(size: 17, weight: .bold))
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            if let action {
+                Button(action: action) {
+                    HStack(spacing: 5) {
+                        Text(title).font(.system(size: 19, weight: .bold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(hoverTitle ? Theme.accent : .secondary)
+                            .offset(x: hoverTitle ? 2 : 0)
+                            .animation(.easeOut(duration: 0.14), value: hoverTitle)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoverTitle = $0 }
+            } else {
+                Text(title).font(.system(size: 19, weight: .bold))
+            }
             Spacer()
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 11.5, weight: .semibold))
+                        Text("换一批").font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(hoverRefresh ? Theme.accent : .secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoverRefresh = $0 }
+                .help("重新随机抽取一批精选影片")
+            }
             if let action {
                 Button(trailing ?? "查看全部", action: action).buttonStyle(.plain)
                     .font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.accent)
@@ -395,68 +577,61 @@ struct EpisodeCard<Footer: View>: View {
     var spoiler = false
     var isNext = false
     var width: CGFloat = 300
-    /// Infuse: tapping the still plays, tapping the text below opens the episode page.
-    var onPlay: (() -> Void)? = nil
-    var onInfo: (() -> Void)? = nil
+    /// Tapping the episode card opens the episode detail page; playback starts from there (or context menu).
+    var onOpen: (() -> Void)? = nil
     @ViewBuilder var footer: () -> Footer
     @EnvironmentObject var model: AppModel
     @State private var hover = false
-    @State private var hoverText = false
 
     init(still: ArtworkSource, fallbacks: [ArtworkSource] = [], number: Int?, title: String,
          placeholderTitle: String? = nil, meta: String? = nil, overview: String? = nil,
          progress: Double? = nil, watched: Bool = false, available: Bool = true,
          offline: Bool = false, missingInSource: Bool = false, spoiler: Bool = false,
          isNext: Bool = false, width: CGFloat = 300,
-         onPlay: (() -> Void)? = nil, onInfo: (() -> Void)? = nil,
+         onOpen: (() -> Void)? = nil,
          @ViewBuilder footer: @escaping () -> Footer) {
         self.still = still; self.fallbacks = fallbacks; self.number = number; self.title = title
         self.placeholderTitle = placeholderTitle; self.meta = meta; self.overview = overview
         self.progress = progress; self.watched = watched; self.available = available
         self.offline = offline; self.missingInSource = missingInSource; self.spoiler = spoiler
-        self.isNext = isNext; self.width = width; self.onPlay = onPlay; self.onInfo = onInfo
+        self.isNext = isNext; self.width = width; self.onOpen = onOpen
         self.footer = footer
     }
 
     var body: some View {
         let dimmed = !available || offline || missingInSource
         VStack(alignment: .leading, spacing: 6) {
-            ArtworkImage(source: still, fallbacks: fallbacks, placeholderSymbol: "play.rectangle",
-                         placeholderTitle: placeholderTitle ?? title, blur: spoiler, isOffline: dimmed)
-                .frame(width: width, height: width * 9 / 16)
-                .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
-                .overlay(alignment: .topTrailing) { if model.prefs.watchedIndicators && watched { WatchBadge(watched: true) } }
-                .overlay { if hover && playable { Image(systemName: "play.fill").font(.system(size: 26)).foregroundStyle(.white).shadow(radius: 6) } }
-                .offlineStyle(dimmed, badgeText: badgeText, badgeSymbol: badgeSymbol)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.accent, lineWidth: isNext && playable ? 2.5 : 0))
-                .shadow(color: .black.opacity(hover ? 0.25 : 0.1), radius: hover ? 10 : 4, y: 2)
-                .scaleEffect(hover ? 1.02 : 1).animation(.easeOut(duration: 0.15), value: hover)
-                .contentShape(Rectangle())
-                .onHover { hover = $0 }
-                .onTapGesture {
-                    if playable { onPlay?() }
-                    else { onInfo?() }
+            VStack(alignment: .leading, spacing: 6) {
+                ArtworkImage(source: still, fallbacks: fallbacks, placeholderSymbol: "play.rectangle",
+                             placeholderTitle: placeholderTitle ?? title, blur: spoiler, isOffline: dimmed)
+                    .frame(width: width, height: width * 9 / 16)
+                    .overlay(alignment: .bottom) { if let p = progress, p > 0.01, p < 0.99 { BottomProgress(progress: p) } }
+                    .overlay(alignment: .topTrailing) { if model.prefs.watchedIndicators && watched { WatchBadge(watched: true) } }
+                    .offlineStyle(dimmed, badgeText: badgeText, badgeSymbol: badgeSymbol)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.accent, lineWidth: isNext && playable ? 2.5 : 0))
+                    .shadow(color: .black.opacity(hover ? 0.25 : 0.1), radius: hover ? 10 : 4, y: 2)
+                    .scaleEffect(hover ? 1.02 : 1).animation(.easeOut(duration: 0.15), value: hover)
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text([number.map { "\($0)." }, title].compactMap { $0 }.joined(separator: " "))
+                            .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        if !available { Text("不可用").font(.system(size: 10, weight: .semibold)).foregroundStyle(.red) }
+                        else if missingInSource { Text("此源无").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
+                        else if offline { Text("离线").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
+                    }
+                    if let meta, !meta.isEmpty { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
+                    if let overview, !overview.isEmpty {
+                        Text(spoiler ? "简介已隐藏（防剧透）" : overview).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text([number.map { "\($0)." }, title].compactMap { $0 }.joined(separator: " "))
-                        .font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    if !available { Text("不可用").font(.system(size: 10, weight: .semibold)).foregroundStyle(.red) }
-                    else if missingInSource { Text("此源无").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
-                    else if offline { Text("离线").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary) }
-                }
-                if let meta, !meta.isEmpty { Text(meta).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1) }
-                if let overview, !overview.isEmpty {
-                    Text(spoiler ? "简介已隐藏（防剧透）" : overview).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                }
+                .frame(width: width, alignment: .leading)
+                .opacity(hover && onOpen != nil ? 0.82 : 1)
             }
-            .frame(width: width, alignment: .leading)
             .contentShape(Rectangle())
-            .opacity(hoverText && onInfo != nil ? 0.7 : 1)
-            .onHover { hoverText = $0 }
-            .onTapGesture { onInfo?() }
+            .onHover { hover = $0 }
+            .onTapGesture { onOpen?() }
             footer()
         }
         .frame(width: width, alignment: .leading)
@@ -481,12 +656,12 @@ extension EpisodeCard where Footer == EmptyView {
          progress: Double? = nil, watched: Bool = false, available: Bool = true,
          offline: Bool = false, missingInSource: Bool = false, spoiler: Bool = false,
          isNext: Bool = false, width: CGFloat = 300,
-         onPlay: (() -> Void)? = nil, onInfo: (() -> Void)? = nil) {
+         onOpen: (() -> Void)? = nil) {
         self.init(still: still, fallbacks: fallbacks, number: number, title: title,
                   placeholderTitle: placeholderTitle, meta: meta, overview: overview,
                   progress: progress, watched: watched, available: available,
                   offline: offline, missingInSource: missingInSource, spoiler: spoiler,
-                  isNext: isNext, width: width, onPlay: onPlay, onInfo: onInfo) { EmptyView() }
+                  isNext: isNext, width: width, onOpen: onOpen) { EmptyView() }
     }
 }
 

@@ -23,7 +23,7 @@ public struct SourceIndexingOptions: Codable, Hashable, Sendable {
     /// 持久化上次在挂载状态下识别到的磁盘画像（`DiskProfile.rawValue`），防止拔盘后沿父路径探测误判。
     public var detectedDiskProfileRaw: String?
 
-    public init(libraryMode: Bool = false, selectedLibraryIDs: [String]? = nil, autoScan: Bool = true,
+    public init(libraryMode: Bool = false, selectedLibraryIDs: [String]? = nil, autoScan: Bool = false,
                 preCacheDetails: Bool? = nil, preCacheArtwork: Bool = true, excludedPaths: [String] = [],
                 showInLibrary: Bool = true, skipRemoteProbe: Bool = false,
                 diskProtection: Bool? = nil,
@@ -32,7 +32,7 @@ public struct SourceIndexingOptions: Codable, Hashable, Sendable {
                 detectedDiskProfileRaw: String? = nil) {
         self.showInLibrary = showInLibrary
         self.libraryMode = libraryMode; self.selectedLibraryIDs = selectedLibraryIDs; self.autoScan = autoScan
-        self.preCacheDetails = preCacheDetails ?? (diskProtection == true ? false : true)
+        self.preCacheDetails = preCacheDetails ?? false
         self.preCacheDetailsExplicit = preCacheDetails != nil ? true : nil
         self.preCacheArtwork = preCacheArtwork; self.excludedPaths = excludedPaths
         self.skipRemoteProbe = skipRemoteProbe
@@ -52,8 +52,8 @@ public struct SourceIndexingOptions: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         libraryMode = try c.decodeIfPresent(Bool.self, forKey: .libraryMode) ?? false
         selectedLibraryIDs = try c.decodeIfPresent([String].self, forKey: .selectedLibraryIDs)
-        autoScan = try c.decodeIfPresent(Bool.self, forKey: .autoScan) ?? true
-        preCacheDetails = try c.decodeIfPresent(Bool.self, forKey: .preCacheDetails) ?? true
+        autoScan = try c.decodeIfPresent(Bool.self, forKey: .autoScan) ?? false
+        preCacheDetails = try c.decodeIfPresent(Bool.self, forKey: .preCacheDetails) ?? false
         preCacheArtwork = try c.decodeIfPresent(Bool.self, forKey: .preCacheArtwork) ?? true
         excludedPaths = try c.decodeIfPresent([String].self, forKey: .excludedPaths) ?? []
         showInLibrary = try c.decodeIfPresent(Bool.self, forKey: .showInLibrary) ?? true

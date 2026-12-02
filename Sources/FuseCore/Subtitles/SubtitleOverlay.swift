@@ -8,22 +8,91 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
     struct Quad { var rect: SIMD4<Float>; var uv: SIMD4<Float>; var color: SIMD4<Float> }
     struct Uniforms { var gamut: simd_float4x4; var p: SIMD4<Float> }
 
+    private let lock = NSLock()
+    private var _track: SubtitleTrack?
     public var track: SubtitleTrack? {
-        didSet { track?.ass.setStyle(style); lastKey = ""; lastPreparedMs = Int64.min; quads = []; lastBitmapID = nil; stateDirty = true }
+        get { lock.lock(); defer { lock.unlock() }; return _track }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _track = newValue
+            _track?.ass.setStyle(_style)
+            lastKey = ""; lastPreparedMs = Int64.min; quads = []; lastBitmapID = nil; stateDirty = true
+        }
     }
-    public var delay: Double = 0 { didSet { if delay != oldValue { lastPreparedMs = Int64.min; stateDirty = true } } }
-    public var visible = true { didSet { if visible != oldValue { stateDirty = true } } }
-    public var style = SubtitleStyle() {
-        didSet { track?.ass.setStyle(style); lastKey = ""; lastPreparedMs = Int64.min; stateDirty = true }
+    private var _delay: Double = 0
+    public var delay: Double {
+        get { lock.lock(); defer { lock.unlock() }; return _delay }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if newValue != _delay { _delay = newValue; lastPreparedMs = Int64.min; stateDirty = true }
+        }
     }
-    public var storageSize = CGSize(width: 1920, height: 1080) {
-        didSet { if storageSize != oldValue { lastKey = ""; lastPreparedMs = Int64.min; stateDirty = true } }
+    private var _visible = true
+    public var visible: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _visible }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if newValue != _visible { _visible = newValue; stateDirty = true }
+        }
+    }
+    private var _style = SubtitleStyle()
+    public var style: SubtitleStyle {
+        get { lock.lock(); defer { lock.unlock() }; return _style }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            _style = newValue
+            _track?.ass.setStyle(_style)
+            lastKey = ""; lastPreparedMs = Int64.min; stateDirty = true
+        }
+    }
+    private var _storageSize = CGSize(width: 1920, height: 1080)
+    public var storageSize: CGSize {
+        get { lock.lock(); defer { lock.unlock() }; return _storageSize }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            if newValue != _storageSize { _storageSize = newValue; lastKey = ""; lastPreparedMs = Int64.min; stateDirty = true }
+        }
     }
     /// All referenced overlays must be encoded earlier in the same pass.
-    public weak var stackAbove: SubtitleOverlay?
+    private weak var _stackAbove: SubtitleOverlay?
+    public weak var stackAbove: SubtitleOverlay? {
+        get { lock.lock(); defer { lock.unlock() }; return _stackAbove }
+        set {
+            lock.lock()
+            if _stackAbove !== newValue { _stackAbove = newValue; stateDirty = true }
+            lock.unlock()
+        }
+    }
+    /// Optional additional overlays to stack above (uses union of all non-null drawn bounds).
+    private var _stackAboveAny: [SubtitleOverlay] = []
+    public var stackAboveAny: [SubtitleOverlay] {
+        get { lock.lock(); defer { lock.unlock() }; return _stackAboveAny }
+        set {
+            lock.lock()
+            if !(_stackAboveAny.count == newValue.count && zip(_stackAboveAny, newValue).allSatisfy(===)) {
+                _stackAboveAny = newValue
+                stateDirty = true
+            }
+            lock.unlock()
+        }
+    }
     var honorsEncodedPosition = false
-    public var avoidDrawingOver: [SubtitleOverlay] = []
-    private var drawnBounds: CGRect = .null
+    private var _avoidDrawingOver: [SubtitleOverlay] = []
+    public var avoidDrawingOver: [SubtitleOverlay] {
+        get { lock.lock(); defer { lock.unlock() }; return _avoidDrawingOver }
+        set {
+            lock.lock()
+            if !(_avoidDrawingOver.count == newValue.count && zip(_avoidDrawingOver, newValue).allSatisfy(===)) {
+                _avoidDrawingOver = newValue
+                stateDirty = true
+            }
+            lock.unlock()
+        }
+    }
+    private var _drawnBounds: CGRect = .null
+    private var drawnBoundsSnapshot: CGRect {
+        lock.lock(); defer { lock.unlock() }; return _drawnBounds
+    }
     private let ctx = MetalContext.shared
     private var atlas: MTLTexture?
     private var quads: [Quad] = []
@@ -39,7 +108,29 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
 
     public init() {}
 
+    /// Creates an isolated overlay copy sharing only the thread-safe `SubtitleTrack` so offscreen
+    /// snapshot rendering never mutates the live presentation overlay's GPU atlas or bounds.
+    public func makeSnapshotClone() -> SubtitleOverlay {
+        lock.lock()
+        let t = _track
+        let d = _delay
+        let v = _visible
+        let s = _style
+        let sz = _storageSize
+        let honor = honorsEncodedPosition
+        lock.unlock()
+        let clone = SubtitleOverlay()
+        clone.honorsEncodedPosition = honor
+        clone.storageSize = sz
+        clone.style = s
+        clone.delay = d
+        clone.visible = v
+        clone.track = t
+        return clone
+    }
+
     func invalidatePreparedContent() {
+        lock.lock(); defer { lock.unlock() }
         lastPreparedMs = Int64.min
         stateDirty = true
     }
@@ -47,21 +138,24 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
     /// Marks the currently prepared subtitle revision as committed to a drawable.
     /// Keeps pending redraw alive if a frame skipped drawing (e.g. `nextDrawable() == nil`).
     public func markPresented() {
+        lock.lock(); defer { lock.unlock() }
         presentedRevision = preparedRevision
     }
 
     /// Checks whether the subtitle overlay needs a redraw at `time` without forcing unnecessary full-frame redraws
     /// on 60/120 Hz displays during static or empty subtitle periods.
     public func prepareIfChanged(at time: Double, viewport: CGSize, videoRect: CGRect) -> Bool {
-        if !visible || track == nil {
+        lock.lock(); defer { lock.unlock() }
+        if !_visible || _track == nil {
             if hadPresentedContent || stateDirty {
                 preparedRevision &+= 1
                 stateDirty = false
             }
             return preparedRevision != presentedRevision
         }
-        guard let track else { return preparedRevision != presentedRevision }
-        let t = time - delay
+        guard let track = _track else { return preparedRevision != presentedRevision }
+        let t = time - _delay
+        guard t.isFinite else { return preparedRevision != presentedRevision }
         if track.isBitmap {
             let sub = track.bitmap(at: t)
             let key = "\(viewport)\(videoRect)"
@@ -73,14 +167,14 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
         }
         let fw = Int(videoRect.width.rounded()), fh = Int(videoRect.height.rounded())
         guard fw > 0, fh > 0 else { return preparedRevision != presentedRevision }
-        let ms = Int64(t * 1000)
+        let ms = Int64(min(Double(Int64.max / 4), max(Double(Int64.min / 4), t * 1000)))
         let key = "\(fw)x\(fh)-\(viewport.width)x\(viewport.height)-\(videoRect.origin.x),\(videoRect.origin.y)"
         var didChange = stateDirty || key != lastKey
         track.ass.render(ms: ms, frameWidth: fw, frameHeight: fh,
-                         storageWidth: Int(storageSize.width), storageHeight: Int(storageSize.height)) { images, changed in
+                         storageWidth: Int(_storageSize.width), storageHeight: Int(_storageSize.height)) { images, changed in
             if changed != 0 || key != lastKey || stateDirty {
                 lastKey = key
-                rebuild(images, viewport: viewport, videoRect: videoRect)
+                rebuildLocked(images, viewport: viewport, videoRect: videoRect)
                 didChange = true
             }
             lastPreparedMs = ms
@@ -93,33 +187,49 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
     }
 
     public func encodeOverlay(encoder: MTLRenderCommandEncoder, target: OutputConfig, viewport: CGSize, videoRect: CGRect, time: Double) {
-        drawnBounds = .null
-        guard visible, let track else {
+        // Snapshot external overlay bounds BEFORE acquiring self.lock to avoid any lock-order cycle.
+        lock.lock()
+        let stackTargets: [SubtitleOverlay] = [_stackAbove].compactMap { $0 } + _stackAboveAny
+        let avoidTargets = _avoidDrawingOver
+        lock.unlock()
+
+        var stackedBounds = CGRect.null
+        for targetOverlay in stackTargets where targetOverlay !== self {
+            let b = targetOverlay.drawnBoundsSnapshot
+            if !b.isNull { stackedBounds = stackedBounds.isNull ? b : stackedBounds.union(b) }
+        }
+        let avoidBounds = avoidTargets.filter { $0 !== self }.map(\.drawnBoundsSnapshot).filter { !$0.isNull }
+
+        lock.lock(); defer { lock.unlock() }
+        _drawnBounds = .null
+        guard _visible, let track = _track else {
             hadPresentedContent = false
             return
         }
-        let t = time - delay
+        let t = time - _delay
+        guard t.isFinite else {
+            hadPresentedContent = false
+            return
+        }
         let linear = target.pixelFormat != .bgra8Unorm          // rgba16Float (HDR) or *_srgb (tone-mapped SDR)
-        // hdrBrightness only applies on EDR output (keeps subtitles below HDR highlights). On an SDR panel the HDR video is
-        // tone-mapped so reference white = 1.0; dimming subtitles there made them look grey next to SDR playback (ΔE 4.7).
-        let gain: Float = target.wantsEDR ? Float(style.hdrBrightness) : 1
+        let gain: Float = target.wantsEDR ? Float(_style.hdrBrightness) : 1
         let targetPrimaries = target.primaries
         let sdrGamutConvert: Float = (!linear && targetPrimaries != .bt709) ? 1 : 0
         var u = Uniforms(gamut: ColorMath.float4x4(ColorMath.gamut(from: .bt709, to: targetPrimaries)),
                          p: SIMD4(linear ? 1 : 0, gain, sdrGamutConvert, 0))
         if track.isBitmap {
-            drawBitmap(track: track, t: t, encoder: encoder, target: target, viewport: viewport, videoRect: videoRect, u: &u)
+            drawBitmapLocked(track: track, t: t, encoder: encoder, target: target, viewport: viewport, videoRect: videoRect, stackedBounds: stackedBounds, u: &u)
             return
         }
         let fw = Int(videoRect.width.rounded()), fh = Int(videoRect.height.rounded())
-        let ms = Int64(t * 1000)
+        let ms = Int64(min(Double(Int64.max / 4), max(Double(Int64.min / 4), t * 1000)))
         let key = "\(fw)x\(fh)-\(viewport.width)x\(viewport.height)-\(videoRect.origin.x),\(videoRect.origin.y)"
         if ms != lastPreparedMs || key != lastKey || stateDirty {
             track.ass.render(ms: ms, frameWidth: fw, frameHeight: fh,
-                             storageWidth: Int(storageSize.width), storageHeight: Int(storageSize.height)) { images, changed in
+                             storageWidth: Int(_storageSize.width), storageHeight: Int(_storageSize.height)) { images, changed in
                 if changed != 0 || key != lastKey || stateDirty {
                     lastKey = key
-                    rebuild(images, viewport: viewport, videoRect: videoRect)
+                    rebuildLocked(images, viewport: viewport, videoRect: videoRect)
                 }
                 lastPreparedMs = ms
             }
@@ -128,11 +238,9 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
         hadPresentedContent = !quads.isEmpty
         guard !quads.isEmpty, let atlas, let pipe = try? ctx.overlayPipeline(format: target.pixelFormat, vertex: "subVertex", fragment: "subAlphaFragment") else { return }
         encoder.setRenderPipelineState(pipe)
-        let layout = position(quads, viewport: viewport, videoRect: videoRect, avoidOverlap: true)
+        let layout = positionLocked(quads, viewport: viewport, videoRect: videoRect, stackedBounds: stackedBounds, avoidBounds: avoidBounds)
         guard !layout.isEmpty else { return }
         let uploaded = layout.withUnsafeBytes { bytes -> Bool in
-            // Complex ASS scripts can produce hundreds of glyph/outline rectangles.
-            // Metal's setVertexBytes is limited to 4 KiB; larger batches need a real buffer.
             if bytes.count <= 4096 { encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 0); return true }
             guard let buffer = ctx.device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared) else { return false }
             encoder.setVertexBuffer(buffer, offset: 0, index: 0); return true
@@ -143,7 +251,7 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: layout.count)
     }
 
-    private func position(_ source: [Quad], viewport: CGSize, videoRect: CGRect, avoidOverlap: Bool = false) -> [Quad] {
+    private func positionLocked(_ source: [Quad], viewport: CGSize, videoRect: CGRect, stackedBounds: CGRect, avoidBounds: [CGRect]) -> [Quad] {
         guard !source.isEmpty, viewport.width > 0, viewport.height > 0 else { return [] }
         func rect(_ q: Quad) -> CGRect {
             let r = q.rect
@@ -153,28 +261,24 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
         var result = source
         var bounds = CGRect.null
         for q in result { bounds = bounds.union(rect(q)) }
-        if !honorsEncodedPosition, let other = stackAbove?.drawnBounds, !other.isNull, bounds.intersects(other) {
+        if !honorsEncodedPosition, !stackedBounds.isNull, bounds.intersects(stackedBounds) {
             let shift = min(max(0, videoRect.maxY - bounds.maxY),
-                            max(0, other.maxY - bounds.minY + videoRect.height * 0.012))
+                            max(0, stackedBounds.maxY - bounds.minY + videoRect.height * 0.012))
             let ndcShift = Float(2 * shift / viewport.height)
             for i in result.indices { result[i].rect += SIMD4(0, ndcShift, 0, ndcShift) }
             bounds = bounds.offsetBy(dx: 0, dy: shift)
         }
-        if avoidOverlap && !avoidDrawingOver.isEmpty {
+        if !avoidBounds.isEmpty {
             let padding = videoRect.height * 0.01
-            let blocked = avoidDrawingOver.map(\.drawnBounds).filter { !$0.isNull }.map {
-                $0.insetBy(dx: -padding, dy: -padding)
-            }
-            if !blocked.isEmpty {
-                result.removeAll { q in blocked.contains { $0.intersects(rect(q)) } }
-            }
+            let blocked = avoidBounds.map { $0.insetBy(dx: -padding, dy: -padding) }
+            result.removeAll { q in blocked.contains { $0.intersects(rect(q)) } }
         }
-        drawnBounds = bounds
+        _drawnBounds = bounds
         return result
     }
 
     /// Shelf-packs all libass bitmaps of this frame into one R8 atlas and builds instanced quads.
-    private func rebuild(_ images: [AssBitmap], viewport: CGSize, videoRect: CGRect) {
+    private func rebuildLocked(_ images: [AssBitmap], viewport: CGSize, videoRect: CGRect) {
         quads.removeAll(keepingCapacity: true)
         guard !images.isEmpty else { return }
         var size = atlas?.width ?? 1024
@@ -209,7 +313,7 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
         }
     }
 
-    private func drawBitmap(track: SubtitleTrack, t: Double, encoder: MTLRenderCommandEncoder, target: OutputConfig, viewport: CGSize, videoRect: CGRect, u: inout Uniforms) {
+    private func drawBitmapLocked(track: SubtitleTrack, t: Double, encoder: MTLRenderCommandEncoder, target: OutputConfig, viewport: CGSize, videoRect: CGRect, stackedBounds: CGRect, u: inout Uniforms) {
         guard let sub = track.bitmap(at: t) else {
             lastBitmapID = nil
             hadPresentedContent = false
@@ -219,7 +323,7 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
             lastBitmapID = sub.id; lastKey = "\(viewport)\(videoRect)"
             bitmapTextures = []; bitmapQuads = []
             let W = Double(viewport.width), H = Double(viewport.height)
-            for (r, position) in sub.positionedRects(in: videoRect, style: style) {
+            for (r, position) in sub.positionedRects(in: videoRect, style: _style) {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: r.w, height: r.h, mipmapped: false)
                 d.storageMode = .shared
                 guard let tex = ctx.device.makeTexture(descriptor: d) else { continue }
@@ -237,7 +341,7 @@ public final class SubtitleOverlay: VideoOverlayRenderer, @unchecked Sendable {
         guard let pipe = try? ctx.overlayPipeline(format: target.pixelFormat, vertex: "subVertex", fragment: "subRGBAFragment") else { return }
         encoder.setRenderPipelineState(pipe)
         encoder.setFragmentBytes(&u, length: MemoryLayout<Uniforms>.stride, index: 0)
-        let positioned = position(bitmapQuads, viewport: viewport, videoRect: videoRect)
+        let positioned = positionLocked(bitmapQuads, viewport: viewport, videoRect: videoRect, stackedBounds: stackedBounds, avoidBounds: [])
         for (tex, q) in zip(bitmapTextures, positioned) {
             var qq = q
             encoder.setVertexBytes(&qq, length: MemoryLayout<Quad>.stride, index: 0)

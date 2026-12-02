@@ -97,12 +97,12 @@ enum Queries {
         }
     }
 
-    static func movieDetail(_ db: Database, id: Int64) throws -> MovieDetail? {
+    static func movieDetail(_ db: Database, id: Int64, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) throws -> MovieDetail? {
         guard let movie = try Movie.fetchOne(db, key: id) else { return nil }
         let people = try credits(db, column: "movieID", id: id)
         return MovieDetail(
             movie: movie,
-            versions: try versions(db, of: .movie(id)),
+            versions: try versions(db, of: .movie(id), prefer: prefer, sourcePriority: sourcePriority),
             extras: try Extra.filter(Column("movieID") == id).order(Column("title")).fetchAll(db),
             genres: try String.fetchAll(db, sql: """
                 SELECT g.name FROM genre g JOIN movie_genre mg ON mg.genreID = g.id WHERE mg.movieID = ? ORDER BY g.name
@@ -131,8 +131,8 @@ enum Queries {
     }
 
     /// Every copy of a movie / episode across all sources, best first:
-    /// playable (present + online) → the file played last → the browsed scope → local copies → quality.
-    static func versions(_ db: Database, of item: MediaItemRef, prefer: Set<Int64>? = nil) throws -> [MediaVersion] {
+    /// playable (present + online) → the file played last → the browsed scope → global source priority → local copies → quality.
+    static func versions(_ db: Database, of item: MediaItemRef, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) throws -> [MediaVersion] {
         let column: String
         switch item {
         case .movie: column = "movieID"
@@ -146,6 +146,11 @@ enum Queries {
         let sourceByID = Dictionary(sources.map { ($0.id!, $0) }, uniquingKeysWith: { a, _ in a })
         let lastFile = try Int64.fetchOne(db, sql: "SELECT mediaFileID FROM playback_state WHERE profileID = \(profile) AND \(column) = ? AND mediaFileID IS NOT NULL", arguments: [item.id])
         let serverKinds: Set<SourceKind> = [.jellyfin, .emby, .plex]
+        var priorityRank: [Int64: Int] = [:]
+        priorityRank.reserveCapacity(sourcePriority.count)
+        for (idx, sid) in sourcePriority.enumerated() where priorityRank[sid] == nil {
+            priorityRank[sid] = idx
+        }
         return links.compactMap { link in
             fileByID[link.mediaFileID].map { file in
                 let source = sourceByID[file.sourceID]
@@ -156,8 +161,16 @@ enum Queries {
             .sorted { a, b in
                 if a.isPlayable != b.isPlayable { return a.isPlayable }
                 if a.file.isMissing != b.file.isMissing { return !a.file.isMissing }
-                if let lastFile, (a.file.id == lastFile) != (b.file.id == lastFile) { return a.file.id == lastFile }
+                // 1) Explicit single-source browsing (`prefer`) always wins.
                 if let prefer, prefer.contains(a.file.sourceID) != prefer.contains(b.file.sourceID) { return prefer.contains(a.file.sourceID) }
+                // 2) Global user-defined source priority governs multi-source aggregation.
+                if !priorityRank.isEmpty {
+                    let ra = priorityRank[a.file.sourceID] ?? Int.max
+                    let rb = priorityRank[b.file.sourceID] ?? Int.max
+                    if ra != rb { return ra < rb }
+                }
+                // 3) Within the same source priority (or when unranked), stick to the last played copy.
+                if let lastFile, (a.file.id == lastFile) != (b.file.id == lastFile) { return a.file.id == lastFile }
                 let aLocal = !serverKinds.contains(a.sourceKind), bLocal = !serverKinds.contains(b.sourceKind)
                 if aLocal != bLocal { return aLocal }
                 if a.file.resolutionClass != b.file.resolutionClass { return a.file.resolutionClass > b.file.resolutionClass }
@@ -221,9 +234,9 @@ enum Queries {
             isWatchlisted: try WatchlistEntry.filter(LibraryStore.activeProfileFilter).filter(Column("seriesID") == id).fetchCount(db) > 0)
     }
 
-    static func episodeDetail(_ db: Database, id: Int64) throws -> EpisodeDetail? {
+    static func episodeDetail(_ db: Database, id: Int64, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) throws -> EpisodeDetail? {
         guard let ep = try Episode.fetchOne(db, key: id), let series = try Series.fetchOne(db, key: ep.seriesID),
-              let item = try decorate([ep], db).first else { return nil }
+              let item = try decorate([ep], db, prefer: prefer, sourcePriority: sourcePriority).first else { return nil }
         var cast = try credits(db, column: "episodeID", id: id)
         if cast.isEmpty { cast = try credits(db, column: "seriesID", id: ep.seriesID).filter { $0.role == .cast } }
         return EpisodeDetail(item: item, series: series, cast: cast,
@@ -264,19 +277,20 @@ enum Queries {
         }
     }
 
-    static func episodes(_ db: Database, seriesID: Int64, season: Int) throws -> [EpisodeListItem] {
+    static func episodes(_ db: Database, seriesID: Int64, season: Int, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) throws -> [EpisodeListItem] {
         let episodes = try Episode.filter(Column("seriesID") == seriesID && Column("seasonNumber") == season)
             .order(Column("episodeNumber")).fetchAll(db)
-        return try decorate(episodes, db)
+        return try decorate(episodes, db, prefer: prefer, sourcePriority: sourcePriority)
     }
 
-    static func decorate(_ episodes: [Episode], _ db: Database) throws -> [EpisodeListItem] {
+    static func decorate(_ episodes: [Episode], _ db: Database, prefer: Set<Int64>? = nil, sourcePriority: [Int64] = []) throws -> [EpisodeListItem] {
         guard !episodes.isEmpty else { return [] }
         let idList = episodes.compactMap(\.id).map(String.init).joined(separator: ",")
         let states = try PlaybackState.fetchAll(db, sql: "SELECT * FROM playback_state WHERE profileID = \(profile) AND episodeID IN (\(idList))")
         let stateByID = Dictionary(states.map { ($0.episodeID!, $0) }, uniquingKeysWith: { a, _ in a })
         return try episodes.map { ep in
-            EpisodeListItem(episode: ep, playback: stateByID[ep.id ?? -1], versions: try versions(db, of: .episode(ep.id ?? -1)))
+            EpisodeListItem(episode: ep, playback: stateByID[ep.id ?? -1],
+                            versions: try versions(db, of: .episode(ep.id ?? -1), prefer: prefer, sourcePriority: sourcePriority))
         }
     }
 
@@ -288,6 +302,9 @@ enum Queries {
 
         // In-progress movies and episodes (position > 0, not finished, not hidden).
         // `scope.usable("f")` already filters offline rows when `scope.hideOffline` is true.
+        // Deduplicate episodes per series (keeping only the most recently played episode) so a single
+        // show with multiple half-watched episodes never floods Continue Watching. Do not apply `LIMIT`
+        // before deduplication, or one show's many episodes could crowd out other shows.
         let inProgress = try PlaybackState.fetchAll(db, sql: """
             SELECT ps.* FROM playback_state ps
             WHERE ps.profileID = \(profile) AND ps.position > 0 AND ps.lastPlayedAt IS NOT NULL
@@ -295,19 +312,46 @@ enum Queries {
               AND (ps.duration IS NULL OR ps.position < ps.duration * 0.9)
               AND EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID
                           WHERE \(scope.usable("f")) AND (l.movieID = ps.movieID OR l.episodeID = ps.episodeID))
-            ORDER BY ps.lastPlayedAt DESC LIMIT ?
-            """, arguments: [limit])
+            ORDER BY ps.lastPlayedAt DESC, ps.updatedAt DESC, ps.id DESC
+            """)
+        // Latest playback timestamp per series (including watched / hidden rows) within the active scope,
+        // so an older half-watched episode never overrides a newer finished episode ("Up Next") or a
+        // newer hidden-from-continue-watching action.
+        let latestSeriesRows = try Row.fetchAll(db, sql: """
+            SELECT e.seriesID, MAX(ps.lastPlayedAt) AS latestAt
+            FROM playback_state ps JOIN episode e ON e.id = ps.episodeID
+            WHERE ps.profileID = \(profile) AND ps.lastPlayedAt IS NOT NULL
+              AND EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID
+                          WHERE l.episodeID = e.id AND \(scope.usable("f", requireOnline: false)))
+            GROUP BY e.seriesID
+            """)
+        var latestSeriesPlayAt: [Int64: Date] = [:]
+        for row in latestSeriesRows {
+            let sid: Int64 = row["seriesID"]
+            if let dt: Date = row["latestAt"] { latestSeriesPlayAt[sid] = dt }
+        }
         var seriesWithProgress = Set<Int64>()
+        var inProgressAdded = 0
         for state in inProgress {
             if let movieID = state.movieID, let movie = try Movie.fetchOne(db, key: movieID) {
                 items.append(ContinueWatchingItem(content: .movie(movie), playback: state, isUpNext: false,
                                                   sortDate: state.lastPlayedAt ?? .distantPast))
+                inProgressAdded += 1
             } else if let episodeID = state.episodeID, let ep = try Episode.fetchOne(db, key: episodeID),
                       let series = try Series.fetchOne(db, key: ep.seriesID) {
+                guard !seriesWithProgress.contains(ep.seriesID) else { continue }
+                if let latest = latestSeriesPlayAt[ep.seriesID],
+                   let playedAt = state.lastPlayedAt,
+                   latest > playedAt {
+                    // A newer episode of this series was finished or hidden; defer to Up Next / stay hidden.
+                    continue
+                }
                 seriesWithProgress.insert(ep.seriesID)
                 items.append(ContinueWatchingItem(content: .episode(ep, series), playback: state, isUpNext: false,
                                                   sortDate: state.lastPlayedAt ?? .distantPast))
+                inProgressAdded += 1
             }
+            if inProgressAdded >= limit { break }
         }
 
         // Up next: for each series whose most recently played episode is finished,
@@ -321,8 +365,14 @@ enum Queries {
             WHERE ps.profileID = \(profile) AND ps.lastPlayedAt IS NOT NULL
               AND ps.hiddenFromContinueWatching = 0
               AND ps.isWatched = 1
+              AND NOT (ps.position > 0 AND (ps.duration IS NULL OR ps.position < ps.duration * 0.9))
+              AND EXISTS (SELECT 1 FROM file_link l JOIN media_file f ON f.id = l.mediaFileID
+                          WHERE l.episodeID = e.id AND \(scope.usable("f", requireOnline: false)))
               AND ps.lastPlayedAt = (SELECT MAX(ps2.lastPlayedAt) FROM playback_state ps2
-                                     JOIN episode e2 ON e2.id = ps2.episodeID WHERE ps2.profileID = ps.profileID AND e2.seriesID = e.seriesID)
+                                     JOIN episode e2 ON e2.id = ps2.episodeID
+                                     WHERE ps2.profileID = ps.profileID AND e2.seriesID = e.seriesID
+                                       AND EXISTS (SELECT 1 FROM file_link l2 JOIN media_file f2 ON f2.id = l2.mediaFileID
+                                                   WHERE l2.episodeID = e2.id AND \(scope.usable("f2", requireOnline: false))))
             ORDER BY ps.lastPlayedAt DESC, e.seasonNumber DESC, e.episodeNumber DESC
             """
         let lastPlayed = try Row.fetchAll(db, sql: lastPlayedSQL)
@@ -367,16 +417,65 @@ enum Queries {
 
     // MARK: Daily picks
 
-    static func dailyPicks(_ db: Database, count: Int, date: Date, scope: SourceScope = .all) throws -> [LibraryItem] {
-        let movieIDs = try Int64.fetchAll(db, sql: "SELECT m.id FROM movie m WHERE \(availableMovie(scope)) ORDER BY m.id")
-        let seriesIDs = try Int64.fetchAll(db, sql: "SELECT s.id FROM series s WHERE \(availableSeries(scope)) ORDER BY s.id")
-        var pool: [MediaItemRef] = movieIDs.map { .movie($0) } + seriesIDs.map { .series($0) }
+    static func dailyPicks(_ db: Database, count: Int, date: Date, scope: SourceScope = .all,
+                           kind: DailyPicksKind = .all, excludeWatched: Bool = true, seedOffset: Int = 0) throws -> [LibraryItem] {
+        guard count > 0 else { return [] }
+        var scrapedPool: [MediaItemRef] = []
+        var unscrapedPool: [MediaItemRef] = []
+
+        if kind == .all || kind == .movies {
+            let watchedClause = excludeWatched
+                ? "AND NOT EXISTS (SELECT 1 FROM playback_state ps WHERE ps.profileID = \(profile) AND ps.movieID = m.id AND ps.isWatched = 1)"
+                : ""
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.id,
+                       (m.tmdbID IS NOT NULL OR m.posterURL IS NOT NULL OR m.posterPath IS NOT NULL) AS scraped
+                FROM movie m
+                WHERE \(availableMovie(scope)) \(watchedClause)
+                ORDER BY m.id
+                """)
+            for row in rows {
+                let ref = MediaItemRef.movie(row["id"])
+                if (row["scraped"] as Bool? ?? false) { scrapedPool.append(ref) } else { unscrapedPool.append(ref) }
+            }
+        }
+
+        if kind == .all || kind == .shows {
+            let watchedClause = excludeWatched
+                ? """
+                  AND EXISTS (
+                      SELECT 1 FROM episode e
+                      JOIN file_link l ON l.episodeID = e.id
+                      JOIN media_file f ON f.id = l.mediaFileID
+                      LEFT JOIN playback_state ps ON ps.episodeID = e.id AND ps.profileID = \(profile)
+                      WHERE e.seriesID = s.id AND \(scope.usable("f")) AND IFNULL(ps.isWatched, 0) = 0
+                  )
+                  """
+                : ""
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT s.id,
+                       (s.tmdbID IS NOT NULL OR s.tvmazeID IS NOT NULL OR s.posterURL IS NOT NULL OR s.posterPath IS NOT NULL) AS scraped
+                FROM series s
+                WHERE \(availableSeries(scope)) \(watchedClause)
+                ORDER BY s.id
+                """)
+            for row in rows {
+                let ref = MediaItemRef.series(row["id"])
+                if (row["scraped"] as Bool? ?? false) { scrapedPool.append(ref) } else { unscrapedPool.append(ref) }
+            }
+        }
+
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let c = calendar.dateComponents([.year, .month, .day], from: date)
-        var rng = SeededGenerator(seed: UInt64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0)))
-        pool.shuffle(using: &rng)
-        let picked = Array(pool.prefix(count))
+        let baseSeed = UInt64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
+        let seed = seedOffset == 0 ? baseSeed : (baseSeed &+ UInt64(bitPattern: Int64(seedOffset)) &* 0x9E37_79B9_7F4A_7C15)
+        var rng = SeededGenerator(seed: seed)
+        scrapedPool.shuffle(using: &rng)
+        unscrapedPool.shuffle(using: &rng)
+        let picked = Array((scrapedPool + unscrapedPool).prefix(count))
+        guard !picked.isEmpty else { return [] }
+
         let movies = try decorate(try Movie.filter(keys: picked.compactMap(\.movieID)).fetchAll(db), db, scope: scope)
         let series = try Self.series(db, order: .title, ids: picked.compactMap(\.seriesID), scope: scope, limit: nil)
         let movieByID = Dictionary(movies.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -394,15 +493,18 @@ enum Queries {
 
     static func search(_ db: Database, text: String, limit: Int, scope: SourceScope = .all) throws -> [SearchResult] {
         guard let match = SearchIndex.matchExpression(for: text) else { return [] }
+        let needsFilter = !scope.isAll || scope.hideOffline
+        let fetchLimit = needsFilter ? max(limit * 4, 200) : limit
         let rows = try Row.fetchAll(db, sql: """
             SELECT kind, itemID FROM search_index WHERE search_index MATCH ?
             ORDER BY bm25(search_index, 0, 0, 10.0, 5.0, 1.0) LIMIT ?
-            """, arguments: [match, limit])
+            """, arguments: [match, fetchLimit])
         var results: [SearchResult] = []
         for row in rows {
+            if results.count >= limit { break }
             let kind: String = row["kind"]
             let id: Int64 = row["itemID"]
-            if !scope.isAll {
+            if needsFilter {
                 let sql = kind == "movie" ? "SELECT \(availableMovie(scope)) FROM movie m WHERE m.id = ?" : "SELECT \(availableSeries(scope)) FROM series s WHERE s.id = ?"
                 guard try Bool.fetchOne(db, sql: sql, arguments: [id]) == true else { continue }
             }

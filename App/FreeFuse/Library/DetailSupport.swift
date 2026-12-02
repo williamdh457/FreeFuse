@@ -107,34 +107,40 @@ struct EpisodeDetailView: View {
     @State private var selectedVersion: Int64?
     @State private var versions: [MediaVersion] = []
     @State private var ensuredDetailsFileIDs: Set<Int64> = []
+    @State private var probingFileID: Int64? = nil
 
     var body: some View {
         ScrollView {
             if let d = detail {
                 let e = d.item.episode
+                let effectiveSelected = effectiveSelectedVersion(d)
+                let effectiveSelectedID = effectiveSelected?.file.id
                 let currentVer = currentVersion(d)
                 let currentFileID = currentVer?.file.id
                 let versionDownloaded = model.offlineDownload(for: .episode(episodeID), fileID: currentFileID)
                 let activeDL = model.activeDownload(for: .episode(episodeID), fileID: currentFileID)
-                let canPlayOffline = selectedVersion != nil
+                let canPlayOffline = effectiveSelectedID != nil
                     ? (versionDownloaded != nil)
                     : (model.offlineDownload(for: .episode(episodeID)) != nil)
                 let offline = canPlayOffline
                     ? nil
-                    : model.offlineReason(selectedVersion != nil ? (currentVer.map { [$0] } ?? []) : allVersions(d))
+                    : model.offlineReason(effectiveSelected.map { [$0] } ?? allVersions(d))
                 let playableNow = canPlayOffline || d.item.isAvailable
                 let resume = d.item.playback.flatMap { !$0.isWatched && $0.position > 5 ? $0.position : nil }
+                let loadingTech = currentVer?.isPlayable == true && currentFileID != nil && probingFileID == currentFileID && currentVer?.file.probeState == "deferred"
                 VStack(alignment: .leading, spacing: 0) {
                     PrePlayHero(backdrop: e.stillURL != nil ? e.stillSource : d.series.heroBackdrop, wash: d.series.posterSource,
                                 logo: d.series.logo, title: d.series.title,
                                 heading: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
-                                facts: facts(d), badges: badges(d, downloaded: versionDownloaded != nil), overview: e.overview,
+                                facts: facts(d), badges: badges(d, downloaded: versionDownloaded != nil),
+                                loadingBadges: loadingTech,
+                                overview: e.overview,
                                 ratings: ratings(d),
                                 playTitle: !playableNow ? "不可用" : offline ?? (resume == nil ? "播放" : "继续播放"), playDetail: offline == nil ? resume.map(formatTime) : nil,
                                 progress: resume.flatMap { r in currentVer?.file.duration.map { r / max($0, 1) } },
                                 playDisabled: !playableNow || offline != nil,
                                 spoiler: model.prefs.hideSpoilers && !d.item.isWatched && resume == nil,
-                                restart: resume == nil || offline != nil ? nil : { play(d, start: 0) },
+                                restart: (resume == nil || !playableNow || offline != nil) ? nil : { play(d, start: 0) },
                                 play: { if let offline { model.lastError = offline } else if playableNow { play(d, start: nil) } }) {
                         HeroActionButtons(ref: .episode(episodeID), watched: d.item.isWatched, isWatchlisted: d.isWatchlisted, isFavorite: d.isFavorite,
                                           onlineTrailer: d.series.trailerURL.flatMap(URL.init(string:)))
@@ -156,7 +162,15 @@ struct EpisodeDetailView: View {
                     VStack(alignment: .leading, spacing: 30) {
                         Button {
                             let seriesID = d.series.id ?? -1
-                            if model.path.count >= 2, model.path[model.path.count - 2] == .series(seriesID) {
+                            let prev = model.path.count >= 2 ? model.path[model.path.count - 2] : nil
+                            let prevIsSameSeries: Bool = {
+                                switch prev {
+                                case .series(let sid): return sid == seriesID
+                                case .seriesSeason(let sid, _): return sid == seriesID
+                                default: return false
+                                }
+                            }()
+                            if prevIsSameSeries {
                                 model.path.removeLast()
                             } else {
                                 model.path.append(.series(seriesID))
@@ -166,9 +180,11 @@ struct EpisodeDetailView: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .padding(.horizontal, 14).padding(.vertical, 7).background(Color.primary.opacity(0.07), in: Capsule())
                         }.buttonStyle(.plain)
-                        if allVersions(d).count > 1 { VersionPicker(versions: allVersions(d), selection: $selectedVersion) }
+                        if visibleVersions(d).count > 1 {
+                            VersionPicker(versions: visibleVersions(d), selection: $selectedVersion, isDownloaded: isVersionDownloaded)
+                        }
                         if !d.cast.isEmpty { CastRow(cast: d.cast) }
-                        if let v = currentVersion(d) { TechInfo(file: v.file) }
+                        if let v = currentVersion(d) { TechInfo(file: v.file, isLoadingDetails: v.isPlayable && v.file.id != nil && probingFileID == v.file.id && v.file.probeState == "deferred") }
                     }
                     .padding(.horizontal, 44).padding(.top, 8).padding(.bottom, 40)
                 }
@@ -190,33 +206,89 @@ struct EpisodeDetailView: View {
             }
         }
         .task(id: model.refreshToken) {
-            detail = try? await model.store.episodeDetail(id: episodeID)
-            versions = (try? await model.store.versions(of: .episode(episodeID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
-            if let s = selectedVersion, !versions.contains(where: { $0.file.id == s && $0.isPlayable }) { selectedVersion = nil }
+            let scope = model.resolvedScope
+            async let d = try? model.store.episodeDetail(id: episodeID, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+            async let v = (try? model.store.versions(of: .episode(episodeID), prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)) ?? []
+            let (loadedDetail, loadedVersions) = await (d, v)
+            detail = loadedDetail
+            versions = loadedVersions
+            if let s = selectedVersion, !loadedVersions.contains(where: { $0.file.id == s && isEffectivelyPlayable($0) }) { selectedVersion = nil }
         }
-        .task(id: "\(episodeID)-\(selectedVersion ?? -1)-\(detail?.item.id ?? -1)") {
-            guard let d = detail, let file = currentVersion(d)?.file, let fid = file.id,
-                  file.probeState == "deferred", !ensuredDetailsFileIDs.contains(fid) else { return }
+        .task(id: "\(episodeID)-\(detail.flatMap { currentVersion($0)?.file.id } ?? -1)-\(detail.flatMap { currentVersion($0)?.isPlayable } == true ? 1 : 0)") {
+            guard let d = detail, let ver = currentVersion(d), ver.isPlayable,
+                  let fid = ver.file.id, ver.file.probeState == "deferred",
+                  !ensuredDetailsFileIDs.contains(fid) else { return }
+            let indicatorTask = Task {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                probingFileID = fid
+            }
+            defer {
+                indicatorTask.cancel()
+                if probingFileID == fid { probingFileID = nil }
+            }
+            let result = try? await model.backend.ensureTechnicalDetails(fileID: fid)
+            guard !Task.isCancelled else { return }
             ensuredDetailsFileIDs.insert(fid)
-            if (try? await model.backend.ensureTechnicalDetails(fileID: fid)) != nil {
-                detail = try? await model.store.episodeDetail(id: episodeID)
-                versions = (try? await model.store.versions(of: .episode(episodeID), prefer: model.resolvedScope.preferredSourceIDs)) ?? []
+            if result != nil {
+                let scope = model.resolvedScope
+                async let refreshedDetail = try? model.store.episodeDetail(id: episodeID, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+                async let refreshedVersions = try? model.store.versions(of: .episode(episodeID), prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
+                let (d2, v2) = await (refreshedDetail, refreshedVersions)
+                guard !Task.isCancelled else { return }
+                if let d2 { detail = d2 }
+                if let v2 { versions = v2 }
+            }
+        }
+        .onChange(of: model.downloadItems) { _, _ in
+            if let d = detail, selectedVersion != nil, effectiveSelectedVersion(d) == nil {
+                selectedVersion = nil
             }
         }
     }
 
     private func allVersions(_ d: EpisodeDetail) -> [MediaVersion] { versions.isEmpty ? d.item.versions : versions }
 
+    private func isVersionDownloaded(_ v: MediaVersion) -> Bool {
+        model.offlineDownload(for: .episode(episodeID), fileID: v.file.id) != nil
+    }
+
+    private func isEffectivelyPlayable(_ v: MediaVersion) -> Bool {
+        v.isPlayable || isVersionDownloaded(v)
+    }
+
+    /// Hide offline copies when at least one online or locally downloaded copy exists.
+    private func visibleVersions(_ d: EpisodeDetail) -> [MediaVersion] {
+        let all = allVersions(d).filter { !$0.file.isMissing }
+        let usable = all.filter(isEffectivelyPlayable)
+        return usable.isEmpty ? all : usable
+    }
+
+    private func effectiveSelectedVersion(_ d: EpisodeDetail) -> MediaVersion? {
+        guard let sid = selectedVersion else { return nil }
+        return visibleVersions(d).first { $0.file.id == sid && isEffectivelyPlayable($0) }
+    }
+
     private func currentVersion(_ d: EpisodeDetail) -> MediaVersion? {
+        if let explicit = effectiveSelectedVersion(d) { return explicit }
         let all = allVersions(d)
-        return all.first { $0.file.id == selectedVersion } ?? all.first(where: \.isPlayable) ?? all.first { !$0.file.isMissing } ?? all.first
+        return all.first(where: isEffectivelyPlayable) ?? all.first { !$0.file.isMissing } ?? all.first
     }
 
     private func play(_ d: EpisodeDetail, start: Double?) {
-        let preferredSourceID = currentVersion(d)?.file.sourceID
+        let effectiveSelected = effectiveSelectedVersion(d)
+        let currentVer = currentVersion(d)
+        let currentFileID = currentVer?.file.id
+        let preferredSourceID = currentVer?.file.sourceID
+        let download = model.offlineDownload(for: .episode(episodeID), fileID: currentFileID)
+            ?? (effectiveSelected == nil ? model.offlineDownload(for: .episode(episodeID)) : nil)
         Task {
             let rest = await model.followingEpisodes(after: episodeID, preferredSourceID: preferredSourceID)
-            model.play(.episode(episodeID), fileID: selectedVersion, startOverride: start, queue: rest)
+            if let dl = download, !(currentVer?.isPlayable ?? false) {
+                model.playDownload(dl, startOverride: start, queue: rest)
+            } else {
+                model.play(.episode(episodeID), fileID: effectiveSelected?.file.id, startOverride: start, queue: rest)
+            }
         }
     }
 
@@ -240,7 +312,9 @@ struct EpisodeDetailView: View {
         var b: [String] = []
         if downloaded { b.append("已下载（离线可用）") }
         guard let f = currentVersion(d)?.file else { return b }
-        b.append(ResolutionClass(width: f.width, height: f.height).displayName)
+        if f.width != nil || f.height != nil {
+            b.append(ResolutionClass(width: f.width, height: f.height).displayName)
+        }
         if let h = f.hdrType, h != .sdr { b.append(h.displayName) }
         if let a = f.audioCodec { b.append(a.uppercased()) }
         return b

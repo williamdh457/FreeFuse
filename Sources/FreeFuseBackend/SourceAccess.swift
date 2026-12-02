@@ -401,6 +401,7 @@ actor SourceLocalizer: MetadataLocalizer {
         func local(_ url: URL) -> URL { base.appendingPathComponent(SourcePath.normalize(url.path).dropFirst().description) }
         var directories = Set(query.fileURLs.map { $0.deletingLastPathComponent().path })
         if let folder = query.folderURL { directories.insert(folder.path) }
+        var wroteSidecar = false
         for path in directories.sorted() {
             try Task.checkCancellation()
             let entries = try await source.list(path: path)
@@ -417,19 +418,75 @@ actor SourceLocalizer: MetadataLocalizer {
                 if entry.isVideo {
                     if !FileManager.default.fileExists(atPath: destination.path) { try Data().write(to: destination, options: .atomic) }
                 } else if allowed.contains(entry.fileExtension) {
+                    if Self.isLocalSidecarUpToDate(at: destination, remoteSize: entry.size, remoteModified: entry.modified) {
+                        cacheGovernance?.touchFile(at: destination)
+                        continue
+                    }
                     let item = try await source.playable(for: entry)
                     let data = try await ResourceReader.read(item, limit: entry.fileExtension == "nfo" ? 2 << 20 : 16 << 20)
                     try data.write(to: destination, options: .atomic)
+                    wroteSidecar = true
+                    // Store remote validator in an xattr instead of overwriting `modificationDate`, so
+                    // CacheGovernance L3 30-day TTL and 60s write-protection always track local write time.
+                    if let remoteMod = entry.modified {
+                        Self.writeRemoteFingerprint(at: destination, remoteSize: Int64(data.count), remoteModified: remoteMod)
+                    }
                 }
             }
         }
         var result = query
         result.fileURLs = query.fileURLs.map(local); result.folderURL = query.folderURL.map(local)
         result.episodeFiles = query.episodeFiles.map { EpisodeFileRef(seasonNumber: $0.seasonNumber, episodeNumber: $0.episodeNumber, url: local($0.url)) }
-        if let cacheGovernance {
+        if wroteSidecar, let cacheGovernance {
             Task { try? await cacheGovernance.enforceL3Bounds() }
         }
         return result
+    }
+
+    private static let remoteFingerprintAttr = "dev.freefuse.remote-sidecar"
+
+    static func remoteFingerprint(size: Int64, modified: Date) -> String {
+        let millisDouble = (modified.timeIntervalSince1970 * 1000.0).rounded()
+        let millis: Int64
+        if !millisDouble.isFinite {
+            millis = 0
+        } else if millisDouble >= Double(Int64.max) {
+            millis = Int64.max
+        } else if millisDouble <= Double(Int64.min) {
+            millis = Int64.min
+        } else {
+            millis = Int64(millisDouble)
+        }
+        return "\(size)|\(millis)"
+    }
+
+    static func writeRemoteFingerprint(at url: URL, remoteSize: Int64, remoteModified: Date) {
+        let value = remoteFingerprint(size: remoteSize, modified: remoteModified)
+        _ = value.withCString { cstr in
+            setxattr(url.path, remoteFingerprintAttr, cstr, strlen(cstr), 0, XATTR_NOFOLLOW)
+        }
+    }
+
+    static func readRemoteFingerprint(at url: URL) -> String? {
+        let length = getxattr(url.path, remoteFingerprintAttr, nil, 0, 0, XATTR_NOFOLLOW)
+        guard length > 0, length < 256 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: length)
+        let read = getxattr(url.path, remoteFingerprintAttr, &buffer, length, 0, XATTR_NOFOLLOW)
+        guard read == length else { return nil }
+        return String(bytes: buffer, encoding: .utf8)
+    }
+
+    static func isLocalSidecarUpToDate(at url: URL, remoteSize: Int64?, remoteModified: Date?) -> Bool {
+        guard let remoteSize, remoteSize >= 0, let remoteModified else {
+            return false
+        }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let localSize = (attrs[.size] as? NSNumber)?.int64Value,
+              localSize == remoteSize else {
+            return false
+        }
+        return readRemoteFingerprint(at: url) == remoteFingerprint(size: remoteSize, modified: remoteModified)
     }
 }
 

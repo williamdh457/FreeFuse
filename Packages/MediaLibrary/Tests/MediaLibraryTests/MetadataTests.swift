@@ -548,6 +548,348 @@ struct MetadataManagerTests {
         #expect(movieB.movie.overview == "DVD目录同名NFO")
         #expect(movieB.movie.metadataSource == "nfo")
     }
+
+    @Test func scannerRefreshesMetadataWhenNewEpisodesAddedToExistingSeries() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Shameless/Season 1/Shameless.S01E01.mkv")
+        let provider = StubSeriesProvider(id: "stub-tv", series: SeriesMetadata(
+            title: "Shameless",
+            overview: "Show overview",
+            seasons: [
+                SeasonMetadata(seasonNumber: 1, episodes: [
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 1, title: "Pilot", overview: "Ep1 plot",
+                                    airDate: "2011-01-09", stillURL: URL(string: "https://img.example/s1e1.jpg")),
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 5, title: "Three Boys", overview: "Ep5 plot",
+                                    airDate: "2011-02-06", stillURL: URL(string: "https://img.example/s1e5.jpg")),
+                ]),
+            ],
+            sources: ["stub-tv"]
+        ))
+        let db = try LibraryDatabase.inMemory()
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [provider, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), metadata: manager)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+
+        let first = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(first.newSeriesIDs.count == 1)
+        #expect(first.updatedSeriesIDs.isEmpty)
+
+        // Add episode 5 to the already-matched series and scan again.
+        try tmp.file("Shameless/Season 1/Shameless.S01E05.mkv")
+        let second = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(second.newSeriesIDs.isEmpty)
+        #expect(second.updatedSeriesIDs == first.newSeriesIDs)
+
+        let store = LibraryStore(database: db)
+        let eps = try await store.episodes(seriesID: first.newSeriesIDs[0], season: 1)
+        #expect(eps.count == 2)
+        let ep5 = try #require(eps.first { $0.episode.episodeNumber == 5 })
+        #expect(ep5.episode.title == "Three Boys")
+        #expect(ep5.episode.overview == "Ep5 plot")
+        #expect(ep5.episode.stillURL == "https://img.example/s1e5.jpg")
+    }
+
+    @Test func refreshSeriesIfEpisodesIncompleteClearsDeadLocalStillAndFillsMetadata() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Shameless/Season 1/Shameless.S01E01.mkv")
+        try tmp.file("Shameless/Season 1/Shameless.S01E05.mkv")
+        try tmp.file("Shameless/Season 1/Shameless.S01E06.mkv")
+        let provider = StubSeriesProvider(id: "stub-tv", series: SeriesMetadata(
+            title: "Shameless",
+            overview: "Show overview",
+            seasons: [
+                SeasonMetadata(seasonNumber: 1, episodes: [
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 1, title: "Pilot", overview: "Ep1 plot",
+                                    airDate: "2011-01-09", stillURL: URL(string: "https://img.example/s1e1.jpg")),
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 5, title: "Three Boys", overview: "Ep5 plot",
+                                    airDate: "2011-02-06", stillURL: URL(string: "https://img.example/s1e5.jpg")),
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 6, title: "Killer Carl", overview: "Ep6 plot",
+                                    airDate: "2011-02-13", stillURL: nil),
+                ]),
+            ],
+            sources: ["stub-tv"]
+        ))
+        let db = try LibraryDatabase.inMemory()
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [provider, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        let scan = try await scanner.scanAndWait(sourceID: source.id!)
+        let seriesID = try #require(scan.newSeriesIDs.first)
+
+        // Simulate an already-matched series whose E5/E6 carry dead generated still paths and no metadata.
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE series SET metadataUpdatedAt = ? WHERE id = ?", arguments: [Date(), seriesID])
+            try db.execute(sql: """
+                UPDATE episode SET overview = 'Ep1 plot', airDate = '2011-01-09',
+                    stillURL = 'https://img.example/s1e1.jpg'
+                WHERE seriesID = ? AND episodeNumber = 1
+                """, arguments: [seriesID])
+            try db.execute(sql: """
+                UPDATE episode SET stillURL = 'file:///nonexistent/PersistentCache/generated/dead.png'
+                WHERE seriesID = ? AND episodeNumber IN (5, 6)
+                """, arguments: [seriesID])
+        }
+
+        let refreshed = try await manager.refreshSeriesIfEpisodesIncomplete(id: seriesID)
+        #expect(refreshed == true)
+
+        let store = LibraryStore(database: db)
+        let eps = try await store.episodes(seriesID: seriesID, season: 1)
+        let ep5 = try #require(eps.first { $0.episode.episodeNumber == 5 })
+        let ep6 = try #require(eps.first { $0.episode.episodeNumber == 6 })
+        #expect(ep5.episode.stillURL == "https://img.example/s1e5.jpg")
+        #expect(ep5.episode.overview == "Ep5 plot")
+        // E6 had no online still, so its dead generated path must be cleared to nil for frame fallback.
+        #expect(ep6.episode.stillURL == nil)
+        #expect(ep6.episode.overview == "Ep6 plot")
+
+        // An existing on-disk generated still (e.g. a show whose provider has no episode stills)
+        // must NOT trigger endless metadata refreshes on subsequent visits.
+        let liveGenerated = tmp.url.appendingPathComponent("generated/ep6.png")
+        try FileManager.default.createDirectory(at: liveGenerated.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: liveGenerated)
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE episode SET stillURL = ? WHERE id = ?", arguments: [liveGenerated.absoluteString, ep6.id])
+        }
+        let refreshedAgain = try await manager.refreshSeriesIfEpisodesIncomplete(id: seriesID)
+        #expect(refreshedAgain == false)
+
+        // Even if a provider omits a season/episode entirely, dead local file:// still paths
+        // on omitted episodes must still be swept to nil during refresh.
+        try await db.writer.write { db in
+            try db.execute(sql: """
+                INSERT INTO episode (seriesID, seasonID, seasonNumber, episodeNumber, title, stillURL, addedAt, updatedAt)
+                SELECT seriesID, seasonID, seasonNumber, 99, 'Omitted Special',
+                       'file:///nonexistent/PersistentCache/generated/omitted.png', ?, ?
+                FROM episode WHERE id = ?
+                """, arguments: [Date(), Date(), ep6.id])
+        }
+        let refreshedOmitted = try await manager.refreshSeriesIfEpisodesIncomplete(id: seriesID)
+        #expect(refreshedOmitted == true)
+        let omittedStill = try await db.reader.read { db in
+            try String.fetchOne(db, sql: "SELECT stillURL FROM episode WHERE seriesID = ? AND episodeNumber = 99", arguments: [seriesID])
+        }
+        #expect(omittedStill == nil)
+    }
+
+    @Test func offlineProviderErrorPreservesMetadataSourceAndAllowsRecoveryBackfill() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Shameless/Season 1/Shameless.S01E01.mkv")
+        let onlineProvider = StubSeriesProvider(id: "tmdb", series: SeriesMetadata(
+            title: "Shameless",
+            overview: "Show overview",
+            seasons: [
+                SeasonMetadata(seasonNumber: 1, episodes: [
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 1, title: "Pilot", overview: "Ep1 plot",
+                                    airDate: "2011-01-09", stillURL: URL(string: "https://img.example/s1e1.jpg")),
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 5, title: "Three Boys", overview: "Ep5 plot",
+                                    airDate: "2011-02-06", stillURL: URL(string: "https://img.example/s1e5.jpg")),
+                ]),
+            ],
+            sources: ["tmdb"]
+        ))
+        let db = try LibraryDatabase.inMemory()
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [onlineProvider, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), metadata: manager)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        let first = try await scanner.scanAndWait(sourceID: source.id!)
+        let seriesID = try #require(first.newSeriesIDs.first)
+
+        // Backdate series.metadataUpdatedAt so newly added E5 is strictly newer, then simulate offline.
+        let t0 = Date(timeIntervalSinceNow: -3600)
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE series SET metadataUpdatedAt = ? WHERE id = ?", arguments: [t0, seriesID])
+        }
+        try tmp.file("Shameless/Season 1/Shameless.S01E05.mkv")
+        let offlineScanner = LibraryScanner(database: db, prober: CountingProber())
+        _ = try await offlineScanner.scanAndWait(sourceID: source.id!)
+
+        await manager.setPipeline(MetadataPipeline(providers: [FailingSeriesProvider(), FilenameMetadataProvider()]))
+        let offlineOutcome = try await manager.refreshSeriesIfEpisodesIncompleteWithOutcome(id: seriesID)
+        #expect(offlineOutcome.refreshed == true)
+        #expect(offlineOutcome.updated == false)
+        #expect(!offlineOutcome.errors.isEmpty)
+
+        // Metadata source & metadataUpdatedAt must NOT be degraded/bumped during offline failure.
+        let afterOffline = try #require(try await db.reader.read { try Series.fetchOne($0, key: seriesID) })
+        #expect(afterOffline.metadataSource == "tmdb")
+        #expect(abs((afterOffline.metadataUpdatedAt?.timeIntervalSince(t0) ?? 999)) < 1)
+
+        // Once network recovers, backfill automatically runs and populates E5 stillURL & overview.
+        await manager.setPipeline(MetadataPipeline(providers: [onlineProvider, FilenameMetadataProvider()]))
+        let recoveredOutcome = try await manager.refreshSeriesIfEpisodesIncompleteWithOutcome(id: seriesID)
+        #expect(recoveredOutcome.refreshed == true)
+        #expect(recoveredOutcome.updated == true)
+        #expect(recoveredOutcome.errors.isEmpty)
+        let ep5 = try #require(try await LibraryStore(database: db).episodes(seriesID: seriesID, season: 1).first { $0.episode.episodeNumber == 5 })
+        #expect(ep5.episode.stillURL == "https://img.example/s1e5.jpg")
+        #expect(ep5.episode.overview == "Ep5 plot")
+    }
+
+    @Test func offlineProviderErrorWithLocalNFOPreservesOnlineSourceAndAllowsRecoveryBackfill() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Shameless/Season 1/Shameless.S01E01.mkv")
+        let nfoXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <tvshow>
+          <title>Shameless Local NFO</title>
+          <plot>Local show plot</plot>
+          <uniqueid type="tmdb">34307</uniqueid>
+        </tvshow>
+        """
+        try Data(nfoXML.utf8).write(to: tmp.url.appendingPathComponent("Shameless/tvshow.nfo"))
+
+        let onlineProvider = StubSeriesProvider(id: "tmdb", series: SeriesMetadata(
+            title: "Shameless",
+            overview: "Online show plot",
+            tmdbID: 34307,
+            seasons: [
+                SeasonMetadata(seasonNumber: 1, episodes: [
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 1, title: "Pilot", overview: "Ep1 plot",
+                                    airDate: "2011-01-09", stillURL: URL(string: "https://img.example/s1e1.jpg")),
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 5, title: "Three Boys", overview: "Ep5 plot",
+                                    airDate: "2011-02-06", stillURL: URL(string: "https://img.example/s1e5.jpg")),
+                ]),
+            ],
+            sources: ["tmdb"]
+        ))
+        let db = try LibraryDatabase.inMemory()
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [NFOProvider(), onlineProvider, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), metadata: manager)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        let first = try await scanner.scanAndWait(sourceID: source.id!)
+        let seriesID = try #require(first.newSeriesIDs.first)
+
+        let initial = try #require(try await db.reader.read { try Series.fetchOne($0, key: seriesID) })
+        #expect(initial.metadataSource == "nfo,tmdb")
+
+        let t0 = Date(timeIntervalSinceNow: -3600)
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE series SET metadataUpdatedAt = ? WHERE id = ?", arguments: [t0, seriesID])
+        }
+        try tmp.file("Shameless/Season 1/Shameless.S01E05.mkv")
+        let offlineScanner = LibraryScanner(database: db, prober: CountingProber())
+        _ = try await offlineScanner.scanAndWait(sourceID: source.id!)
+
+        // Offline with local tvshow.nfo present: must NOT downgrade "nfo,tmdb" to "nfo" or bump metadataUpdatedAt.
+        await manager.setPipeline(MetadataPipeline(providers: [NFOProvider(), FailingSeriesProvider(), FilenameMetadataProvider()]))
+        let offlineOutcome = try await manager.refreshSeriesIfEpisodesIncompleteWithOutcome(id: seriesID)
+        #expect(offlineOutcome.refreshed == true)
+        #expect(offlineOutcome.updated == false)
+        #expect(!offlineOutcome.errors.isEmpty)
+
+        let afterOffline = try #require(try await db.reader.read { try Series.fetchOne($0, key: seriesID) })
+        #expect(afterOffline.metadataSource == "nfo,tmdb")
+        #expect(abs((afterOffline.metadataUpdatedAt?.timeIntervalSince(t0) ?? 999)) < 1)
+
+        // Network recovery still sees E5 as needing backfill and fills online stillURL & overview.
+        await manager.setPipeline(MetadataPipeline(providers: [NFOProvider(), onlineProvider, FilenameMetadataProvider()]))
+        let recoveredOutcome = try await manager.refreshSeriesIfEpisodesIncompleteWithOutcome(id: seriesID)
+        #expect(recoveredOutcome.refreshed == true)
+        #expect(recoveredOutcome.updated == true)
+        #expect(recoveredOutcome.errors.isEmpty)
+        let ep5 = try #require(try await LibraryStore(database: db).episodes(seriesID: seriesID, season: 1).first { $0.episode.episodeNumber == 5 })
+        #expect(ep5.episode.stillURL == "https://img.example/s1e5.jpg")
+        #expect(ep5.episode.overview == "Ep5 plot")
+    }
+
+    @Test func cancelledSeriesBackfillThrowsCancellationWithoutWritingMetadata() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Shameless/Season 1/Shameless.S01E01.mkv")
+        let db = try LibraryDatabase.inMemory()
+        let cancellingProvider = CancellingSeriesProvider()
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [cancellingProvider, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        let first = try await scanner.scanAndWait(sourceID: source.id!)
+        let seriesID = try #require(first.newSeriesIDs.first)
+
+        do {
+            _ = try await manager.refreshSeriesIfEpisodesIncompleteWithOutcome(id: seriesID)
+            Issue.record("Expected CancellationError when provider reports cancellation")
+        } catch is CancellationError {
+            // expected
+        }
+        let series = try #require(try await db.reader.read { try Series.fetchOne($0, key: seriesID) })
+        #expect(series.metadataUpdatedAt == nil)
+    }
+
+    @Test func lockedSeriesPreservesSeriesFieldsWhileBackfillingNewEpisodesOnScan() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        try tmp.file("Shameless/Season 1/Shameless.S01E01.mkv")
+        let provider = StubSeriesProvider(id: "tmdb", series: SeriesMetadata(
+            title: "Provider Overwrite Title",
+            overview: "Provider Overwrite Overview",
+            genres: ["ProviderGenre"],
+            posterURL: URL(string: "https://img.example/provider-poster.jpg"),
+            seasons: [
+                SeasonMetadata(seasonNumber: 1, episodes: [
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 1, title: "Pilot", overview: "Ep1 plot",
+                                    stillURL: URL(string: "https://img.example/s1e1.jpg")),
+                    EpisodeMetadata(seasonNumber: 1, episodeNumber: 2, title: "Frank the Plank", overview: "Ep2 plot",
+                                    stillURL: URL(string: "https://img.example/s1e2.jpg")),
+                ]),
+            ],
+            sources: ["tmdb"]
+        ))
+        let db = try LibraryDatabase.inMemory()
+        let manager = MetadataManager(database: db, pipeline: MetadataPipeline(providers: [provider, FilenameMetadataProvider()]))
+        let scanner = LibraryScanner(database: db, prober: CountingProber(), metadata: manager)
+        let source = try await scanner.addLocalSource(path: tmp.url.path)
+        let first = try await scanner.scanAndWait(sourceID: source.id!)
+        let seriesID = try #require(first.newSeriesIDs.first)
+
+        // Lock the series with custom user/manual-match series-level fields.
+        try await db.writer.write { db in
+            try db.execute(sql: """
+                UPDATE series SET title = 'My Custom Locked Show', overview = 'Locked overview',
+                    posterURL = 'https://img.example/locked-poster.jpg', isLocked = 1
+                WHERE id = ?
+                """, arguments: [seriesID])
+        }
+
+        // Adding a new episode triggers scanner backfill for updatedSeriesIDs.
+        try tmp.file("Shameless/Season 1/Shameless.S01E02.mkv")
+        let second = try await scanner.scanAndWait(sourceID: source.id!)
+        #expect(second.updatedSeriesIDs == [seriesID])
+
+        // Series-level locked fields must remain intact while E2 gets populated.
+        let series = try #require(try await db.reader.read { try Series.fetchOne($0, key: seriesID) })
+        #expect(series.title == "My Custom Locked Show")
+        #expect(series.overview == "Locked overview")
+        #expect(series.posterURL == "https://img.example/locked-poster.jpg")
+        #expect(series.isLocked == true)
+
+        let ep2 = try #require(try await LibraryStore(database: db).episodes(seriesID: seriesID, season: 1).first { $0.episode.episodeNumber == 2 })
+        #expect(ep2.episode.title == "Frank the Plank")
+        #expect(ep2.episode.overview == "Ep2 plot")
+        #expect(ep2.episode.stillURL == "https://img.example/s1e2.jpg")
+    }
+}
+
+private struct CancellingSeriesProvider: MetadataProvider {
+    let id = "cancelling-tmdb"
+    func movieMetadata(for query: MetadataQuery) async throws -> MovieMetadata? { throw URLError(.cancelled) }
+    func seriesMetadata(for query: MetadataQuery) async throws -> SeriesMetadata? { throw URLError(.cancelled) }
+}
+
+private struct FailingSeriesProvider: MetadataProvider {
+    let id = "offline-tmdb"
+    func movieMetadata(for query: MetadataQuery) async throws -> MovieMetadata? { throw URLError(.notConnectedToInternet) }
+    func seriesMetadata(for query: MetadataQuery) async throws -> SeriesMetadata? { throw URLError(.notConnectedToInternet) }
+}
+
+private struct StubSeriesProvider: MetadataProvider {
+    let id: String
+    let series: SeriesMetadata
+    func movieMetadata(for query: MetadataQuery) async throws -> MovieMetadata? { nil }
+    func seriesMetadata(for query: MetadataQuery) async throws -> SeriesMetadata? { series }
 }
 
 private struct StubMovieProvider: MetadataProvider {

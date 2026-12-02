@@ -50,26 +50,44 @@ public final class SubtitleTrack: @unchecked Sendable {
         set { lifecycleLock.lock(); storedRunning = newValue; lifecycleLock.unlock() }
     }
     private var input: PacketQueue?
+    private weak var attachedDemuxer: Demuxer?
+    private var attachedStreamIndex: Int?
     private var timeBase = AVRational(num: 1, den: 1000)
     private var startTime: Double = 0
     public private(set) var codecName = ""
     private var readOrder = 0
     private var serial = 0
 
-    /// Embedded track from the playing demuxer; also loads MKV font attachments.
-    public init(demuxer: Demuxer, streamIndex: Int) throws {
+    /// Embedded track from the playing demuxer; also loads cached MKV font attachments.
+    /// Pass `attachImmediately: false` when preparing off-lock, then call `attach(to:streamIndex:)` once committed.
+    public init(demuxer: Demuxer, streamIndex: Int, attachImmediately: Bool = true) throws {
         source = .embedded(streamIndex)
-        let st = demuxer.stream(streamIndex)
-        timeBase = st.pointee.time_base
-        let fs = demuxer.ctx!.pointee.start_time
-        startTime = fs == AV_NOPTS ? 0 : Double(fs) / Double(AV_TIME_BASE)
-        loadAttachments(demuxer)
-        loadFonts(near: [demuxer.url])
-        try openCodec(par: st.pointee.codecpar)
-        input = demuxer.queue(for: streamIndex)
-        running = true
-        let t = Thread { [weak self] in self?.loop() }
-        t.name = "fusecore.subdec"; thread = t; t.start()
+        let snapshot = try demuxer.subtitleStreamSnapshot(for: streamIndex)
+        timeBase = snapshot.timeBase
+        startTime = snapshot.startTime
+        ass.addFonts(demuxer.cachedSubtitleFonts())
+        try openCodec(par: snapshot.codecpar)
+        if attachImmediately {
+            attach(to: demuxer, streamIndex: streamIndex)
+        }
+    }
+
+    public func attach(to demuxer: Demuxer, streamIndex: Int) {
+        lifecycleLock.lock()
+        guard input == nil else {
+            lifecycleLock.unlock()
+            return
+        }
+        let q = demuxer.attachSubtitleQueue(for: streamIndex)
+        input = q
+        attachedDemuxer = demuxer
+        attachedStreamIndex = streamIndex
+        storedRunning = true
+        let t = Thread { [weak self] in self?.loop(queue: q) }
+        t.name = "fusecore.subdec"
+        thread = t
+        lifecycleLock.unlock()
+        t.start()
     }
 
     /// External subtitle file (srt/ass/ssa/vtt/sub/smi...), charset auto-detected.
@@ -126,15 +144,32 @@ public final class SubtitleTrack: @unchecked Sendable {
     }
 
     deinit {
-        running = false; input?.abort()
-        while let t = thread, t !== Thread.current, t.isExecuting { usleep(1000) }
+        detachAndStop()
         avcodec_free_context(&ctx)
     }
 
     public func close() {
-        running = false; input?.abort()
-        while let t = thread, t !== Thread.current, t.isExecuting { usleep(1000) }
+        detachAndStop()
+    }
+
+    private func detachAndStop() {
+        lifecycleLock.lock()
+        storedRunning = false
+        let q = input
+        let d = attachedDemuxer
+        let idx = attachedStreamIndex
+        let t = thread
+        input = nil
+        attachedDemuxer = nil
+        attachedStreamIndex = nil
         thread = nil
+        lifecycleLock.unlock()
+        if let q, let d, let idx {
+            d.detachSubtitleQueue(q, for: idx)
+        } else {
+            q?.abort()
+        }
+        while let t, t !== Thread.current, t.isExecuting { usleep(1000) }
     }
 
     private func loadAttachments(_ d: Demuxer) {
@@ -149,10 +184,12 @@ public final class SubtitleTrack: @unchecked Sendable {
     }
 
     private func loadFonts(near paths: [String]) {
+        var fonts: [(name: String, data: Data)] = []
         for url in Self.sidecarFonts(near: paths) {
             guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
-            ass.addFont(name: url.lastPathComponent, data: data)
+            fonts.append((name: url.lastPathComponent, data: data))
         }
+        ass.addFonts(fonts)
     }
 
     static func sidecarFonts(near paths: [String]) -> [URL] {
@@ -211,9 +248,9 @@ public final class SubtitleTrack: @unchecked Sendable {
         }
     }
 
-    private func loop() {
+    private func loop(queue: PacketQueue) {
         while running {
-            guard let item = input?.get(timeout: 0.2) else { continue }
+            guard let item = queue.get() else { return }
             switch item {
             case .flush(let s):
                 serial = s; avcodec_flush_buffers(ctx); ass.flushEvents(); readOrder = 0

@@ -27,17 +27,21 @@ public actor MetadataManager {
     /// Re-fetches metadata for a movie. Returns provider errors (non-fatal).
     @discardableResult
     public func refreshMovie(id: Int64) async throws -> [String] {
+        try Task.checkCancellation()
         let query = try await movieQuery(id: id)
         let outcome = await pipeline.movieMetadata(for: query)
-        try await write(outcome.metadata, toMovie: id, replaceIDs: false)
+        if outcome.wasCancelled || Task.isCancelled { throw CancellationError() }
+        try await write(outcome.metadata, toMovie: id, replaceIDs: false, hadProviderErrors: !outcome.errors.isEmpty)
         return outcome.errors
     }
 
     @discardableResult
     public func refreshSeries(id: Int64) async throws -> [String] {
+        try Task.checkCancellation()
         let query = try await seriesQuery(id: id)
         let outcome = await pipeline.seriesMetadata(for: query)
-        try await write(outcome.metadata, toSeries: id, replaceIDs: false)
+        if outcome.wasCancelled || Task.isCancelled { throw CancellationError() }
+        try await write(outcome.metadata, toSeries: id, replaceIDs: false, hadProviderErrors: !outcome.errors.isEmpty)
         return outcome.errors
     }
 
@@ -50,20 +54,38 @@ public actor MetadataManager {
         var errors: [String] = []
         for id in ids.0 {
             if Task.isCancelled { break }
-            do { errors += try await refreshMovie(id: id) } catch { errors.append("movie \(id): \(error)") }
+            do { errors += try await refreshMovie(id: id) }
+            catch is CancellationError { break }
+            catch { errors.append("movie \(id): \(error)") }
         }
         for id in ids.1 {
             if Task.isCancelled { break }
-            do { errors += try await refreshSeries(id: id) } catch { errors.append("series \(id): \(error)") }
+            do { errors += try await refreshSeries(id: id) }
+            catch is CancellationError { break }
+            catch { errors.append("series \(id): \(error)") }
         }
         return errors
     }
 
-    /// Fetches metadata for every movie / series never matched yet.
+    /// Fetches metadata for every movie / series never matched yet, plus unlocked series that
+    /// gained episodes after their last metadata refresh or carry dead local still paths.
     public func refreshUnmatched() async -> [String] {
-        let ids = (try? await database.reader.read { db in
-            (try Int64.fetchAll(db, sql: "SELECT id FROM movie WHERE metadataUpdatedAt IS NULL"),
-             try Int64.fetchAll(db, sql: "SELECT id FROM series WHERE metadataUpdatedAt IS NULL"))
+        let ids = (try? await database.reader.read { db -> ([Int64], [Int64]) in
+            let movies = try Int64.fetchAll(db, sql: "SELECT id FROM movie WHERE metadataUpdatedAt IS NULL")
+            let allUnlockedSeries = try Series.filter(Column("isLocked") == false).fetchAll(db)
+            var seriesIDs: [Int64] = []
+            for s in allUnlockedSeries {
+                guard let sid = s.id else { continue }
+                if s.metadataUpdatedAt == nil {
+                    seriesIDs.append(sid)
+                    continue
+                }
+                let episodes = try Episode.filter(Column("seriesID") == sid).fetchAll(db)
+                if Self.seriesNeedsEpisodeMetadataBackfill(series: s, episodes: episodes) {
+                    seriesIDs.append(sid)
+                }
+            }
+            return (movies, seriesIDs)
         }) ?? ([], [])
         var errors: [String] = []
         for id in ids.0 {
@@ -73,6 +95,64 @@ public actor MetadataManager {
             do { errors += try await refreshSeries(id: id) } catch { errors.append("series \(id): \(error)") }
         }
         return errors
+    }
+
+    /// True when an unlocked series has never been matched, gained episodes after its last metadata
+    /// refresh, or still carries a dead local `file://` still URL whose file no longer exists on disk.
+    /// Existing on-disk `/generated/` frame grabs for shows whose online providers lack stills do NOT
+    /// re-trigger refreshes on every launch.
+    static func seriesNeedsEpisodeMetadataBackfill(series: Series, episodes: [Episode]) -> Bool {
+        guard !series.isLocked, !episodes.isEmpty else { return false }
+        guard let updatedAt = series.metadataUpdatedAt else { return true }
+        for ep in episodes {
+            if ep.addedAt > updatedAt { return true }
+            if let still = ep.stillURL, !still.isEmpty,
+               let url = URL(string: still), url.isFileURL,
+               !FileManager.default.fileExists(atPath: url.path) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public struct EpisodeBackfillOutcome: Sendable, Equatable {
+        public let refreshed: Bool
+        public let updated: Bool
+        public let errors: [String]
+        public init(refreshed: Bool, updated: Bool = false, errors: [String] = []) {
+            self.refreshed = refreshed
+            self.updated = updated
+            self.errors = errors
+        }
+    }
+
+    /// Backfills series metadata when any episode was added after the last metadata refresh or
+    /// carries an evicted local still path. Returns whether a refresh ran, whether useful data
+    /// or dead-link cleanup was persisted, and any provider errors.
+    @discardableResult
+    public func refreshSeriesIfEpisodesIncompleteWithOutcome(id: Int64) async throws -> EpisodeBackfillOutcome {
+        try Task.checkCancellation()
+        let needsRefresh = try await database.reader.read { db -> Bool in
+            guard let series = try Series.fetchOne(db, key: id) else { return false }
+            let episodes = try Episode.filter(Column("seriesID") == id).fetchAll(db)
+            return Self.seriesNeedsEpisodeMetadataBackfill(series: series, episodes: episodes)
+        }
+        guard needsRefresh else { return EpisodeBackfillOutcome(refreshed: false, updated: false) }
+        try Task.checkCancellation()
+        let query = try await seriesQuery(id: id)
+        let outcome = await pipeline.seriesMetadata(for: query)
+        if outcome.wasCancelled || Task.isCancelled { throw CancellationError() }
+        let hadErrors = !outcome.errors.isEmpty
+        let hasOnlineSource = outcome.metadata.sources.contains { $0 != "filename" && $0 != "nfo" }
+        let sweptDeadLinks = try await write(outcome.metadata, toSeries: id, replaceIDs: false, hadProviderErrors: hadErrors)
+        let updated = hasOnlineSource || !hadErrors || sweptDeadLinks
+        return EpisodeBackfillOutcome(refreshed: true, updated: updated, errors: outcome.errors)
+    }
+
+    /// Convenience wrapper returning `true` when an incomplete-episode refresh persisted updates.
+    @discardableResult
+    public func refreshSeriesIfEpisodesIncomplete(id: Int64) async throws -> Bool {
+        try await refreshSeriesIfEpisodesIncompleteWithOutcome(id: id).updated
     }
 
     // MARK: Re-match
@@ -166,139 +246,195 @@ public actor MetadataManager {
         return try? await artworkCache.localURL(for: url).path
     }
 
-    func write(_ md: MovieMetadata, toMovie id: Int64, replaceIDs: Bool) async throws {
+    func write(_ md: MovieMetadata, toMovie id: Int64, replaceIDs: Bool, hadProviderErrors: Bool = false) async throws {
         let posterPath = await cache(md.posterURL)
         let backdropPath = await cache(md.backdropURL)
+        let hasOnlineSource = md.sources.contains { $0 != "filename" && $0 != "nfo" }
+        let hasAuthoritativeSource = md.sources.contains { $0 != "filename" }
+        let failedFallbackOnly = !replaceIDs && hadProviderErrors && !hasAuthoritativeSource
+        let failedOnlineWithLocalOnly = !replaceIDs && hadProviderErrors && !hasOnlineSource
         try await database.writer.write { db in
             guard var movie = try Movie.fetchOne(db, key: id) else { throw MetadataError.itemNotFound }
             let now = Date()
-            if let title = md.title, title != movie.title {
-                movie.title = title
-                if md.sources.contains("nfo") || md.sortTitle != nil || replaceIDs || movie.nfoDetails == nil {
-                    movie.sortTitle = TitleNormalizer.sortTitle(title)
+            if !failedFallbackOnly {
+                if let title = md.title, title != movie.title {
+                    movie.title = title
+                    if md.sources.contains("nfo") || md.sortTitle != nil || replaceIDs || movie.nfoDetails == nil {
+                        movie.sortTitle = TitleNormalizer.sortTitle(title)
+                    }
                 }
+                movie.sortTitle = md.sortTitle ?? movie.sortTitle
+                if let details = md.nfoDetails { movie.nfoDetails = details }
+                if md.lockData == true { movie.isLocked = true }
+                movie.originalTitle = md.originalTitle ?? (replaceIDs ? nil : movie.originalTitle)
+                if let year = md.year { movie.year = year }
+                movie.releaseDate = md.releaseDate ?? movie.releaseDate
+                movie.overview = md.overview ?? movie.overview
+                movie.tagline = md.tagline ?? movie.tagline
+                movie.rating = md.rating ?? movie.rating
+                movie.runtime = md.runtime ?? movie.runtime
+                if let url = md.posterURL { movie.posterURL = url.absoluteString; movie.posterPath = posterPath }
+                if let url = md.backdropURL { movie.backdropURL = url.absoluteString; movie.backdropPath = backdropPath }
+                if replaceIDs {
+                    movie.tmdbID = md.tmdbID
+                    movie.imdbID = md.imdbID
+                    movie.isLocked = true
+                } else {
+                    movie.tmdbID = movie.tmdbID ?? md.tmdbID
+                    movie.imdbID = movie.imdbID ?? md.imdbID
+                }
+                let existingAuthoritative = movie.metadataSource.map { !$0.isEmpty && $0 != "filename" } ?? false
+                let existingHasOnline = movie.metadataSource.map { src in
+                    src.split(separator: ",").contains { $0 != "filename" && $0 != "nfo" && !$0.isEmpty }
+                } ?? false
+                if replaceIDs || hasOnlineSource || (!existingHasOnline && (hasAuthoritativeSource || !existingAuthoritative)) {
+                    if !md.sources.isEmpty {
+                        movie.metadataSource = md.sources.joined(separator: ",")
+                    } else if movie.metadataSource?.isEmpty != false {
+                        movie.metadataSource = "filename"
+                    }
+                }
+                if !failedOnlineWithLocalOnly {
+                    movie.metadataUpdatedAt = now
+                }
+                movie.updatedAt = now
             }
-            movie.sortTitle = md.sortTitle ?? movie.sortTitle
-            if let details = md.nfoDetails { movie.nfoDetails = details }
-            if md.lockData == true { movie.isLocked = true }
-            movie.originalTitle = md.originalTitle ?? (replaceIDs ? nil : movie.originalTitle)
-            if let year = md.year { movie.year = year }
-            movie.releaseDate = md.releaseDate ?? movie.releaseDate
-            movie.overview = md.overview ?? movie.overview
-            movie.tagline = md.tagline ?? movie.tagline
-            movie.rating = md.rating ?? movie.rating
-            movie.runtime = md.runtime ?? movie.runtime
-            if let url = md.posterURL { movie.posterURL = url.absoluteString; movie.posterPath = posterPath }
-            if let url = md.backdropURL { movie.backdropURL = url.absoluteString; movie.backdropPath = backdropPath }
-            if replaceIDs {
-                movie.tmdbID = md.tmdbID
-                movie.imdbID = md.imdbID
-                movie.isLocked = true
-            } else {
-                movie.tmdbID = movie.tmdbID ?? md.tmdbID
-                movie.imdbID = movie.imdbID ?? md.imdbID
-            }
-            if !md.sources.isEmpty {
-                movie.metadataSource = md.sources.joined(separator: ",")
-            } else if movie.metadataSource?.isEmpty != false {
-                movie.metadataSource = "filename"
-            }
-            movie.metadataUpdatedAt = now
-            movie.updatedAt = now
 
             // Another entry already has this TMDB / IMDb id → it is the same
             // movie under a different file name: merge versions into it.
-            if let target = try Self.duplicateMovie(of: movie, db: db) {
+            if !failedFallbackOnly, let target = try Self.duplicateMovie(of: movie, db: db) {
                 try Self.mergeMovie(id, into: target.id!, db: db)
                 try SearchIndex.update(movieID: target.id!, in: db)
                 return
             }
-            try movie.update(db)
-            try Self.writeGenres(md.genres, movieID: id, seriesID: nil, db: db)
-            try Self.writeCredits(md.credits, movieID: id, seriesID: nil, db: db)
-            if let info = md.collection {
-                try Self.addToAutomaticCollection(info, movieID: id, db: db)
+            if !failedFallbackOnly {
+                try movie.update(db)
+                try Self.writeGenres(md.genres, movieID: id, seriesID: nil, db: db)
+                try Self.writeCredits(md.credits, movieID: id, seriesID: nil, db: db)
+                if let info = md.collection {
+                    try Self.addToAutomaticCollection(info, movieID: id, db: db)
+                }
+                try SearchIndex.update(movieID: id, in: db)
             }
-            try SearchIndex.update(movieID: id, in: db)
         }
     }
 
-    func write(_ md: SeriesMetadata, toSeries id: Int64, replaceIDs: Bool) async throws {
+    @discardableResult
+    func write(_ md: SeriesMetadata, toSeries id: Int64, replaceIDs: Bool, hadProviderErrors: Bool = false) async throws -> Bool {
         let posterPath = await cache(md.posterURL)
         let backdropPath = await cache(md.backdropURL)
-        try await database.writer.write { db in
+        let hasOnlineSource = md.sources.contains { $0 != "filename" && $0 != "nfo" }
+        let hasAuthoritativeSource = md.sources.contains { $0 != "filename" }
+        let failedFallbackOnly = !replaceIDs && hadProviderErrors && !hasAuthoritativeSource
+        let failedOnlineWithLocalOnly = !replaceIDs && hadProviderErrors && !hasOnlineSource
+        return try await database.writer.write { db in
             guard var series = try Series.fetchOne(db, key: id) else { throw MetadataError.itemNotFound }
             let now = Date()
-            if let title = md.title, title != series.title {
-                series.title = title
-                if md.sources.contains("nfo") || md.sortTitle != nil || replaceIDs || series.nfoDetails == nil {
-                    series.sortTitle = TitleNormalizer.sortTitle(title)
-                }
-            }
-            series.sortTitle = md.sortTitle ?? series.sortTitle
-            if let details = md.nfoDetails { series.nfoDetails = details }
-            if md.lockData == true { series.isLocked = true }
-            series.originalTitle = md.originalTitle ?? (replaceIDs ? nil : series.originalTitle)
-            if let year = md.year { series.year = year }
-            series.firstAirDate = md.firstAirDate ?? series.firstAirDate
-            series.overview = md.overview ?? series.overview
-            series.rating = md.rating ?? series.rating
-            series.status = md.status ?? series.status
-            if let url = md.posterURL { series.posterURL = url.absoluteString; series.posterPath = posterPath }
-            if let url = md.backdropURL { series.backdropURL = url.absoluteString; series.backdropPath = backdropPath }
-            if replaceIDs {
-                series.tmdbID = md.tmdbID
-                series.tvmazeID = md.tvmazeID
-                series.imdbID = md.imdbID
-                series.isLocked = true
-            } else {
-                series.tmdbID = series.tmdbID ?? md.tmdbID
-                series.tvmazeID = series.tvmazeID ?? md.tvmazeID
-                series.imdbID = series.imdbID ?? md.imdbID
-            }
-            if !md.sources.isEmpty {
-                series.metadataSource = md.sources.joined(separator: ",")
-            } else if series.metadataSource?.isEmpty != false {
-                series.metadataSource = "filename"
-            }
-            series.metadataUpdatedAt = now
-            series.updatedAt = now
-
             var targetID = id
-            if let target = try Self.duplicateSeries(of: series, db: db) {
-                try Self.mergeSeries(id, into: target.id!, db: db)
-                targetID = target.id!
-            } else {
-                try series.update(db)
-                try Self.writeGenres(md.genres, movieID: nil, seriesID: id, db: db)
-                try Self.writeCredits(md.credits, movieID: nil, seriesID: id, db: db)
-            }
-
-            for seasonMD in md.seasons {
-                if var season = try Season.filter(Column("seriesID") == targetID && Column("seasonNumber") == seasonMD.seasonNumber)
-                    .fetchOne(db) {
-                    season.title = seasonMD.title ?? season.title
-                    season.overview = seasonMD.overview ?? season.overview
-                    season.posterURL = seasonMD.posterURL?.absoluteString ?? season.posterURL
-                    season.airDate = seasonMD.airDate ?? season.airDate
-                    try season.update(db)
+            let preserveLockedSeries = series.isLocked && !replaceIDs
+            if !failedFallbackOnly {
+                if !preserveLockedSeries {
+                    if let title = md.title, title != series.title {
+                        series.title = title
+                        if md.sources.contains("nfo") || md.sortTitle != nil || replaceIDs || series.nfoDetails == nil {
+                            series.sortTitle = TitleNormalizer.sortTitle(title)
+                        }
+                    }
+                    series.sortTitle = md.sortTitle ?? series.sortTitle
+                    if let details = md.nfoDetails { series.nfoDetails = details }
+                    if md.lockData == true { series.isLocked = true }
+                    series.originalTitle = md.originalTitle ?? (replaceIDs ? nil : series.originalTitle)
+                    if let year = md.year { series.year = year }
+                    series.firstAirDate = md.firstAirDate ?? series.firstAirDate
+                    series.overview = md.overview ?? series.overview
+                    series.rating = md.rating ?? series.rating
+                    series.status = md.status ?? series.status
+                    if let url = md.posterURL { series.posterURL = url.absoluteString; series.posterPath = posterPath }
+                    if let url = md.backdropURL { series.backdropURL = url.absoluteString; series.backdropPath = backdropPath }
+                    if replaceIDs {
+                        series.tmdbID = md.tmdbID
+                        series.tvmazeID = md.tvmazeID
+                        series.imdbID = md.imdbID
+                        series.isLocked = true
+                    } else {
+                        series.tmdbID = series.tmdbID ?? md.tmdbID
+                        series.tvmazeID = series.tvmazeID ?? md.tvmazeID
+                        series.imdbID = series.imdbID ?? md.imdbID
+                    }
+                    let existingAuthoritative = series.metadataSource.map { !$0.isEmpty && $0 != "filename" } ?? false
+                    let existingHasOnline = series.metadataSource.map { src in
+                        src.split(separator: ",").contains { $0 != "filename" && $0 != "nfo" && !$0.isEmpty }
+                    } ?? false
+                    if replaceIDs || hasOnlineSource || (!existingHasOnline && (hasAuthoritativeSource || !existingAuthoritative)) {
+                        if !md.sources.isEmpty {
+                            series.metadataSource = md.sources.joined(separator: ",")
+                        } else if series.metadataSource?.isEmpty != false {
+                            series.metadataSource = "filename"
+                        }
+                    }
                 }
-                for epMD in seasonMD.episodes {
-                    guard var ep = try Episode.filter(Column("seriesID") == targetID
-                                                      && Column("seasonNumber") == epMD.seasonNumber
-                                                      && Column("episodeNumber") == epMD.episodeNumber).fetchOne(db)
-                    else { continue }
-                    ep.title = epMD.title ?? ep.title
-                    ep.overview = epMD.overview ?? ep.overview
-                    ep.airDate = epMD.airDate ?? ep.airDate
-                    ep.stillURL = epMD.stillURL?.absoluteString ?? ep.stillURL
-                    ep.runtime = epMD.runtime ?? ep.runtime
-                    ep.rating = epMD.rating ?? ep.rating
+                if !failedOnlineWithLocalOnly {
+                    series.metadataUpdatedAt = now
+                }
+                series.updatedAt = now
+
+                if !preserveLockedSeries, let target = try Self.duplicateSeries(of: series, db: db) {
+                    try Self.mergeSeries(id, into: target.id!, db: db)
+                    targetID = target.id!
+                } else {
+                    try series.update(db)
+                    if !preserveLockedSeries {
+                        try Self.writeGenres(md.genres, movieID: nil, seriesID: id, db: db)
+                        try Self.writeCredits(md.credits, movieID: nil, seriesID: id, db: db)
+                    }
+                }
+
+                for seasonMD in md.seasons {
+                    if var season = try Season.filter(Column("seriesID") == targetID && Column("seasonNumber") == seasonMD.seasonNumber)
+                        .fetchOne(db) {
+                        season.title = seasonMD.title ?? season.title
+                        season.overview = seasonMD.overview ?? season.overview
+                        season.posterURL = seasonMD.posterURL?.absoluteString ?? season.posterURL
+                        season.airDate = seasonMD.airDate ?? season.airDate
+                        try season.update(db)
+                    }
+                    for epMD in seasonMD.episodes {
+                        guard var ep = try Episode.filter(Column("seriesID") == targetID
+                                                          && Column("seasonNumber") == epMD.seasonNumber
+                                                          && Column("episodeNumber") == epMD.episodeNumber).fetchOne(db)
+                        else { continue }
+                        ep.title = epMD.title ?? ep.title
+                        ep.overview = epMD.overview ?? ep.overview
+                        ep.airDate = epMD.airDate ?? ep.airDate
+                        if let still = epMD.stillURL?.absoluteString {
+                            ep.stillURL = still
+                        } else if let existing = ep.stillURL, let url = URL(string: existing), url.isFileURL,
+                                  !FileManager.default.fileExists(atPath: url.path) {
+                            ep.stillURL = nil
+                        }
+                        ep.runtime = epMD.runtime ?? ep.runtime
+                        ep.rating = epMD.rating ?? ep.rating
+                        ep.updatedAt = now
+                        try ep.update(db)
+                    }
+                }
+            }
+            // Sweep every episode of this series (including specials/seasons omitted by the provider,
+            // and even when offline) so dead local file:// still paths never persist.
+            var sweptDeadLinks = false
+            for var ep in try Episode.filter(Column("seriesID") == targetID).fetchAll(db) {
+                if let existing = ep.stillURL, let url = URL(string: existing), url.isFileURL,
+                   !FileManager.default.fileExists(atPath: url.path) {
+                    ep.stillURL = nil
                     ep.updatedAt = now
                     try ep.update(db)
+                    sweptDeadLinks = true
                 }
             }
-            try SearchIndex.update(seriesID: targetID, in: db)
+            if !failedFallbackOnly {
+                try SearchIndex.update(seriesID: targetID, in: db)
+            }
+            return sweptDeadLinks
         }
     }
 
@@ -432,7 +568,7 @@ public actor MetadataManager {
         for episode in try Episode.filter(Column("seriesID") == source).fetchAll(db) {
             let season = try LibraryLinker.findOrCreateSeason(seriesID: target, number: episode.seasonNumber, in: db)
             let dest = try LibraryLinker.findOrCreateEpisode(seriesID: target, season: season,
-                                                             number: episode.episodeNumber, title: episode.title, in: db)
+                                                             number: episode.episodeNumber, title: episode.title, in: db).episode
             try db.execute(sql: "UPDATE file_link SET episodeID = ?, isPrimary = 0 WHERE episodeID = ?",
                            arguments: [dest.id, episode.id])
             try db.execute(sql: "UPDATE OR IGNORE playback_state SET episodeID = ? WHERE episodeID = ?",

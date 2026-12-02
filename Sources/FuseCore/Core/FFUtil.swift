@@ -39,6 +39,11 @@ public final class Packet: @unchecked Sendable {
         av_packet_move_ref(ptr, src)
     }
     deinit { var p: UnsafeMutablePointer<AVPacket>? = ptr; av_packet_free(&p) }
+    public func clone() -> Packet {
+        let p = Packet()
+        av_packet_ref(p.ptr, ptr)
+        return p
+    }
     public var streamIndex: Int { Int(ptr.pointee.stream_index) }
     public var size: Int { Int(ptr.pointee.size) }
     public var isKey: Bool { ptr.pointee.flags & AV_PKT_FLAG_KEY != 0 }

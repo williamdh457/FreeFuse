@@ -78,6 +78,9 @@ public actor FreeFuseBackend {
     var availabilityObservers: AvailabilityObservers?
     var nextProbe: [UUID: Date] = [:]
     var probeBackoff: [UUID: Double] = [:]
+    /// In-memory timestamp of the last completed scan (including zero-change fast-path scans that skip DB writes),
+    /// used by `lastScanDate(connectionID:)` for the 10-minute auto-scan cooldown without incurring SQLite writes.
+    var lastCompletedScanAt: [UUID: Date] = [:]
     /// SMB/NFS shares whose last real mount/read failed (deleted share / bad credentials) so passive TCP checks
     /// never flip them back to `.online` until an explicit re-check or mount succeeds.
     var shareMountRejected: Set<UUID> = []
@@ -99,6 +102,19 @@ public actor FreeFuseBackend {
 
     var flushingReports = false
     var artworkTasks: [String: Task<PreparedArtwork, Error>] = [:]
+    var artworkTaskWaiters: [String: Set<UUID>] = [:]
+    var episodeMetadataCooldownUntil: [Int64: Date] = [:]
+    var episodeMetadataTasks: [Int64: Task<Bool, Error>] = [:]
+    var episodeMetadataTaskWaiters: [Int64: Set<UUID>] = [:]
+    var detailProbeTasks: [Int64: Task<ProbeResult, Error>] = [:]
+    var detailProbeWaiters: [Int64: Set<UUID>] = [:]
+    var detailProbeExecutionCount = 0
+    var detailProbeOverride: (@Sendable (Int64) async throws -> ProbeResult)?
+    var artworkBuildOverride: (@Sendable (MediaItemRef) async throws -> PreparedArtwork)?
+    var frameExtractionInFlight: [String: Int] = [:]
+    var frameExtractionWaiters: [String: [(id: UUID, cont: CheckedContinuation<Void, any Error>)]] = [:]
+    var pendingFrameExtractionWaiters: Set<UUID> = []
+    var lastNetworkSatisfied: Bool?
     nonisolated let metadataSettingsBox: LockedValue<MetadataSettings>
     nonisolated let localizer: SourceLocalizer
     nonisolated let explicitTMDB: TMDBCredential?
@@ -190,15 +206,31 @@ public actor FreeFuseBackend {
 
     // MARK: Disk Protection
 
+    /// Local disks and NAS file shares (SMB/NFS/WebDAV/FTP/SFTP) participate in unified disk protection.
+    public nonisolated static func supportsDiskProtection(_ kind: MediaSources.SourceKind) -> Bool {
+        switch kind {
+        case .local, .smb, .nfs, .webdav, .ftp, .sftp:
+            return true
+        default:
+            return false
+        }
+    }
+
     public nonisolated func diskProfile(for config: SourceConfiguration) -> DiskProfile? {
-        guard config.kind == .local, let url = config.url else { return nil }
-        if FileManager.default.fileExists(atPath: url.path) {
+        if config.kind == .local {
+            guard let url = config.url else { return nil }
+            if FileManager.default.fileExists(atPath: url.path) {
+                return diskProfileDetector.detect(url: url)
+            }
+            if let raw = config.indexing?.detectedDiskProfileRaw, let cached = DiskProfile(rawValue: raw) {
+                return cached
+            }
             return diskProfileDetector.detect(url: url)
         }
-        if let raw = config.indexing?.detectedDiskProfileRaw, let cached = DiskProfile(rawValue: raw) {
-            return cached
+        if Self.supportsDiskProtection(config.kind) {
+            return .networkMount
         }
-        return diskProfileDetector.detect(url: url)
+        return nil
     }
 
     public func diskProfile(for connectionID: UUID) async -> DiskProfile? {
@@ -207,7 +239,7 @@ public actor FreeFuseBackend {
     }
 
     public nonisolated func isDiskProtected(_ config: SourceConfiguration) -> Bool {
-        guard config.kind == .local else { return false }
+        guard Self.supportsDiskProtection(config.kind) else { return false }
         if let explicit = config.indexing?.diskProtection { return explicit }
         return diskProfile(for: config)?.isProtectedByDefault ?? false
     }
@@ -245,8 +277,8 @@ public actor FreeFuseBackend {
     public func addSource(_ config: SourceConfiguration, password: String? = nil, token: String? = nil,
                           proxyPassword: String? = nil) async throws -> UUID {
         var normalized = config
-        if normalized.kind == .local, let profile = diskProfile(for: normalized) {
-            var indexing = normalized.indexing ?? SourceIndexingOptions(autoScan: true)
+        if Self.supportsDiskProtection(normalized.kind), let profile = diskProfile(for: normalized) {
+            var indexing = normalized.indexing ?? SourceIndexingOptions(autoScan: false)
             indexing.detectedDiskProfileRaw = profile.rawValue
             if profile.isProtectedByDefault, indexing.diskProtection == nil {
                 indexing.diskProtection = true
@@ -268,7 +300,7 @@ public actor FreeFuseBackend {
         if let task = scans[connectionID] { _ = try? await task.value }
         let ids = try await database.reader.read { try Int64.fetchAll($0, sql: "SELECT sourceID FROM backend_source WHERE connectionID = ?", arguments: [connectionID.uuidString]) }
         try await registry.remove(id: connectionID)
-        availabilityState[connectionID] = nil; nextProbe[connectionID] = nil; probeBackoff[connectionID] = nil; shareMountRejected.remove(connectionID)
+        availabilityState[connectionID] = nil; nextProbe[connectionID] = nil; probeBackoff[connectionID] = nil; lastCompletedScanAt[connectionID] = nil; shareMountRejected.remove(connectionID)
         for id in ids { try await store.removeSource(id: id) }
         try await database.writer.write { db in
             try db.execute(sql: "DELETE FROM server_binding WHERE connectionID = ?", arguments: [connectionID.uuidString])
@@ -312,6 +344,15 @@ public actor FreeFuseBackend {
         let enabled = config.includedInLibrary
         try await database.writer.write { db in
             try db.execute(sql: "UPDATE source SET isEnabled = ? WHERE id IN (SELECT sourceID FROM backend_source WHERE connectionID = ?)", arguments: [enabled, connectionID.uuidString])
+        }
+        // Immediately synchronize availability polling schedule when disk protection toggles.
+        if isDiskProtected(config) {
+            probeBackoff[connectionID] = nil
+            nextProbe[connectionID] = .distantFuture
+        } else if nextProbe[connectionID] == .distantFuture {
+            let isOnline = availabilityState[connectionID]?.isOnline ?? true
+            let interval: Double = config.kind == .local ? (isOnline ? 60 : 20) : (isOnline ? 120 : 30)
+            nextProbe[connectionID] = Date().addingTimeInterval(interval)
         }
     }
 
@@ -446,6 +487,7 @@ public actor FreeFuseBackend {
                 }
             }
             try await finishJob(jobID, state: "finished", message: nil)
+            lastCompletedScanAt[connectionID] = Date()
             return summary
         } catch {
             // Errors may contain server URLs; persist a category rather than credentials or raw response text.
@@ -493,8 +535,8 @@ public actor FreeFuseBackend {
                 withExtendedLifetime(lease) {}
             }
         }
+        await initializeAvailabilityOnStartup()
         startAvailabilityMonitor()
-        await refreshAvailability()
         notificationsEnabled = true
         await refreshServerNotifications()
         scheduler = Task { [weak self] in
@@ -513,15 +555,14 @@ public actor FreeFuseBackend {
     }
     /// 定时扫描。10 分钟内刚扫过的来源跳过：启动后的第一次调度常与用户刚做完的手动扫描重叠。
     /// 用户手动点“扫描”走的 `scan(connectionID:)` 不受影响，仍然立刻扫。
-    private func scanEnabledSources() async {
+    func scanEnabledSources() async {
         guard activePlayback == 0 else { return }
         let now = Date()
         for config in await registry.configurations {
             if Task.isCancelled { return }
+            guard config.indexing?.autoScan == true else { continue }
             if isDiskProtected(config) {
                 guard config.indexing?.backgroundScanOnProtectedDisk == true else { continue }
-            } else if config.indexing?.autoScan == false {
-                continue
             }
             guard config.includedInLibrary, !(availabilityState[config.id]?.isOffline ?? false) else { continue }
             if let last = await lastScanDate(connectionID: config.id), now.timeIntervalSince(last) < 600 { continue }
@@ -531,21 +572,39 @@ public actor FreeFuseBackend {
         try? await flushPendingRatings()
     }
 
-    /// 这个连接最后一次扫描完成的时间（媒体服务器的多个库取最新的一次）。
-    private func lastScanDate(connectionID: UUID) async -> Date? {
+    /// 这个连接最后一次扫描完成的时间（媒体服务器的多个库取最新的一次，含内存中记录的零变更扫描）。
+    func lastScanDate(connectionID: UUID) async -> Date? {
         let rows = (try? await database.reader.read { db in
             try Source.fetchAll(db, sql: "SELECT s.* FROM source s JOIN backend_source b ON b.sourceID = s.id WHERE b.connectionID = ?",
                                 arguments: [connectionID.uuidString])
         }) ?? []
-        return rows.compactMap(\.lastScannedAt).max()
+        let dbMax = rows.compactMap(\.lastScannedAt).max()
+        let mem = lastCompletedScanAt[connectionID]
+        switch (dbMax, mem) {
+        case (let a?, let b?): return max(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
     }
 
     public func resolve(fileID: Int64) async throws -> PlayableItem {
-        // ArtworkService (in ArtworkService.swift) falls back to `resolve(fileID:)` before invoking
-        // Demuxer (embedded cover) / PreviewGenerator (frame grabs). Block `.strm`, remote folded discs,
-        // and `skipRemoteProbe` sources while an artwork task for the owning item is active so UI
-        // on-demand artwork fallback never triggers anti-risk-control probes on remote video streams.
-        if await isArtworkProbeBlocked(fileID: fileID) {
+        try await resolvePlayableFile(fileID: fileID)
+    }
+
+    /// Internal artwork-only resolver: blocks `.strm`, remote folded discs, and `skipRemoteProbe`
+    /// sources without ever interfering with concurrent playback or external `resolve(fileID:)` calls.
+    func resolvePlayableForArtwork(fileID: Int64) async throws -> PlayableItem {
+        let info: (url: String, path: String, connectionID: String?)? = try? await database.reader.read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT f.url, f.path, b.connectionID
+                FROM media_file f
+                LEFT JOIN backend_source b ON b.sourceID = f.sourceID
+                WHERE f.id = ?
+                """, arguments: [fileID]) else { return nil }
+            return (url: row["url"], path: row["path"], connectionID: row["connectionID"])
+        }
+        if let info, await shouldSkipProbe(url: info.url, path: info.path, connectionID: info.connectionID) {
             throw BackendError.imageUnavailable
         }
         return try await resolvePlayableFile(fileID: fileID)
@@ -577,37 +636,6 @@ public actor FreeFuseBackend {
             playable = try await Self.resolveSTRMFallback(playable)
         }
         return playable
-    }
-
-    private func isArtworkProbeBlocked(fileID: Int64) async -> Bool {
-        guard !artworkTasks.isEmpty else { return false }
-        let info: (url: String, path: String, connectionID: String?, refs: [MediaItemRef])? = try? await database.reader.read { db in
-            guard let fileRow = try Row.fetchOne(db, sql: """
-                SELECT f.url, f.path, b.connectionID
-                FROM media_file f
-                LEFT JOIN backend_source b ON b.sourceID = f.sourceID
-                WHERE f.id = ?
-                """, arguments: [fileID]) else { return nil }
-            let linkRows = try Row.fetchAll(db, sql: """
-                SELECT l.movieID, l.episodeID, e.seriesID
-                FROM file_link l
-                LEFT JOIN episode e ON e.id = l.episodeID
-                WHERE l.mediaFileID = ?
-                """, arguments: [fileID])
-            var refs: [MediaItemRef] = []
-            for row in linkRows {
-                if let m: Int64 = row["movieID"] { refs.append(.movie(m)) }
-                if let ep: Int64 = row["episodeID"] { refs.append(.episode(ep)) }
-                if let s: Int64 = row["seriesID"] { refs.append(.series(s)) }
-            }
-            return (url: fileRow["url"], path: fileRow["path"], connectionID: fileRow["connectionID"], refs: refs)
-        }
-        guard let info else { return false }
-        let hasActiveArtwork = info.refs.contains { ref in
-            artworkTasks["\(ref)-false"] != nil || artworkTasks["\(ref)-true"] != nil
-        }
-        guard hasActiveArtwork else { return false }
-        return await shouldSkipProbe(url: info.url, path: info.path, connectionID: info.connectionID)
     }
 
     private func shouldSkipProbe(url: String, path: String, connectionID: String?) async -> Bool {
@@ -708,25 +736,81 @@ public actor FreeFuseBackend {
         )
     }
 
-    @discardableResult
-    public func prepareDetails(fileID: Int64) async throws -> ProbeResult {
-        let connID = try? await connectionID(forFileID: fileID)
-        let throttled: Bool
-        if let connID, let cfg = await registry.configuration(id: connID) {
-            throttled = isDiskProtected(cfg) && (diskProfile(for: cfg)?.requiresIOThrottling ?? true)
+    private func releaseDetailProbeWaiter(fileID: Int64, task: Task<ProbeResult, Error>, waiterID: UUID) {
+        guard detailProbeTasks[fileID] == task else { return }
+        guard var waiters = detailProbeWaiters[fileID], waiters.remove(waiterID) != nil else { return }
+        if waiters.isEmpty {
+            detailProbeWaiters[fileID] = nil
+            detailProbeTasks[fileID] = nil
+            task.cancel()
         } else {
-            throttled = false
+            detailProbeWaiters[fileID] = waiters
         }
-        let result = try await FuseCoreProber(lowImpact: throttled).probe(resolvePlayableFile(fileID: fileID))
-        try await persistProbeResult(result, fileID: fileID)
-        return result
     }
 
-    /// Lazily probes and persists technical details only when `probeState` is not `"ready"` and probing is allowed.
+    private func finishDetailProbeTask(fileID: Int64, task: Task<ProbeResult, Error>) {
+        if detailProbeTasks[fileID] == task {
+            detailProbeTasks[fileID] = nil
+            detailProbeWaiters[fileID] = nil
+        }
+    }
+
+    @discardableResult
+    public func prepareDetails(fileID: Int64) async throws -> ProbeResult {
+        try Task.checkCancellation()
+        let task: Task<ProbeResult, Error>
+        if let existing = detailProbeTasks[fileID], !existing.isCancelled {
+            task = existing
+        } else {
+            let override = detailProbeOverride
+            let created = Task<ProbeResult, Error> {
+                self.detailProbeExecutionCount += 1
+                let result: ProbeResult
+                if let override {
+                    result = try await override(fileID)
+                } else {
+                    let connID = try? await self.connectionID(forFileID: fileID)
+                    let throttled: Bool
+                    if let connID, let cfg = await self.registry.configuration(id: connID) {
+                        throttled = self.isDiskProtected(cfg) && (self.diskProfile(for: cfg)?.requiresIOThrottling ?? true)
+                    } else {
+                        throttled = false
+                    }
+                    let playable = try await self.resolvePlayableFile(fileID: fileID)
+                    try Task.checkCancellation()
+                    result = try await FuseCoreProber(lowImpact: throttled).probe(playable)
+                }
+                try await self.persistProbeResult(result, fileID: fileID)
+                return result
+            }
+            detailProbeTasks[fileID] = created
+            task = created
+            Task { [weak self] in
+                _ = try? await created.value
+                await self?.finishDetailProbeTask(fileID: fileID, task: created)
+            }
+        }
+        let waiterID = UUID()
+        detailProbeWaiters[fileID, default: []].insert(waiterID)
+        return try await withTaskCancellationHandler {
+            defer { releaseDetailProbeWaiter(fileID: fileID, task: task, waiterID: waiterID) }
+            return try await task.value
+        } onCancel: {
+            Task { await self.releaseDetailProbeWaiter(fileID: fileID, task: task, waiterID: waiterID) }
+        }
+    }
+
+    /// Lazily probes and persists technical details only when `probeState` is not `"ready"`,
+    /// the owning source is online, and probing is allowed.
     @discardableResult
     public func ensureTechnicalDetails(fileID: Int64) async throws -> ProbeResult? {
-        guard let file = try await database.reader.read({ try MediaFile.fetchOne($0, key: fileID) }),
-              !file.isMissing else { throw BackendError.notFound }
+        let fetched: (file: MediaFile, isOnline: Bool)? = try await database.reader.read { db in
+            guard let file = try MediaFile.fetchOne(db, key: fileID) else { return nil }
+            let online = try Bool.fetchOne(db, sql: "SELECT isOnline FROM source WHERE id = ?", arguments: [file.sourceID]) ?? true
+            return (file, online)
+        }
+        guard let fetched, !fetched.file.isMissing else { throw BackendError.notFound }
+        let file = fetched.file
         if file.probeState == "ready" {
             return ProbeResult(
                 duration: file.duration, width: file.width, height: file.height,
@@ -735,6 +819,9 @@ public actor FreeFuseBackend {
             )
         }
         let connID = try? await connectionID(forFileID: fileID)
+        if !fetched.isOnline || (connID.flatMap { availabilityState[$0]?.isOffline } == true) {
+            return nil
+        }
         if await shouldSkipProbe(url: file.url, path: file.path, connectionID: connID?.uuidString) {
             return nil
         }
@@ -932,19 +1019,17 @@ public actor FreeFuseBackend {
         }
     }
 
-    private func primaryFileID(for item: MediaItemRef) async throws -> Int64? {
-        try await store.versions(of: item).first?.file.id
-    }
     /// Chooses the copy to play. A chosen version on an offline source is re-checked once (the disk may be back)
     /// and otherwise reported as `sourceOffline` — never silently swapped for another source.
     public func playableVersion(of item: MediaItemRef, fileID: Int64? = nil, prefer: Set<Int64>? = nil) async throws -> MediaVersion {
-        var versions = try await store.versions(of: item, prefer: prefer)
+        let priority = await orderedSourceIDs()
+        var versions = try await store.versions(of: item, prefer: prefer, sourcePriority: priority)
         let present = versions.filter { !$0.file.isMissing && $0.isSourceEnabled }
         if let fileID {
             guard var chosen = present.first(where: { $0.file.id == fileID }) else { throw BackendError.notFound }
             if !chosen.isOnline {
                 await reportFailure(fileID: fileID)
-                versions = try await store.versions(of: item, prefer: prefer)
+                versions = try await store.versions(of: item, prefer: prefer, sourcePriority: priority)
                 guard let again = versions.first(where: { $0.file.id == fileID }), again.isPlayable else {
                     throw BackendError.sourceOffline(chosen.sourceName)
                 }
@@ -958,7 +1043,7 @@ public actor FreeFuseBackend {
         var connections = Set<UUID>()
         for fileID in present.compactMap(\.file.id) { if let c = try? await connectionID(forFileID: fileID) { connections.insert(c) } }
         for connection in connections { await refreshAvailability(connectionID: connection) }
-        versions = try await store.versions(of: item, prefer: prefer)
+        versions = try await store.versions(of: item, prefer: prefer, sourcePriority: priority)
         if let best = versions.first(where: \.isPlayable) { return best }
         throw BackendError.sourceOffline(first.sourceName)
     }

@@ -39,13 +39,56 @@ public struct OpenOptions: Sendable {
     public init() {}
 }
 
+/// Immutable thread-safe copy of a subtitle stream's codec parameters, safe to consume off the demux thread.
+final class SubtitleStreamSnapshot: @unchecked Sendable {
+    let timeBase: AVRational
+    let startTime: Double
+    let codecpar: UnsafeMutablePointer<AVCodecParameters>
+
+    init(timeBase: AVRational, startTime: Double, source: UnsafeMutablePointer<AVCodecParameters>) throws {
+        self.timeBase = timeBase
+        self.startTime = startTime
+        guard let copy = avcodec_parameters_alloc() else {
+            throw FFError(code: ff_averror(ENOMEM), context: "subtitle parameters alloc")
+        }
+        let r = avcodec_parameters_copy(copy, source)
+        if r < 0 {
+            var p: UnsafeMutablePointer<AVCodecParameters>? = copy
+            avcodec_parameters_free(&p)
+            throw FFError(code: r, context: "subtitle parameters copy")
+        }
+        self.codecpar = copy
+    }
+
+    deinit {
+        var p: UnsafeMutablePointer<AVCodecParameters>? = codecpar
+        avcodec_parameters_free(&p)
+    }
+}
+
 /// libavformat-based demuxer. Runs a read thread that routes packets into per-stream queues.
 public final class Demuxer: @unchecked Sendable {
     public let url: String
     public private(set) var ctx: UnsafeMutablePointer<AVFormatContext>?
-    public private(set) var info: MediaInfo!
+    private let infoLock = NSLock()
+    private var _info: MediaInfo!
+    public var info: MediaInfo! {
+        get { infoLock.lock(); defer { infoLock.unlock() }; return _info }
+        set { infoLock.lock(); _info = newValue; infoLock.unlock() }
+    }
     private let cancellationToken: CancellationToken?
     private var queues: [Int: PacketQueue] = [:]
+    private var subtitleQueues: [Int: [PacketQueue]] = [:]
+    private var subtitleHistory: [Int: [(time: Double, endTime: Double, packet: Packet)]] = [:]
+    private var subtitleHistoryBytes = 0
+    private let maxSubtitleHistoryWindow: Double = 25.0
+    private let maxSubtitleHistoryBytes = 4 * 1024 * 1024
+    private let fontCacheLock = NSLock()
+    private var attachmentFonts: [(name: String, data: Data)] = []
+    private var attachmentFontsVersion: UInt64 = 0
+    private var storedSubtitleFonts: [(name: String, data: Data)]?
+    private var subtitleStreamSnapshots: [Int: SubtitleStreamSnapshot] = [:]
+    private var streamTimeBases: [Int: AVRational] = [:]
     private var thread: Thread?
     private let lock = NSCondition()
     private var stopFlag = false
@@ -54,8 +97,8 @@ public final class Demuxer: @unchecked Sendable {
     private var probeDeadline: TimeInterval = 0
     private var probeTimedOut = false
     private var probeFinished = false
-    public var maxBufferSeconds: Double = 12
-    public var maxBufferBytes = 192 * 1024 * 1024
+    public var maxBufferSeconds: Double = 60
+    public var maxBufferBytes = 512 * 1024 * 1024
     private var storedEOF = false
     public var reachedEOF: Bool { lock.lock(); defer { lock.unlock() }; return storedEOF }
     private let errorLock = NSLock()
@@ -228,6 +271,12 @@ public final class Demuxer: @unchecked Sendable {
                 fmt!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
             }
         }
+        // Keep remote demux packet queues compact (Infuse-style) so bulk read-ahead stays in
+        // CachingInput's seek-reusable RAM/disk cache instead of draining into discard-on-seek AVPackets.
+        if input != nil || nestedInput != nil {
+            maxBufferSeconds = 12
+            maxBufferBytes = 96 * 1024 * 1024
+        }
         let ifmt = options.formatHint.flatMap { av_find_input_format($0) }
         var probeWatchdog: DispatchWorkItem?
         if let di = directInput, options.interactiveProbeTimeout > 0 {
@@ -298,10 +347,60 @@ public final class Demuxer: @unchecked Sendable {
             try check(findResult, "find_stream_info")
         }
         ctx = fmt
-        info = Demuxer.buildInfo(fmt!, url: url)
-        if let blurayTimeline { info.duration = blurayTimeline.duration }
-        if info.chapters.isEmpty, let discChapters { info.chapters = discChapters }
+        var built = Demuxer.buildInfo(fmt!, url: url)
+        if let blurayTimeline { built.duration = blurayTimeline.duration }
+        if built.chapters.isEmpty, let discChapters { built.chapters = discChapters }
+        info = built
+        captureStreamMetadata(from: fmt!, mediaInfo: built)
         committed = true
+    }
+
+    /// Snapshots stream time bases, subtitle codec parameters and container font attachments
+    /// strictly on the thread that owns `AVFormatContext` (init or demux readLoop between reads).
+    private func captureStreamMetadata(from fmt: UnsafeMutablePointer<AVFormatContext>, mediaInfo: MediaInfo) {
+        let fs = fmt.pointee.start_time
+        let start = fs == AV_NOPTS ? 0 : Double(fs) / Double(AV_TIME_BASE)
+        var newTimeBases: [Int: AVRational] = [:]
+        var newSnapshots: [Int: SubtitleStreamSnapshot] = [:]
+        var newAttachmentFonts: [(name: String, data: Data)] = []
+        let count = Int(fmt.pointee.nb_streams)
+        for i in 0..<count {
+            guard let st = fmt.pointee.streams[i] else { continue }
+            newTimeBases[i] = st.pointee.time_base
+            if let par = st.pointee.codecpar, par.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE {
+                if let snap = try? SubtitleStreamSnapshot(timeBase: st.pointee.time_base, startTime: start, source: par) {
+                    newSnapshots[i] = snap
+                }
+            }
+        }
+        for s in mediaInfo.attachments where s.index >= 0 && s.index < count {
+            guard let par = fmt.pointee.streams[s.index]?.pointee.codecpar?.pointee,
+                  par.extradata_size > 0, let ext = par.extradata else { continue }
+            let mime = s.mimeType ?? "", name = s.filename ?? "font"
+            let lower = name.lowercased()
+            guard mime.contains("font") || mime.contains("truetype") || mime.contains("opentype")
+                    || lower.hasSuffix(".ttf") || lower.hasSuffix(".otf") || lower.hasSuffix(".ttc") else { continue }
+            newAttachmentFonts.append((name: name, data: Data(bytes: ext, count: Int(par.extradata_size))))
+        }
+        lock.lock()
+        for (k, v) in newTimeBases { streamTimeBases[k] = v }
+        for (k, v) in newSnapshots where subtitleStreamSnapshots[k] == nil { subtitleStreamSnapshots[k] = v }
+        lock.unlock()
+        fontCacheLock.lock()
+        if attachmentFonts.count != newAttachmentFonts.count {
+            attachmentFonts = newAttachmentFonts
+            attachmentFontsVersion &+= 1
+            storedSubtitleFonts = nil
+        }
+        fontCacheLock.unlock()
+    }
+
+    func subtitleStreamSnapshot(for index: Int) throws -> SubtitleStreamSnapshot {
+        lock.lock(); defer { lock.unlock() }
+        guard let snap = subtitleStreamSnapshots[index] else {
+            throw FFError(code: -1, context: "subtitle stream \(index) unavailable")
+        }
+        return snap
     }
 
     deinit {
@@ -322,9 +421,136 @@ public final class Demuxer: @unchecked Sendable {
         return q
     }
 
-    public func removeQueue(for index: Int) {
-        lock.lock(); queues[index]?.abort(); queues[index] = nil
+    /// Attaches a dedicated subscriber queue for an embedded subtitle stream and replays any cached packets
+    /// in the recent history window so switching or swapping embedded subtitles does not require seeking
+    /// and never shares a `PacketQueue` lifecycle between two active tracks.
+    public func attachSubtitleQueue(for index: Int) -> PacketQueue {
+        lock.lock(); defer { lock.unlock() }
+        let tb = streamTimeBases[index] ?? AVRational(num: 1, den: 1000)
+        let q = PacketQueue(timeBase: tb)
+        if stopFlag {
+            q.abort()
+            return q
+        }
+        if let history = subtitleHistory[index], !history.isEmpty {
+            for entry in history {
+                q.put(entry.packet.clone())
+            }
+        }
+        if storedEOF { q.putEOF() }
+        subtitleQueues[index, default: []].append(q)
+        return q
+    }
+
+    /// Detaches and aborts a single subtitle subscriber queue by identity without disturbing other subscribers.
+    public func detachSubtitleQueue(_ queue: PacketQueue, for index: Int) {
+        lock.lock()
+        if var list = subtitleQueues[index] {
+            list.removeAll { $0 === queue }
+            if list.isEmpty { subtitleQueues.removeValue(forKey: index) }
+            else { subtitleQueues[index] = list }
+        }
         lock.unlock()
+        queue.abort()
+    }
+
+    /// Returns cached container font attachments + sidecar `Fonts/` files, loaded once per demuxer
+    /// without touching `AVFormatContext` off the demux thread.
+    func cachedSubtitleFonts() -> [(name: String, data: Data)] {
+        fontCacheLock.lock()
+        if let cached = storedSubtitleFonts {
+            fontCacheLock.unlock()
+            return cached
+        }
+        let embedded = attachmentFonts
+        let version = attachmentFontsVersion
+        fontCacheLock.unlock()
+
+        var sidecarFonts: [(name: String, data: Data)] = []
+        for url in SubtitleTrack.sidecarFonts(near: [url]) {
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+            sidecarFonts.append((name: url.lastPathComponent, data: data))
+        }
+
+        fontCacheLock.lock()
+        if attachmentFontsVersion == version {
+            let fonts = embedded + sidecarFonts
+            if storedSubtitleFonts == nil { storedSubtitleFonts = fonts }
+            let result = storedSubtitleFonts ?? fonts
+            fontCacheLock.unlock()
+            return result
+        }
+        let freshEmbedded = attachmentFonts
+        let merged = freshEmbedded + sidecarFonts
+        if storedSubtitleFonts == nil { storedSubtitleFonts = merged }
+        let result = storedSubtitleFonts ?? merged
+        fontCacheLock.unlock()
+        return result
+    }
+
+    /// Number of currently cached packets for a given embedded subtitle stream (for diagnostics & tests).
+    public func cachedSubtitlePacketCount(for index: Int) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return subtitleHistory[index]?.count ?? 0
+    }
+
+    /// Called exclusively on the demux `readLoop` thread so direct `ctx` inspection is safe and never lags behind dynamic PMT discovery.
+    private func isEmbeddedSubtitleStreamOnReadLoop(_ index: Int) -> Bool {
+        guard let ctx, index >= 0, index < Int(ctx.pointee.nb_streams) else { return false }
+        return ctx.pointee.streams[index]?.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_SUBTITLE
+    }
+
+    private func subtitlePacketTimestamp(_ packet: Packet, streamIndex: Int) -> Double {
+        let p = packet.ptr.pointee
+        let raw = p.pts != AV_NOPTS ? p.pts : p.dts
+        guard raw != AV_NOPTS, let ctx else { return max(0, lastReadTime) }
+        let start = ctx.pointee.start_time == AV_NOPTS ? 0 : Double(ctx.pointee.start_time) / Double(AV_TIME_BASE)
+        return Double(raw) * av_q2d(stream(streamIndex).pointee.time_base) - start
+    }
+
+    private func recordSubtitleHistoryLocked(index: Int, packet: Packet) {
+        let t = subtitlePacketTimestamp(packet, streamIndex: index)
+        let rawDur = packet.ptr.pointee.duration
+        let dur: Double
+        if rawDur > 0, let ctx, index >= 0, index < Int(ctx.pointee.nb_streams) {
+            dur = max(0, Double(rawDur) * av_q2d(stream(index).pointee.time_base))
+        } else {
+            dur = 0
+        }
+        let endTime = t + dur
+        var list = subtitleHistory[index] ?? []
+        list.append((time: t, endTime: endTime, packet: packet))
+        subtitleHistoryBytes += packet.size
+        let cutoff = max(t, lastReadTime) - maxSubtitleHistoryWindow
+        while list.count > 1, let first = list.first, first.endTime < cutoff {
+            subtitleHistoryBytes -= first.packet.size
+            list.removeFirst()
+        }
+        subtitleHistory[index] = list
+        while subtitleHistoryBytes > maxSubtitleHistoryBytes {
+            var oldestStream: Int?
+            var oldestEndTime = Double.greatestFiniteMagnitude
+            for (sid, entries) in subtitleHistory where !entries.isEmpty {
+                if entries[0].endTime < oldestEndTime {
+                    oldestEndTime = entries[0].endTime
+                    oldestStream = sid
+                }
+            }
+            guard let sid = oldestStream, var entries = subtitleHistory[sid], !entries.isEmpty else { break }
+            let removed = entries.removeFirst()
+            subtitleHistoryBytes -= removed.packet.size
+            if entries.isEmpty { subtitleHistory.removeValue(forKey: sid) }
+            else { subtitleHistory[sid] = entries }
+        }
+    }
+
+    public func removeQueue(for index: Int) {
+        lock.lock()
+        let removedPrimary = queues.removeValue(forKey: index)
+        let removedSubs = subtitleQueues.removeValue(forKey: index) ?? []
+        lock.unlock()
+        removedPrimary?.abort()
+        removedSubs.forEach { $0.abort() }
     }
 
     public func start() {
@@ -343,7 +569,10 @@ public final class Demuxer: @unchecked Sendable {
             directInput?.close()
             nestedInput?.cancel()
         }
-        lock.lock(); let activeQueues = Array(queues.values); lock.unlock()
+        lock.lock()
+        let activeQueues = Array(queues.values) + subtitleQueues.values.flatMap { $0 }
+        subtitleQueues.removeAll()
+        lock.unlock()
         activeQueues.forEach { $0.abort() }
         while let t = thread, t.isExecuting { usleep(1000) }
         thread = nil
@@ -355,12 +584,40 @@ public final class Demuxer: @unchecked Sendable {
 
     public var bufferedSeconds: Double {
         lock.lock(); defer { lock.unlock() }
-        return queues.values.map(\.bufferedSeconds).max() ?? 0
+        return avBufferedSecondsLocked(useMin: false)
+    }
+
+    /// Minimum buffered duration across active audio/video packet queues (or max if EOF reached),
+    /// using PTS/DTS span fallback so tracks with `AVPacket.duration == 0` never falsely read as 0s.
+    public var minAVBufferedSeconds: Double {
+        lock.lock(); defer { lock.unlock() }
+        return avBufferedSecondsLocked(useMin: true)
+    }
+
+    private func avBufferedSecondsLocked(useMin: Bool) -> Double {
+        let streams = info?.streams ?? []
+        let avQueues = queues.compactMap { (idx, q) -> PacketQueue? in
+            guard streams.indices.contains(idx) else { return nil }
+            let t = streams[idx].type
+            return (t == .video || t == .audio) ? q : nil
+        }
+        guard !avQueues.isEmpty else { return queues.values.map(\.estimatedBufferedSeconds).max() ?? 0 }
+        let durations = avQueues.map { (count: $0.count, seconds: $0.estimatedBufferedSeconds) }
+        if storedEOF || !useMin {
+            return durations.map(\.seconds).max() ?? 0
+        }
+        // Only let a queue pull the minimum down to 0 if it is genuinely empty; non-empty queues
+        // whose single/untagged packets lack duration/span shouldn't trap playback in buffering forever.
+        let measurable = durations.compactMap { entry -> Double? in
+            if entry.count == 0 { return 0 }
+            return entry.seconds > 0 ? entry.seconds : nil
+        }
+        return measurable.min() ?? (durations.map(\.seconds).max() ?? 0)
     }
 
     private func isFull() -> Bool {
-        let qs = queues.values
-        let bytes = qs.reduce(0) { $0 + $1.bytes }
+        let bytes = queues.values.reduce(0) { $0 + $1.bytes }
+            + subtitleQueues.values.reduce(0) { acc, list in acc + list.reduce(0) { $0 + $1.bytes } }
         if bytes > maxBufferBytes { return true }
         // full when every audio/video queue has enough buffered (subtitle queues are sparse)
         let streams = info.streams
@@ -369,7 +626,7 @@ public final class Demuxer: @unchecked Sendable {
             let t = streams[$0.key].type
             return t == .video || t == .audio
         }.map(\.value)
-        return !av.isEmpty && av.allSatisfy { $0.bufferedSeconds >= maxBufferSeconds || $0.count > 2000 }
+        return !av.isEmpty && av.allSatisfy { $0.bufferedSeconds >= maxBufferSeconds || $0.count > 120_000 }
     }
 
     private func readLoop() {
@@ -381,22 +638,53 @@ public final class Demuxer: @unchecked Sendable {
             if stopFlag { lock.unlock(); return }
             let seekReq = pendingSeek; pendingSeek = nil
             let qs = queues
+            let activeSubIndices = Set(subtitleQueues.keys)
             lock.unlock()
 
-            for i in 0..<Int(ctx!.pointee.nb_streams) { stream(i).pointee.discard = qs[i] == nil ? AVDISCARD_ALL : AVDISCARD_DEFAULT }
+            refreshInfoIfNeeded()
+            for i in 0..<Int(ctx!.pointee.nb_streams) {
+                let keep = qs[i] != nil || activeSubIndices.contains(i) || isEmbeddedSubtitleStreamOnReadLoop(i)
+                stream(i).pointee.discard = keep ? AVDISCARD_DEFAULT : AVDISCARD_ALL
+            }
 
             if let s = seekReq {
                 lastReadTime = -1; resyncStep = 0.5; lastPacketPosition = -1
-                let (pending, captionPreroll) = performSeek(to: s.target, queues: qs, packet: pkt)
-                qs.values.forEach { $0.flush() }
+                lock.lock()
+                subtitleHistory.removeAll(keepingCapacity: true)
+                subtitleHistoryBytes = 0
+                lock.unlock()
+                let (pending, captionPreroll) = performSeek(to: s.target, queues: qs, activeSubtitleIndices: activeSubIndices, packet: pkt)
+                refreshInfoIfNeeded()
+                lock.lock()
+                let currentQueues = queues
+                let currentSubQueues = subtitleQueues.values.flatMap { $0 }
+                lock.unlock()
+                currentQueues.values.forEach { $0.flush() }
+                currentSubQueues.forEach { $0.flush() }
                 if !captionPreroll.isEmpty {
                     let streams = info.streams
-                    if let videoIndex = qs.keys.first(where: { streams.indices.contains($0) && streams[$0].type == .video }),
-                       let videoSerial = qs[videoIndex]?.serial {
+                    if let videoIndex = currentQueues.keys.first(where: { streams.indices.contains($0) && streams[$0].type == .video }),
+                       let videoSerial = currentQueues[videoIndex]?.serial {
                         onSeekCaptionPreroll?(captionPreroll, videoSerial)
                     }
                 }
-                for (index, packet) in pending { qs[index]?.put(packet) }
+                for (index, packet) in pending {
+                    let isSub = isEmbeddedSubtitleStreamOnReadLoop(index)
+                    lock.lock()
+                    let liveQueue = queues[index]
+                    let liveSubQueues = subtitleQueues[index] ?? []
+                    let hasConsumers = liveQueue != nil || !liveSubQueues.isEmpty
+                    if isSub {
+                        recordSubtitleHistoryLocked(index: index, packet: hasConsumers ? packet.clone() : packet)
+                    }
+                    if let liveQueue {
+                        liveQueue.put(liveSubQueues.isEmpty ? packet : packet.clone())
+                    }
+                    for (subIdx, sq) in liveSubQueues.enumerated() {
+                        sq.put(subIdx == liveSubQueues.count - 1 ? packet : packet.clone())
+                    }
+                    lock.unlock()
+                }
                 onSeekCompleted?(s.target)
                 continue
             }
@@ -406,21 +694,41 @@ public final class Demuxer: @unchecked Sendable {
                 if let error = input?.lastError ?? directInput?.lastError { failure = error; return }
                 if resyncAfterCorruption() { continue }
                 if r == FFError.eof || avio_feof(ctx!.pointee.pb) != 0 {
-                    lock.lock(); storedEOF = true; lock.unlock()
-                    qs.values.forEach { $0.putEOF() }
+                    lock.lock()
+                    storedEOF = true
+                    let liveQueues = Array(queues.values) + subtitleQueues.values.flatMap { $0 }
+                    lock.unlock()
+                    liveQueues.forEach { $0.putEOF() }
                 } else if interruptFlag { return } else {
                     failure = input?.lastError ?? directInput?.lastError ?? FFError(code: r, context: "read input")
                     return
                 }
                 continue
             }
-            lock.lock(); bytesRead += Int64(pkt.pointee.size); lock.unlock()
+            refreshInfoIfNeeded()
             noteReadPosition(pkt)
-            if let q = qs[Int(pkt.pointee.stream_index)] {
-                q.put(Packet(moving: pkt))
+            let streamIdx = Int(pkt.pointee.stream_index)
+            let isSub = isEmbeddedSubtitleStreamOnReadLoop(streamIdx)
+            lock.lock()
+            bytesRead += Int64(pkt.pointee.size)
+            let liveQueue = queues[streamIdx]
+            let liveSubQueues = subtitleQueues[streamIdx] ?? []
+            if liveQueue != nil || !liveSubQueues.isEmpty || isSub {
+                let packet = Packet(moving: pkt)
+                let hasConsumers = liveQueue != nil || !liveSubQueues.isEmpty
+                if isSub {
+                    recordSubtitleHistoryLocked(index: streamIdx, packet: hasConsumers ? packet.clone() : packet)
+                }
+                if let liveQueue {
+                    liveQueue.put(liveSubQueues.isEmpty ? packet : packet.clone())
+                }
+                for (subIdx, sq) in liveSubQueues.enumerated() {
+                    sq.put(subIdx == liveSubQueues.count - 1 ? packet : packet.clone())
+                }
             } else {
                 av_packet_unref(pkt)
             }
+            lock.unlock()
         }
     }
 
@@ -475,14 +783,16 @@ public final class Demuxer: @unchecked Sendable {
     private func refreshInfoIfNeeded() {
         guard let ctx else { return }
         let currentCount = Int(ctx.pointee.nb_streams)
-        guard currentCount != info.streams.count else { return }
-        let existingChapters = info.chapters
+        let currentInfo = info!
+        guard currentCount != currentInfo.streams.count else { return }
+        let existingChapters = currentInfo.chapters
         var updated = Demuxer.buildInfo(ctx, url: url)
         if let blurayTimeline { updated.duration = blurayTimeline.duration }
         if updated.chapters.isEmpty && !existingChapters.isEmpty {
             updated.chapters = existingChapters
         }
         info = updated
+        captureStreamMetadata(from: ctx, mediaInfo: updated)
     }
 
     private func noteReadPosition(_ pkt: UnsafeMutablePointer<AVPacket>) {
@@ -532,7 +842,7 @@ public final class Demuxer: @unchecked Sendable {
     /// target, back off further (preroll grows ×3) until it is not, finally falling back to the start of the file.
     /// With a subtitle stream active, packets from up to 5 s earlier are scanned (not decoded) so a cue that began
     /// before the keyframe still shows. Returns packets already read so nothing is lost.
-    private func performSeek(to target: Double, queues qs: [Int: PacketQueue], packet pkt: UnsafeMutablePointer<AVPacket>) -> (pending: [(Int, Packet)], captionPreroll: [(time: Double, data: Data)]) {
+    private func performSeek(to target: Double, queues qs: [Int: PacketQueue], activeSubtitleIndices: Set<Int>, packet pkt: UnsafeMutablePointer<AVPacket>) -> (pending: [(Int, Packet)], captionPreroll: [(time: Double, data: Data)]) {
         let startTime = ctx!.pointee.start_time == AV_NOPTS ? 0 : ctx!.pointee.start_time
         let startSeconds = Double(startTime) / Double(AV_TIME_BASE)
         func seconds(_ value: Int64, _ index: Int) -> Double? {
@@ -549,7 +859,7 @@ public final class Demuxer: @unchecked Sendable {
         }
         let streams = info.streams
         let video = qs.keys.first { streams.indices.contains($0) && streams[$0].type == .video }
-        let subtitles = Set(qs.keys.filter { streams.indices.contains($0) && streams[$0].type == .subtitle })
+        let subtitles = Set(qs.keys.filter { streams.indices.contains($0) && streams[$0].type == .subtitle }).union(activeSubtitleIndices)
         guard let video else { seek(target - 0.05); return ([], []) }
 
         /// Reads until the first video packet (keyframe only when `requireKey`); earlier non-video packets are kept.
@@ -561,7 +871,9 @@ public final class Demuxer: @unchecked Sendable {
                 guard readTimelinePacket(pkt) >= 0 else { break }
                 reads += 1
                 let index = Int(pkt.pointee.stream_index)
-                guard qs[index] != nil else { av_packet_unref(pkt); continue }
+                guard qs[index] != nil || activeSubtitleIndices.contains(index) || isEmbeddedSubtitleStreamOnReadLoop(index) else {
+                    av_packet_unref(pkt); continue
+                }
                 if index == video {
                     if requireKey, pkt.pointee.flags & AV_PKT_FLAG_KEY == 0 { av_packet_unref(pkt); continue }  // undecodable lead-in
                     let pts = seconds(pkt.pointee.pts != AV_NOPTS ? pkt.pointee.pts : pkt.pointee.dts, index)
@@ -596,7 +908,11 @@ public final class Demuxer: @unchecked Sendable {
             if subtitles.isEmpty && !captionPrerollEnabled { return ([], []) }
             landed = readToVideo(requireKey: false)
         }
-        guard (!subtitles.isEmpty || captionPrerollEnabled), let keyPTS = landed.pts, let keyDTS = landed.dts, keyPTS > 0.05 else {
+        // On remote HTTP/cloud streams (CachingInput / NestedHTTPInput), seeking back 5 s and linearly
+        // scanning up to the keyframe can force downloading 100-250 MB of discarded 4K remux video on every
+        // seek when keyframes/MKV Cues are sparse. Match Infuse: start immediately from the landed keyframe.
+        let isRemoteStream = (input != nil || nestedInput != nil)
+        guard !isRemoteStream, (!subtitles.isEmpty || captionPrerollEnabled), let keyPTS = landed.pts, let keyDTS = landed.dts, keyPTS > 0.05 else {
             return (landed.pending, [])
         }
 
@@ -618,7 +934,8 @@ public final class Demuxer: @unchecked Sendable {
             guard readTimelinePacket(pkt) >= 0 else { break }
             reads += 1
             let index = Int(pkt.pointee.stream_index)
-            guard qs[index] != nil else { av_packet_unref(pkt); continue }
+            let isEmbeddedSub = isEmbeddedSubtitleStreamOnReadLoop(index)
+            guard qs[index] != nil || activeSubtitleIndices.contains(index) || isEmbeddedSub else { av_packet_unref(pkt); continue }
             if index == video {
                 let pts = pkt.pointee.pts != AV_NOPTS ? pkt.pointee.pts : pkt.pointee.dts
                 let reached = landedKeyPTS != AV_NOPTS ? (pts != AV_NOPTS && pts >= landedKeyPTS && (pkt.pointee.flags & AV_PKT_FLAG_KEY != 0 || pts == landedKeyPTS))
@@ -640,7 +957,7 @@ public final class Demuxer: @unchecked Sendable {
                 }
                 av_packet_unref(pkt); continue
             }
-            if subtitles.contains(index) {
+            if isEmbeddedSub {
                 let start = seconds(pkt.pointee.pts != AV_NOPTS ? pkt.pointee.pts : pkt.pointee.dts, index) ?? target
                 let length = pkt.pointee.duration > 0 ? Double(pkt.pointee.duration) * av_q2d(stream(index).pointee.time_base) : 10
                 if start + length >= target - 0.001 { out.append((index, Packet(moving: pkt))) } else { av_packet_unref(pkt) }

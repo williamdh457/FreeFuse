@@ -390,12 +390,41 @@ public actor SourceRegistry {
 
     public func move(fromOffsets: IndexSet, toOffset: Int) throws {
         try withFileLock {
-            let moving = fromOffsets.map { configurations[$0] }
-            var rest = configurations.enumerated().filter { !fromOffsets.contains($0.offset) }.map(\.element)
-            let insertAt = toOffset - fromOffsets.filter { $0 < toOffset }.count
+            let valid = IndexSet(fromOffsets.filter { configurations.indices.contains($0) })
+            guard !valid.isEmpty else { return }
+            let moving = valid.map { configurations[$0] }
+            var rest = configurations.enumerated().filter { !valid.contains($0.offset) }.map(\.element)
+            let clampedTo = max(0, min(toOffset, configurations.count))
+            let insertAt = clampedTo - valid.filter { $0 < clampedTo }.count
             rest.insert(contentsOf: moving, at: max(0, min(insertAt, rest.count)))
             try save(rest)
             configurations = rest
+        }
+    }
+
+    /// Atomically moves a source by UUID delta inside the registry lock (safe under rapid remote presses).
+    public func move(id: UUID, delta: Int) throws {
+        try withFileLock {
+            guard delta != 0, let idx = configurations.firstIndex(where: { $0.id == id }) else { return }
+            let target = max(0, min(configurations.count - 1, idx + delta))
+            guard target != idx else { return }
+            var updated = configurations
+            let item = updated.remove(at: idx)
+            updated.insert(item, at: target)
+            try save(updated)
+            configurations = updated
+        }
+    }
+
+    /// Atomically pins a source to index 0 (highest priority) inside the registry lock.
+    public func pinToTop(id: UUID) throws {
+        try withFileLock {
+            guard let idx = configurations.firstIndex(where: { $0.id == id }), idx > 0 else { return }
+            var updated = configurations
+            let item = updated.remove(at: idx)
+            updated.insert(item, at: 0)
+            try save(updated)
+            configurations = updated
         }
     }
 

@@ -26,47 +26,45 @@ struct AvailabilityDot: View {
     }
 }
 
-/// Top-right switcher: 全部 / one disk / one server / one server library.
+/// Top-right switcher: aggregated all sources, or one source / server library in user priority order.
 struct ScopeMenu: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
         Menu {
-            Button { model.scope = .all } label: { check(.all, "全部来源", "square.stack.3d.up") }
-            let shares = model.sources.filter { !$0.kind.isMediaServer && $0.includedInLibrary }
-            if !shares.isEmpty {
-                Section("本地与共享") {
-                    ForEach(shares) { s in
+            Button { model.scope = .all } label: { check(.all, "聚合全部来源", "square.stack.3d.up") }
+            let ordered = model.sources.filter(\.includedInLibrary)
+            if !ordered.isEmpty {
+                Divider()
+                ForEach(ordered) { s in
+                    let libraries = model.scopeEntries
+                        .filter { $0.connectionID == s.id && !$0.libraryID.isEmpty }
+                        .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                    if s.kind.isMediaServer, libraries.count > 1 {
+                        Menu {
+                            Button { model.scope = .connection(s.id) } label: { check(.connection(s.id), "全部资料库", "square.stack") }
+                            Divider()
+                            ForEach(libraries) { lib in
+                                Button { model.scope = .library(s.id, lib.libraryID) } label: { check(.library(s.id, lib.libraryID), lib.name, "folder") }
+                            }
+                        } label: { Label(title(s), systemImage: isSelected(s.id) ? "checkmark" : s.symbol) }
+                    } else {
                         Button { model.scope = .connection(s.id) } label: { check(.connection(s.id), title(s), s.symbol) }
-                    }
-                }
-            }
-            let servers = model.sources.filter { $0.kind.isMediaServer && $0.includedInLibrary }
-            if !servers.isEmpty {
-                Section("媒体服务器") {
-                    ForEach(servers) { s in
-                        let libraries = model.scopeEntries.filter { $0.connectionID == s.id && !$0.libraryID.isEmpty }
-                        if libraries.count > 1 {
-                            Menu {
-                                Button { model.scope = .connection(s.id) } label: { check(.connection(s.id), "全部资料库", "square.stack") }
-                                Divider()
-                                ForEach(libraries) { lib in
-                                    Button { model.scope = .library(s.id, lib.libraryID) } label: { check(.library(s.id, lib.libraryID), lib.name, "folder") }
-                                }
-                            } label: { Label(title(s), systemImage: s.symbol) }
-                        } else {
-                            Button { model.scope = .connection(s.id) } label: { check(.connection(s.id), title(s), s.symbol) }
-                        }
                     }
                 }
             }
             Divider()
             Toggle("隐藏离线影片", isOn: $model.hideOffline)
         } label: {
-            Label(model.scopeTitle.isEmpty ? "全部来源" : model.scopeTitle, systemImage: model.scope == .all ? "square.stack.3d.up" : "line.3.horizontal.decrease.circle.fill")
+            Label(model.scopeTitle.isEmpty ? "全部来源" : model.scopeTitle,
+                  systemImage: model.scope == .all ? "square.stack.3d.up" : (model.scope.connectionID.flatMap { model.source($0)?.symbol } ?? "line.3.horizontal.decrease.circle.fill"))
                 .labelStyle(.titleAndIcon)
         }
-        .help("选择要显示的来源")
+        .help("切换当前显示的来源，或选择聚合全部来源")
+    }
+
+    private func isSelected(_ connectionID: UUID) -> Bool {
+        model.scope.connectionID == connectionID
     }
 
     private func title(_ s: SourceConfiguration) -> String {
@@ -89,7 +87,10 @@ extension View {
 struct VersionPicker: View {
     let versions: [MediaVersion]
     @Binding var selection: Int64?
+    var isDownloaded: (MediaVersion) -> Bool = { _ in false }
     @EnvironmentObject var model: AppModel
+
+    private func isUsable(_ v: MediaVersion) -> Bool { v.isPlayable || isDownloaded(v) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -103,26 +104,27 @@ struct VersionPicker: View {
     }
 
     private func card(_ v: MediaVersion) -> some View {
-        let on = (selection ?? versions.first(where: \.isPlayable)?.file.id) == v.file.id
-        return Button { if v.isPlayable { selection = v.file.id } } label: {
+        let usable = isUsable(v)
+        let on = (selection ?? versions.first(where: isUsable)?.file.id) == v.file.id
+        return Button { if usable { selection = v.file.id } } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Image(systemName: model.symbol(for: v)).foregroundStyle(Theme.accent)
                     Text(model.sourceLabel(for: v)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 }
                 Text(quality(v)).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                Text(detail(v)).font(.system(size: 11)).foregroundStyle(v.isPlayable ? .secondary : .tertiary).lineLimit(1)
+                Text(detail(v)).font(.system(size: 11)).foregroundStyle(usable ? .secondary : .tertiary).lineLimit(1)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
             .frame(minWidth: 170, alignment: .leading)
             .background(Color.primary.opacity(on ? 0.12 : 0.05), in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.accent, lineWidth: on ? 2 : 0))
-            .opacity(v.isPlayable ? 1 : 0.5)
+            .opacity(usable ? 1 : 0.5)
             .contentShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
-        .disabled(!v.isPlayable)
-        .help(v.isPlayable ? v.file.fileName : status(v))
+        .disabled(!usable)
+        .help(usable ? v.file.fileName : status(v))
     }
 
     /// Servers often label a version with the file name; the probed quality ("2160p HDR10") says more.
@@ -133,7 +135,8 @@ struct VersionPicker: View {
 
     private func detail(_ v: MediaVersion) -> String {
         var parts: [String] = []
-        if !v.isPlayable { parts.append(status(v)) }
+        if isDownloaded(v) && !v.isPlayable { parts.append("已下载（离线可用）") }
+        else if !v.isPlayable { parts.append(status(v)) }
         if v.file.size > 0 { parts.append(formatBytes(v.file.size)) }
         if let c = v.file.videoCodec { parts.append(c.uppercased()) }
         return parts.joined(separator: " · ")

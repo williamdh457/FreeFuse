@@ -4,13 +4,22 @@ import FuseCore
 import IOKit.ps
 import SwiftUI
 
+enum PlayerOverlayLayout {
+    /// Sleek IINA-style full-height right sidebar width.
+    static let sidebarWidth: CGFloat = 280
+}
+
 /// IINA 1.5.1-style SwiftUI chrome drawn above `PlayerInteractionView`:
-/// overlay gradient titlebar, floating glass OSC dock, top-right OSD, and slide-in right sidebar.
+/// overlay gradient titlebar, floating glass OSC dock, top-right OSD, and full-height slide-in right sidebar.
 struct PlayerOverlay: View {
     @EnvironmentObject var player: PlayerController
 
     private var chromeVisible: Bool {
         player.controlsVisible || !player.isPlaying || player.sidebar != .none
+    }
+
+    private var sidebarTrailingInset: CGFloat {
+        player.sidebar != .none ? PlayerOverlayLayout.sidebarWidth : 0
     }
 
     var body: some View {
@@ -64,13 +73,13 @@ struct PlayerOverlay: View {
                         }
                     }
                 }
-                .padding(.trailing, player.sidebar != .none ? 336 : 24)
+                .padding(.trailing, sidebarTrailingInset + 24)
                 .padding(.bottom, player.controlsVisible ? 128 : 28)
             }
 
             GeometryReader { geo in
                 if chromeVisible {
-                    let availW = max(240, geo.size.width - (player.sidebar != .none ? 344 : 24))
+                    let availW = max(240, geo.size.width - (sidebarTrailingInset + 24))
                     let width = min(620, availW)
                     let centre = PlayerControlBar.centre(for: player.dockAnchor, size: geo.size, width: width)
                     PlayerControlBar(size: geo.size, width: width, flipPreviewBelow: centre.y < 210)
@@ -88,7 +97,7 @@ struct PlayerOverlay: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.top, 56)
-                .padding(.trailing, player.sidebar != .none ? 336 : 20)
+                .padding(.trailing, sidebarTrailingInset + 20)
                 .transition(.opacity)
                 .allowsHitTesting(false)
             }
@@ -120,18 +129,16 @@ struct PlayerOverlay: View {
                 .allowsHitTesting(false)
             }
 
-            if player.sidebar != .none {
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if player.sidebar != .none {
                     PlayerSidebarView()
-                        .padding(.top, 44)
                         .onHover { player.setHovering("sidebar", $0) }
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
+            .animation(.easeInOut(duration: 0.2), value: player.sidebar)
         }
-        .animation(.easeInOut(duration: 0.2), value: player.controlsVisible)
-        .animation(.easeInOut(duration: 0.2), value: player.sidebar)
         .ignoresSafeArea()
         .coordinateSpace(name: "playerRoot")
         .preferredColorScheme(.dark)
@@ -253,7 +260,7 @@ private struct PlayerTitleBar: View {
         }
         .foregroundStyle(.white)
         .padding(.leading, player.isFullScreen ? 20 : 78)
-        .padding(.trailing, 16)
+        .padding(.trailing, player.sidebar != .none ? PlayerOverlayLayout.sidebarWidth + 16 : 16)
         .padding(.top, player.isFullScreen ? 14 : 9)
         .padding(.bottom, 18)
         .background(
@@ -287,7 +294,7 @@ struct PlayerControlBar: View {
     @State private var grab: CGSize?
 
     private var maxVolume: Double {
-        max(1, player.usesSystemVideoOutput ? 1 : player.prefs.volumeBoost)
+        max(1, player.usesExternalVideoOutput ? 1 : player.prefs.volumeBoost)
     }
 
     private var volumeIcon: String {
@@ -325,7 +332,7 @@ struct PlayerControlBar: View {
                 // Center: Previous, Gobackward 10s, Play/Pause, Goforward 10s, Next
                 HStack(spacing: compact ? 8 : 14) {
                     if !compact {
-                        barButton("backward.end.fill", size: 14, enabled: player.hasPrevious || player.position > 5) {
+                        barButton("backward.end.fill", size: 14, enabled: player.hasPrevious || player.canRestartCurrent) {
                             player.previous()
                         }
                         .help("上一个")
@@ -379,7 +386,7 @@ struct PlayerControlBar: View {
                 .frame(minWidth: compact ? 78 : 132, alignment: .trailing)
             }
 
-            PlayerScrubber(flipPreviewBelow: flipPreviewBelow)
+            PlayerScrubber(clock: player.clock, flipPreviewBelow: flipPreviewBelow)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, compact ? 11 : 16)
@@ -460,6 +467,7 @@ struct PlayerControlBar: View {
 
 struct PlayerScrubber: View {
     @EnvironmentObject var player: PlayerController
+    @ObservedObject var clock: PlayerClockModel
     let flipPreviewBelow: Bool
     @State private var hoverX: CGFloat?
     @State private var dragging: Double?
@@ -470,17 +478,20 @@ struct PlayerScrubber: View {
     @State private var showRemaining = true
 
     var body: some View {
+        let pos = clock.position
+        let dur = clock.duration
+        let buf = clock.bufferedSeconds
         HStack(spacing: 10) {
-            Text(formatTime(dragging ?? player.position))
+            Text(formatTime(dragging ?? pos))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.white.opacity(0.9))
                 .frame(minWidth: 48, alignment: .trailing)
 
             GeometryReader { geo in
                 let w = max(1, geo.size.width)
-                let currentPos = dragging ?? player.position
-                let frac = player.duration > 0 ? min(1, max(0, currentPos / player.duration)) : 0
-                let bufferedFrac = player.duration > 0 ? min(1, max(frac, (currentPos + player.stats.bufferedSeconds) / player.duration)) : 0
+                let currentPos = dragging ?? pos
+                let frac = dur > 0 ? min(1, max(0, currentPos / dur)) : 0
+                let bufferedFrac = dur > 0 ? min(1, max(frac, (currentPos + buf) / dur)) : 0
 
                 ZStack(alignment: .leading) {
                     Capsule()
@@ -494,11 +505,11 @@ struct PlayerScrubber: View {
                     Capsule()
                         .fill(.white)
                         .frame(width: w * frac, height: 5)
-                    if let hoverX, player.duration > 0, player.chapters.count > 1 {
-                        let hoverT = Double(min(max(0, hoverX), w) / w) * player.duration
+                    if let hoverX, dur > 0, player.chapters.count > 1 {
+                        let hoverT = Double(min(max(0, hoverX), w) / w) * dur
                         if let ch = player.chapters.last(where: { $0.start <= hoverT }) {
-                            let sFrac = min(1, max(0, ch.start / player.duration))
-                            let eFrac = min(1, max(sFrac, (ch.end > ch.start ? ch.end : player.duration) / player.duration))
+                            let sFrac = min(1, max(0, ch.start / dur))
+                            let eFrac = min(1, max(sFrac, (ch.end > ch.start ? ch.end : dur) / dur))
                             Capsule()
                                 .fill(Theme.accent.opacity(0.45))
                                 .frame(width: max(2, w * (eFrac - sFrac)), height: 5)
@@ -506,17 +517,17 @@ struct PlayerScrubber: View {
                         }
                     }
                     ForEach(player.chapters.dropFirst()) { c in
-                        if player.duration > 0 {
+                        if dur > 0 {
                             Rectangle()
                                 .fill(.black.opacity(0.6))
                                 .frame(width: 2, height: 5)
-                                .offset(x: w * min(1, max(0, c.start / player.duration)))
+                                .offset(x: w * min(1, max(0, c.start / dur)))
                         }
                     }
-                    if player.duration > 0, let a = player.loopA {
-                        let aFrac = min(1, max(0, a / player.duration))
+                    if dur > 0, let a = player.loopA {
+                        let aFrac = min(1, max(0, a / dur))
                         if let b = player.loopB, b > a {
-                            let bFrac = min(1, max(aFrac, b / player.duration))
+                            let bFrac = min(1, max(aFrac, b / dur))
                             Capsule()
                                 .fill(Theme.accent.opacity(0.75))
                                 .frame(width: max(3, w * (bFrac - aFrac)), height: 5)
@@ -525,12 +536,12 @@ struct PlayerScrubber: View {
                         }
                         Rectangle().fill(Theme.accent).frame(width: 2, height: 9).offset(x: w * aFrac - 1)
                     }
-                    if player.duration > 0 {
+                    if dur > 0 {
                         ForEach(player.bookmarks) { bm in
                             Circle()
                                 .fill(.yellow)
                                 .frame(width: 6, height: 6)
-                                .offset(x: w * min(1, max(0, bm.time / player.duration)) - 3, y: -5)
+                                .offset(x: w * min(1, max(0, bm.time / dur)) - 3, y: -5)
                         }
                     }
                     Circle()
@@ -540,7 +551,7 @@ struct PlayerScrubber: View {
                         .offset(x: w * frac - 6.5)
                         .opacity(hoverX != nil || dragging != nil ? 1 : 0)
 
-                    if let x = hoverX ?? dragging.map({ CGFloat($0 / max(1, player.duration)) * w }) {
+                    if let x = hoverX ?? dragging.map({ CGFloat($0 / max(1, dur)) * w }) {
                         PreviewBubble(image: previewImage, time: previewTime, chapter: chapterTitle(at: previewTime))
                             .offset(
                                 x: min(max(0, x - 100), max(0, w - 200)),
@@ -555,7 +566,7 @@ struct PlayerScrubber: View {
                     switch phase {
                     case .active(let p):
                         hoverX = p.x
-                        let t = Double(min(max(0, p.x), w) / w) * player.duration
+                        let t = Double(min(max(0, p.x), w) / w) * dur
                         requestPreview(t)
                     case .ended:
                         hoverX = nil
@@ -565,7 +576,7 @@ struct PlayerScrubber: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { v in
-                            let t = Double(min(max(0, v.location.x), w) / w) * player.duration
+                            let t = Double(min(max(0, v.location.x), w) / w) * dur
                             dragging = t
                             requestPreview(t)
                             player.flashControls()
@@ -582,8 +593,8 @@ struct PlayerScrubber: View {
 
             Button { showRemaining.toggle() } label: {
                 let text = showRemaining
-                    ? "-" + formatTime(max(0, player.duration - (dragging ?? player.position)))
-                    : formatTime(player.duration)
+                    ? "-" + formatTime(max(0, dur - (dragging ?? pos)))
+                    : formatTime(dur)
                 Text(text)
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.9))
@@ -832,7 +843,10 @@ private struct HUDView: View {
             }
             row("字幕", s.subtitleInfo.isEmpty ? "无" : s.subtitleInfo)
             row("缓冲", String(format: "%.1f 秒 · 重缓冲 %d 次", s.bufferedSeconds, s.bufferReloads))
-            if s.networkBytes > 0 { row("网络", "\(formatBytes(s.networkBytes)) · \(formatBytes(Int64(s.networkThroughput)))/s · 预读 \(formatBytes(s.cacheAhead))") }
+            if s.networkBytes > 0 { row("网络", networkSummary(s)) }
+            if s.cacheMemoryBytes > 0 || s.cacheDiskBytes > 0 {
+                row("缓存", "内存 \(formatBytes(s.cacheMemoryBytes)) · 磁盘 \(formatBytes(s.cacheDiskBytes)) · 磁盘命中 \(s.cacheDiskHits)")
+            }
             row("播放方式", player.playMethod)
             if !s.videoRouteReason.isEmpty { row("视频路由", s.videoRouteReason) }
             if !s.audioRouteReason.isEmpty { row("音频路由", s.audioRouteReason) }
@@ -840,6 +854,19 @@ private struct HUDView: View {
         .font(.system(size: 11, design: .monospaced)).foregroundStyle(.white)
         .padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
         .frame(maxWidth: 560, alignment: .leading)
+    }
+
+    private func networkSummary(_ s: PlaybackStats) -> String {
+        var parts = [
+            formatBytes(s.networkBytes),
+            "\(formatBytes(Int64(s.networkThroughput)))/s",
+            "预读 \(formatBytes(s.cacheAhead))",
+            "请求 \(s.httpRequests)",
+            "重连 \(s.httpReconnects)",
+        ]
+        if s.httpRateLimits > 0 { parts.append("限速 \(s.httpRateLimits)") }
+        if s.cacheReFetches > 0 { parts.append("重下 \(s.cacheReFetches)") }
+        return parts.joined(separator: " · ")
     }
 
     private func row(_ k: String, _ v: String) -> some View {

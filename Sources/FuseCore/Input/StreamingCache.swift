@@ -14,17 +14,23 @@ public struct StreamingCacheConfiguration: Codable, Sendable, Equatable {
     public var recoveryTimeout: TimeInterval
     public var recoveryInitialBackoff: TimeInterval
     public var recoveryMaxBackoff: TimeInterval
+    /// Max contiguous chunks coalesced into a single sequential streaming Range request (e.g. 8 × 8 MiB = 64 MiB).
+    public var coalescedRunChunks: Int
+    /// Small forward seeks within this byte distance of an in-flight sequential stream avoid cancelling/reconnecting.
+    public var forwardSeekAbsorptionBytes: Int64
 
     public init(
         mode: Mode = .automatic,
-        memoryMB: Int = 64,
-        diskMB: Int = 512,
+        memoryMB: Int = 128,
+        diskMB: Int = 2048,
         directory: URL? = nil,
-        prefetchConcurrency: Int = 4,
+        prefetchConcurrency: Int = 3,
         recoveryMaxRetries: Int = 8,
         recoveryTimeout: TimeInterval = 15.0,
         recoveryInitialBackoff: TimeInterval = 0.25,
-        recoveryMaxBackoff: TimeInterval = 4.0
+        recoveryMaxBackoff: TimeInterval = 4.0,
+        coalescedRunChunks: Int = 8,
+        forwardSeekAbsorptionBytes: Int64 = 2 << 20
     ) {
         self.mode = mode
         self.memoryMB = memoryMB
@@ -35,29 +41,33 @@ public struct StreamingCacheConfiguration: Codable, Sendable, Equatable {
         self.recoveryTimeout = max(0, recoveryTimeout)
         self.recoveryInitialBackoff = max(0, recoveryInitialBackoff)
         self.recoveryMaxBackoff = max(self.recoveryInitialBackoff, recoveryMaxBackoff)
+        self.coalescedRunChunks = min(16, max(1, coalescedRunChunks))
+        self.forwardSeekAbsorptionBytes = max(0, forwardSeekAbsorptionBytes)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case mode, memoryMB, diskMB, directory, prefetchConcurrency, recoveryMaxRetries, recoveryTimeout, recoveryInitialBackoff, recoveryMaxBackoff
+        case mode, memoryMB, diskMB, directory, prefetchConcurrency, recoveryMaxRetries, recoveryTimeout, recoveryInitialBackoff, recoveryMaxBackoff, coalescedRunChunks, forwardSeekAbsorptionBytes
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .automatic
-        memoryMB = try c.decodeIfPresent(Int.self, forKey: .memoryMB) ?? 64
-        diskMB = try c.decodeIfPresent(Int.self, forKey: .diskMB) ?? 512
+        memoryMB = try c.decodeIfPresent(Int.self, forKey: .memoryMB) ?? 128
+        diskMB = try c.decodeIfPresent(Int.self, forKey: .diskMB) ?? 2048
         directory = try c.decodeIfPresent(URL.self, forKey: .directory)
-        prefetchConcurrency = min(8, max(1, try c.decodeIfPresent(Int.self, forKey: .prefetchConcurrency) ?? 4))
+        prefetchConcurrency = min(8, max(1, try c.decodeIfPresent(Int.self, forKey: .prefetchConcurrency) ?? 3))
         recoveryMaxRetries = max(0, try c.decodeIfPresent(Int.self, forKey: .recoveryMaxRetries) ?? 8)
         recoveryTimeout = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .recoveryTimeout) ?? 15.0)
         recoveryInitialBackoff = max(0, try c.decodeIfPresent(TimeInterval.self, forKey: .recoveryInitialBackoff) ?? 0.25)
         recoveryMaxBackoff = max(recoveryInitialBackoff, try c.decodeIfPresent(TimeInterval.self, forKey: .recoveryMaxBackoff) ?? 4.0)
+        coalescedRunChunks = min(16, max(1, try c.decodeIfPresent(Int.self, forKey: .coalescedRunChunks) ?? 8))
+        forwardSeekAbsorptionBytes = max(0, try c.decodeIfPresent(Int64.self, forKey: .forwardSeekAbsorptionBytes) ?? (2 << 20))
     }
 
     public static let automatic = Self()
     public static let limited = Self(mode: .limited, diskMB: 128)
     public static let memoryOnly = Self(mode: .memoryOnly)
-    public static let legacy = Self(mode: .legacy, prefetchConcurrency: 1)
+    public static let legacy = Self(mode: .legacy, prefetchConcurrency: 1, coalescedRunChunks: 1, forwardSeekAbsorptionBytes: 0)
 }
 
 public struct StreamingCacheSnapshot: Sendable {
@@ -73,6 +83,38 @@ public struct StreamingCacheSnapshot: Sendable {
     public let bufferedAhead: Int64
     /// Disk failure falls back to bounded memory, rather than failing playback.
     public let diskAvailable: Bool
+    public let diskEvictions: Int64
+    public let reFetches: Int64
+
+    public init(
+        mode: StreamingCacheConfiguration.Mode,
+        memoryBytes: Int64,
+        diskBytes: Int64,
+        memoryLimit: Int64,
+        diskLimit: Int64,
+        bytesFetched: Int64,
+        diskHits: Int64,
+        stalls: Int64,
+        throughput: Double,
+        bufferedAhead: Int64,
+        diskAvailable: Bool,
+        diskEvictions: Int64 = 0,
+        reFetches: Int64 = 0
+    ) {
+        self.mode = mode
+        self.memoryBytes = memoryBytes
+        self.diskBytes = diskBytes
+        self.memoryLimit = memoryLimit
+        self.diskLimit = diskLimit
+        self.bytesFetched = bytesFetched
+        self.diskHits = diskHits
+        self.stalls = stalls
+        self.throughput = throughput
+        self.bufferedAhead = bufferedAhead
+        self.diskAvailable = diskAvailable
+        self.diskEvictions = diskEvictions
+        self.reFetches = reFetches
+    }
 }
 
 /// One session directory, protected from stale-session cleanup with a process lock.
@@ -83,7 +125,9 @@ final class StreamingDiskCache: @unchecked Sendable {
     private(set) var limit: Int64
     private let lock = NSLock()
     private var storedBytes: Int64 = 0
+    private var evictionCount: Int64 = 0
     var bytes: Int64 { lock.lock(); defer { lock.unlock() }; return storedBytes }
+    var evictions: Int64 { lock.lock(); defer { lock.unlock() }; return evictionCount }
     private var entries: [Int64: Int] = [:]
     private var access: [Int64: UInt64] = [:]
     private var tick: UInt64 = 0
@@ -158,13 +202,21 @@ final class StreamingDiskCache: @unchecked Sendable {
         tick &+= 1; access[index] = tick
         return data
     }
-    func store(_ data: Data, at index: Int64, protecting current: Int64) throws {
+    @discardableResult
+    func store(
+        _ data: Data,
+        at index: Int64,
+        protecting current: Int64,
+        windowLast: Int64? = nil,
+        behindChunks: Int64 = 0,
+        pinned: Set<Int64> = []
+    ) throws -> Bool {
         lock.lock()
         let isClosed = closed
         let maxLimit = limit
         let dir = directory
         lock.unlock()
-        guard !isClosed, Int64(data.count) <= maxLimit else { return }
+        guard !isClosed, Int64(data.count) <= maxLimit else { return false }
 
         let tempFile = dir.appendingPathComponent("\(index).\(UUID().uuidString).tmp")
         try data.write(to: tempFile, options: [])
@@ -174,16 +226,23 @@ final class StreamingDiskCache: @unchecked Sendable {
         defer { lock.unlock() }
         guard !closed else {
             try? FileManager.default.removeItem(at: tempFile)
-            return
+            return false
         }
         // Evict before moving the temp file into place so the configured disk bound is never exceeded.
         if entries[index] != nil { removeLocked(index) }
         while storedBytes + Int64(data.count) > limit {
-            guard let victim = entries.keys.filter({ $0 != current && $0 != index }).min(by: { access[$0, default: 0] < access[$1, default: 0] }) else {
+            guard let victim = selectVictimLocked(
+                inserting: index,
+                current: current,
+                windowLast: windowLast,
+                behindChunks: behindChunks,
+                pinned: pinned
+            ) else {
                 try? FileManager.default.removeItem(at: tempFile)
-                return
+                return false
             }
             removeLocked(victim)
+            evictionCount += 1
         }
         let destination = file(index)
         if Darwin.rename(tempFile.path, destination.path) != 0 {
@@ -192,6 +251,55 @@ final class StreamingDiskCache: @unchecked Sendable {
             throw err
         }
         entries[index] = data.count; storedBytes += Int64(data.count); tick &+= 1; access[index] = tick
+        return true
+    }
+
+    /// Window-aware eviction (Infuse-style): never evict closer upcoming chunks to store a farther-ahead
+    /// prefetch chunk, and keep container header/footer indices pinned when capacity permits.
+    private func selectVictimLocked(
+        inserting index: Int64,
+        current: Int64,
+        windowLast: Int64?,
+        behindChunks: Int64,
+        pinned: Set<Int64>
+    ) -> Int64? {
+        guard let windowLast else {
+            // Legacy/HLS opaque-ID mode: pure LRU while protecting `current`, `index`, and `pinned`.
+            return entries.keys
+                .filter { $0 != current && $0 != index && !pinned.contains($0) }
+                .min { access[$0, default: 0] < access[$1, default: 0] }
+        }
+        let behindFloor = max(0, current - max(0, behindChunks))
+        let unpinned = entries.keys.filter { $0 != current && $0 != index && !pinned.contains($0) }
+
+        // Tier 1: played chunks older than the backward-seek retention window (farthest behind first).
+        if let victim = unpinned.filter({ $0 < behindFloor }).min(by: {
+            if $0 != $1 { return $0 < $1 }
+            return access[$0, default: 0] < access[$1, default: 0]
+        }) {
+            return victim
+        }
+        // Tier 2: stale future chunks outside the active forward window (farthest ahead first).
+        if let victim = unpinned.filter({ $0 > windowLast }).max() {
+            return victim
+        }
+        // Tier 3: played chunks inside the backward-seek window (oldest/farthest behind first).
+        if let victim = unpinned.filter({ $0 < current }).min() {
+            return victim
+        }
+        // Tier 4: future chunks strictly farther from playhead than `index` (farthest ahead first).
+        if let victim = unpinned.filter({ $0 > index }).max() {
+            return victim
+        }
+        // Last resort only when storing the hot demand chunk itself (`index <= current`):
+        // allow evicting a non-current pinned entry if necessary rather than failing the demand chunk.
+        if index <= current {
+            return entries.keys
+                .filter { $0 != current && $0 != index }
+                .max { abs($0 - current) < abs($1 - current) }
+        }
+        // Refuse to evict closer upcoming chunks (`current <= k < index`) or pinned metadata for a far prefetch.
+        return nil
     }
     func close() {
         lock.lock()

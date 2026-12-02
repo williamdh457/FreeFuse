@@ -36,6 +36,8 @@ public struct ScanSummary: Sendable, Equatable, Codable {
     public var probeFailures = 0
     public var newMovieIDs: [Int64] = []
     public var newSeriesIDs: [Int64] = []
+    /// Existing series that received newly linked episodes in this scan (need episode metadata backfill).
+    public var updatedSeriesIDs: [Int64] = []
     public var errors: [String] = []
 }
 
@@ -187,8 +189,31 @@ public actor LibraryScanner {
         let probes = try await probeAll(toProbe, access: access, requiresIOThrottling: requiresIOThrottling, skipProbeForDiskProtection: skipProbeForDiskProtection, emit: emit)
         try Task.checkCancellation()
 
-        // 3. Write files and links.
+        // 3. Write files and links (fast zero-write path when incremental scan sees no file changes).
         emit(.linking, 0, found.count, nil)
+        let hasUnlinked: Bool
+        if toProbe.isEmpty && restoredIDs.isEmpty && missingIDs.isEmpty && source.lastScannedAt != nil {
+            hasUnlinked = (try? await database.reader.read { db in
+                try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS(
+                        SELECT 1 FROM media_file f
+                        WHERE f.sourceID = ? AND f.isMissing = 0
+                          AND NOT EXISTS (SELECT 1 FROM file_link l WHERE l.mediaFileID = f.id)
+                          AND NOT EXISTS (SELECT 1 FROM extra x WHERE x.mediaFileID = f.id)
+                    )
+                    """, arguments: [sourceID])
+            }) ?? true
+        } else {
+            hasUnlinked = true
+        }
+        if toProbe.isEmpty && restoredIDs.isEmpty && missingIDs.isEmpty && !hasUnlinked {
+            emit(.linking, found.count, found.count, nil)
+            let final = summary
+            progress?(ScanProgress(sourceID: sourceID, phase: .finished, processed: found.count, total: found.count,
+                                   summary: final))
+            return final
+        }
+
         let now = Date()
         let toWrite = toProbe
         let restored = restoredIDs
@@ -259,7 +284,7 @@ public actor LibraryScanner {
                 }
                 return (file, p)
             }
-            var movieIDs = Set<Int64>(), seriesIDs = Set<Int64>()
+            var movieIDs = Set<Int64>(), seriesIDs = Set<Int64>(), createdEpisodeSeriesIDs = Set<Int64>()
             let moviesBefore = Set(try Int64.fetchAll(db, sql: "SELECT id FROM movie"))
             let seriesBefore = Set(try Int64.fetchAll(db, sql: "SELECT id FROM series"))
             // Works first, extras last so that their owners exist.
@@ -270,11 +295,14 @@ public actor LibraryScanner {
                 let r = try LibraryLinker.link(file: file, parsed: p, in: db)
                 movieIDs.formUnion(r.movieIDs)
                 seriesIDs.formUnion(r.seriesIDs)
+                createdEpisodeSeriesIDs.formUnion(r.createdEpisodeSeriesIDs)
             }
             for id in movieIDs { try SearchIndex.update(movieID: id, in: db) }
             for id in seriesIDs { try SearchIndex.update(seriesID: id, in: db) }
+            let newSeriesSet = seriesIDs.subtracting(seriesBefore)
             s.newMovieIDs = movieIDs.subtracting(moviesBefore).sorted()
-            s.newSeriesIDs = seriesIDs.subtracting(seriesBefore).sorted()
+            s.newSeriesIDs = newSeriesSet.sorted()
+            s.updatedSeriesIDs = createdEpisodeSeriesIDs.subtracting(newSeriesSet).sorted()
 
             var source = source
             source.lastScannedAt = now
@@ -288,25 +316,31 @@ public actor LibraryScanner {
         summary.probeFailures = writeResult.probeFailures
         summary.newMovieIDs = writeResult.newMovieIDs
         summary.newSeriesIDs = writeResult.newSeriesIDs
+        summary.updatedSeriesIDs = writeResult.updatedSeriesIDs
         summary.errors = writeResult.errors
         emit(.linking, found.count, found.count, nil)
 
-        // 4. Metadata for new works.
+        // 4. Metadata for new works and existing series that gained new episodes.
         if let metadata {
-            let total = summary.newMovieIDs.count + summary.newSeriesIDs.count
+            let seriesToRefresh = summary.newSeriesIDs + summary.updatedSeriesIDs
+            let total = summary.newMovieIDs.count + seriesToRefresh.count
             var done = 0
             emit(.metadata, 0, total, nil)
             for id in summary.newMovieIDs {
                 try Task.checkCancellation()
-                do { summary.errors += try await metadata.refreshMovie(id: id) } catch { summary.errors.append("movie \(id): \(error)") }
+                do { summary.errors += try await metadata.refreshMovie(id: id) }
+                catch is CancellationError { throw CancellationError() }
+                catch { summary.errors.append("movie \(id): \(error)") }
                 done += 1
                 emit(.metadata, done, total, nil)
                 // 连续网络请求之间留一点空档，别把 TMDB 之类打到限流。
                 try? await Task.sleep(for: .milliseconds(120))
             }
-            for id in summary.newSeriesIDs {
+            for id in seriesToRefresh {
                 try Task.checkCancellation()
-                do { summary.errors += try await metadata.refreshSeries(id: id) } catch { summary.errors.append("series \(id): \(error)") }
+                do { summary.errors += try await metadata.refreshSeries(id: id) }
+                catch is CancellationError { throw CancellationError() }
+                catch { summary.errors.append("series \(id): \(error)") }
                 done += 1
                 emit(.metadata, done, total, nil)
                 try? await Task.sleep(for: .milliseconds(120))
@@ -508,16 +542,17 @@ public actor LibraryScanner {
 extension MediaFile {
     mutating func apply(_ probe: ProbeResult?, at date: Date) {
         guard let probe else { probedAt = nil; probeState = "failed"; return }
+        let isDeferred = probe.duration == nil && probe.videoCodec == nil && probe.width == nil
         duration = probe.duration
         width = probe.width
         height = probe.height
-        hdrType = probe.hdrType
+        hdrType = isDeferred ? nil : probe.hdrType
         videoCodec = probe.videoCodec
         audioCodec = probe.audioCodec
         audioChannels = probe.audioChannels
         container = probe.container
         bitRate = probe.bitRate
-        probeState = probe.duration == nil && probe.videoCodec == nil && probe.width == nil ? "deferred" : "ready"
-        probedAt = probeState == "ready" ? date : nil
+        probeState = isDeferred ? "deferred" : "ready"
+        probedAt = isDeferred ? nil : date
     }
 }

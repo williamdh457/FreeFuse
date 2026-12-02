@@ -70,8 +70,8 @@ public struct CachePolicySettings: Codable, Sendable, Equatable {
     public static let l1MaxBytesLimit: Int64 = 4 << 30
 
     public static let l2MinBytes: Int64 = 128 << 20
-    public static let l2DefaultBytes: Int64 = 512 << 20
-    public static let l2MaxBytesLimit: Int64 = 2 << 30
+    public static let l2DefaultBytes: Int64 = 2 << 30
+    public static let l2MaxBytesLimit: Int64 = 4 << 30
 
     public static let l3MaxBytesFixed: Int64 = 128 << 20
 
@@ -121,6 +121,10 @@ public actor CacheGovernance {
     private var policy: CachePolicySettings
     private var downloadsDirectory: URL
     private let policyURL: URL
+    private var l1WritesSinceTrim: Int = 0
+    private var lastL1TrimAt: Date = .distantPast
+    private static let l1TrimWriteThreshold: Int = 24
+    private static let l1TrimMinInterval: TimeInterval = 300
 
     public static var defaultL1Directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -210,7 +214,7 @@ public actor CacheGovernance {
         Task { [weak self] in
             guard let self else { return }
             await self.artworkCache.setOnWrite { [weak self] in
-                try? await self?.enforceL1Bounds()
+                await self?.recordL1Write()
             }
             await self.timelinePreviewCache.setOnWrite { [weak self] in
                 try? await self?.enforceL2Bounds()
@@ -238,7 +242,12 @@ public actor CacheGovernance {
         return max(32 << 20, policy.l1MaxBytes - other)
     }
 
-    public func recordL1Write() async {
+    public func recordL1Write(force: Bool = false) async {
+        l1WritesSinceTrim += 1
+        let now = Date()
+        guard force || l1WritesSinceTrim >= Self.l1TrimWriteThreshold || now.timeIntervalSince(lastL1TrimAt) >= Self.l1TrimMinInterval else {
+            return
+        }
         try? enforceL1Bounds()
     }
 
@@ -267,7 +276,12 @@ public actor CacheGovernance {
         if copy.mode == .automatic {
             copy.diskMB = effectiveMB
         } else if copy.mode == .limited {
-            copy.diskMB = min(copy.diskMB, effectiveMB)
+            // Honour the user's configured L2 quota when using default preset sizes (128 / 512 MB),
+            // while still allowing callers to pass a tighter explicit bound if desired.
+            let isDefaultPreset = copy.diskMB == StreamingCacheConfiguration.limited.diskMB
+                || copy.diskMB == StreamingCacheConfiguration.automatic.diskMB
+                || copy.diskMB == 512
+            copy.diskMB = isDefaultPreset ? effectiveMB : min(copy.diskMB, effectiveMB)
         }
         return copy
     }
@@ -398,6 +412,8 @@ public actor CacheGovernance {
     }
 
     public func enforceL1Bounds() throws {
+        l1WritesSinceTrim = 0
+        lastL1TrimAt = Date()
         let fm = FileManager.default
         let dirs = [l1ThumbsDirectory, l1ArtworkDirectory, l1GeneratedDirectory]
         var files: [(url: URL, size: Int64, modified: Date)] = []
@@ -815,10 +831,6 @@ public actor CacheGovernance {
                 if now.timeIntervalSince(created) < 60 || isStreamingSessionLeased(child) {
                     continue
                 }
-            }
-            if name.hasPrefix("session-"), isStreamingSessionLeased(child) {
-                skippedActive += 1
-                continue
             }
             if name.hasPrefix("session-"), isStreamingSessionLeased(child) {
                 skippedActive += 1

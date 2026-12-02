@@ -14,27 +14,71 @@ struct HomeView: View {
     @State private var favorites: [MediaLibrary.LibraryItem] = []
     @State private var watchlist: [MediaLibrary.LibraryItem] = []
     @State private var serverRows: [(SourceConfiguration, [ServerItem])] = []
+    @State private var picksSeedOffset = 0
     @State private var loaded = false
+    @State private var viewportSize: CGSize = .zero
 
     var body: some View {
+        let slides = heroSlides
+        let showsHero = model.prefs.showHomeHero && !slides.isEmpty
         ScrollView {
-            VStack(alignment: .leading, spacing: 32) {
-                ForEach(model.prefs.visibleHomeRows) { row in rowView(row) }
-                if loaded && model.prefs.visibleHomeRows.isEmpty {
-                    EmptyState(symbol: "rectangle.3.group", title: "主页行已全部隐藏",
-                               message: "可以在“设置 › 通用 › 主页行”中重新开启要显示的内容。")
-                } else if loaded && isEmpty {
-                    EmptyState(symbol: "play.square.stack", title: "欢迎使用 FreeFuse",
-                               message: "添加本地文件夹、SMB、WebDAV，或连接 Plex / Emby / Jellyfin，影片会自动整理成海报墙。")
-                    HStack { Spacer(); Button("添加文件") { model.showAddShare = true }.buttonStyle(.borderedProminent).controlSize(.large); Spacer() }
+            VStack(alignment: .leading, spacing: 28) {
+                if showsHero {
+                    HomeHeroBanner(slides: slides, viewportSize: viewportSize)
+                        .padding(.horizontal, Theme.pagePadding)
+                        .padding(.top, 8)
                 }
-            }.padding(.top, 14).padding(.bottom, 30)
+                VStack(alignment: .leading, spacing: 32) {
+                    ForEach(model.prefs.visibleHomeRows) { row in rowView(row) }
+                    if loaded && model.prefs.visibleHomeRows.isEmpty && !showsHero {
+                        EmptyState(symbol: "rectangle.3.group", title: "主页行已全部隐藏",
+                                   message: "可以在“设置 › 通用 › 主页”中重新开启要显示的内容。")
+                    } else if loaded && isEmpty {
+                        EmptyState(symbol: "play.square.stack", title: "欢迎使用 FreeFuse",
+                                   message: "添加本地文件夹、SMB、WebDAV，或连接 Plex / Emby / Jellyfin，影片会自动整理成海报墙。")
+                        HStack { Spacer(); Button("添加文件") { model.showAddShare = true }.buttonStyle(.borderedProminent).controlSize(.large); Spacer() }
+                    }
+                }
+                .padding(.top, showsHero ? 0 : 16)
+                .padding(.bottom, 34)
+            }
         }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
+        .hideTopScrollEdgeEffect()
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("主页")
-        .navigationSubtitle(model.scopeTitle)
-        .toolbar { ToolbarItem(placement: .primaryAction) { ScopeMenu() } }
-        .task(id: model.refreshToken) { await load() }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                PosterViewOptionsMenu(includeHomeOptions: true)
+                ScopeMenu()
+            }
+        }
+        .task(id: "\(model.refreshToken)-\(model.prefs.picksOfTheDay.rawValue)-\(model.prefs.picksExcludeWatched)") { await load() }
+    }
+
+    private var heroSlides: [HomeHeroSlide] {
+        var result: [HomeHeroSlide] = []
+        var seen = Set<String>()
+        func append(_ slide: HomeHeroSlide) {
+            guard result.count < 6, seen.insert(slide.id).inserted else { return }
+            result.append(slide)
+        }
+        for item in picks where !item.isOffline {
+            switch item {
+            case .movie(let m) where m.movie.heroBackdrop != nil:
+                append(HomeHeroSlide(content: .movie(m)))
+            case .series(let s) where s.series.heroBackdrop != nil:
+                append(HomeHeroSlide(content: .series(s)))
+            default: break
+            }
+        }
+        for m in recentMovies where !m.isOffline && m.movie.heroBackdrop != nil {
+            append(HomeHeroSlide(content: .movie(m)))
+        }
+        for s in recentSeries where !s.isOffline && s.series.heroBackdrop != nil {
+            append(HomeHeroSlide(content: .series(s)))
+        }
+        return result
     }
 
     private var isEmpty: Bool {
@@ -45,10 +89,11 @@ struct HomeView: View {
         switch row {
         case .continueWatching:
             if model.prefs.upNextList, !continueItems.isEmpty {
-                // Infuse: the first row is untitled, with large landscape cards.
-                Shelf(title: nil) {
+                // Infuse: when Hero is off, the first row is untitled with large landscape cards;
+                // when Hero is on, give it a clear section header so the hierarchy reads naturally.
+                Shelf(title: model.prefs.showHomeHero && !heroSlides.isEmpty ? "继续观看" : nil) {
                     ForEach(continueItems) { item in
-                        ContinueCard(item: item, isFavorite: favorites.contains { $0.ref == item.ref }, width: 380) {
+                        ContinueCard(item: item, isFavorite: favorites.contains { $0.ref == item.ref }, width: 356) {
                             removeFromContinueWatching(item)
                         }
                     }
@@ -68,8 +113,12 @@ struct HomeView: View {
             }
         case .dailyPicks:
             if model.prefs.picksOfTheDay != .off, !picks.isEmpty {
-                Shelf(title: "每日精选", action: { model.route = .picks }) {
-                    ForEach(picks) { LibraryItemTile(item: $0) }
+                Shelf(title: "每日精选", action: { model.route = .picks }, onRefresh: { refreshPicks() }) {
+                    if model.prefs.dailyPicksStyle == .landscape {
+                        ForEach(picks) { FeaturedPickCard(item: $0) }
+                    } else {
+                        ForEach(picks) { LibraryItemTile(item: $0) }
+                    }
                 }
             }
         case .unwatchedMovies:
@@ -101,31 +150,29 @@ struct HomeView: View {
         async let rm = try? store.recentlyAddedMovies(limit: 20, scope: scope)
         async let rs = try? store.recentlyAddedSeries(limit: 20, scope: scope)
         async let uw = try? store.unwatchedMovies(limit: 20, scope: scope)
-        async let p = try? store.dailyPicks(count: 10, scope: scope)
+        async let p = model.prefs.picksOfTheDay == .off
+            ? nil
+            : (try? store.dailyPicks(count: 20, scope: scope, kind: model.prefs.picksOfTheDay.queryKind,
+                                     excludeWatched: model.prefs.picksExcludeWatched, seedOffset: picksSeedOffset))
         async let f = try? store.favorites(scope: scope)
         continueItems = await c ?? []
         recentMovies = await rm ?? []
         recentSeries = await rs ?? []
         unwatched = await uw ?? []
-        let allPicks = await p ?? []
-        picks = allPicks.filter {
-            switch (model.prefs.picksOfTheDay, $0) {
-            case (.movies, .series), (.shows, .movie): false
-            default: true
-            }
-        }
+        picks = await p ?? []
         favorites = await f ?? []
         watchlist = (try? await store.watchlist(scope: scope)) ?? []
         loaded = true
-        // Warm only the first 8 online Continue Watching cards into the 300 MB disk tier (< 1 MB total, 0 offline traffic).
-        let warmSources: [ArtworkSource] = continueItems.filter { !$0.isOffline }.prefix(8).map { item in
+        // Warm Hero slides + first 8 online Continue Watching cards into the disk tier (< 1.5 MB total, 0 offline traffic).
+        let heroWarm = heroSlides.prefix(3).map(\.backdrop)
+        let warmSources: [ArtworkSource] = heroWarm + continueItems.filter { !$0.isOffline }.prefix(8).map { item in
             switch item.content {
             case .movie(let m): m.backdropURL != nil || m.backdropPath != nil ? m.backdropSource : m.posterSource
             case .episode(let e, _): e.stillSource
             }
         }
         if !warmSources.isEmpty {
-            ArtworkLoader.shared.prefetch(warmSources, decodeFirst: 8, maxPixel: 768, maxDiskWarm: 8)
+            ArtworkLoader.shared.prefetch(warmSources, decodeFirst: 8, maxPixel: 1280, maxDiskWarm: 11)
         }
         // Browse-only servers (not shown in "全部") contribute their own Continue Watching; synced ones are already
         // merged into the unified row above.
@@ -135,6 +182,19 @@ struct HomeView: View {
                let items = try? await server.continueWatching(limit: 20), !items.isEmpty { rows.append((s, items)) }
         }
         serverRows = rows
+    }
+
+    private func refreshPicks() {
+        guard model.prefs.picksOfTheDay != .off else { return }
+        picksSeedOffset += 1
+        let offset = picksSeedOffset
+        let scope = model.homeScope
+        let kind = model.prefs.picksOfTheDay.queryKind
+        let excludeWatched = model.prefs.picksExcludeWatched
+        Task {
+            let next = (try? await model.store.dailyPicks(count: 20, scope: scope, kind: kind, excludeWatched: excludeWatched, seedOffset: offset)) ?? []
+            withAnimation(.easeInOut(duration: 0.2)) { picks = next }
+        }
     }
 
     private func removeFromContinueWatching(_ item: ContinueWatchingItem) {
@@ -202,7 +262,11 @@ struct MovieTile: View {
         Button { model.path.append(.movie(item.id)) } label: {
             PosterCard(source: item.movie.posterSource, title: item.movie.title,
                        subtitle: item.movie.year.map(String.init),
-                       watched: item.isWatched, progress: item.playback?.progress, offline: effectiveOffline)
+                       watched: item.isWatched, progress: item.playback?.progress,
+                       rating: item.movie.rating,
+                       specBadge: primarySpecBadge(resolution: item.resolution, hdrType: item.hdrType),
+                       offline: effectiveOffline,
+                       onQuickPlay: effectiveOffline ? nil : { model.play(.movie(item.id)) })
         }
         .buttonStyle(.plain)
         .contextMenu { LibraryItemMenu(ref: .movie(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: !item.isOffline, isOffline: effectiveOffline, onRemoveFromCollection: onRemoveFromCollection, onMoveUp: onMoveUp, onMoveDown: onMoveDown) }
@@ -219,10 +283,73 @@ struct SeriesTile: View {
         Button { model.path.append(.series(item.id)) } label: {
             PosterCard(source: item.series.posterSource, title: item.series.title,
                        subtitle: "\(item.episodeCount) 集", watched: item.isWatched,
-                       unwatchedCount: item.unwatchedEpisodeCount, offline: item.isOffline)
+                       unwatchedCount: item.unwatchedEpisodeCount,
+                       rating: item.series.rating,
+                       offline: item.isOffline,
+                       onQuickPlay: item.isOffline ? nil : {
+                           Task {
+                               if let next = await model.nextEpisodeToPlay(seriesID: item.id) {
+                                   let queue = await model.followingEpisodes(after: next.id)
+                                   model.play(.episode(next.id), queue: queue)
+                               } else {
+                                   model.path.append(.series(item.id))
+                               }
+                           }
+                       })
         }
         .buttonStyle(.plain)
         .contextMenu { LibraryItemMenu(ref: .series(item.id), watched: item.isWatched, isFavorite: item.isFavorite, canManageFile: false, isOffline: item.isOffline, onRemoveFromCollection: onRemoveFromCollection, onMoveUp: onMoveUp, onMoveDown: onMoveDown) }
+    }
+}
+
+/// 16:9 backdrop spotlight card used in "每日精选" when `dailyPicksStyle == .landscape` to break vertical-poster monotony.
+struct FeaturedPickCard: View {
+    let item: MediaLibrary.LibraryItem
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        switch item {
+        case .movie(let m):
+            let effectiveOffline = m.isOffline && !model.isDownloaded(movieID: m.id)
+            let subtitle = [m.movie.year.map(String.init), formatRuntime(minutes: m.movie.runtime)].compactMap { $0 }.joined(separator: " · ")
+            LandscapeCard(
+                source: m.movie.backdropSource,
+                fallbacks: [m.movie.posterSource],
+                title: m.movie.title,
+                subtitle: subtitle.isEmpty ? nil : subtitle,
+                progress: m.playback?.progress,
+                rating: m.movie.rating,
+                specBadge: primarySpecBadge(resolution: m.resolution, hdrType: m.hdrType),
+                offline: effectiveOffline,
+                width: 316,
+                onPlay: { model.play(.movie(m.id)) },
+                onInfo: { model.path.append(.movie(m.id)) }
+            )
+            .contextMenu { LibraryItemMenu(ref: .movie(m.id), watched: m.isWatched, isFavorite: m.isFavorite, canManageFile: !m.isOffline, isOffline: effectiveOffline) }
+        case .series(let s):
+            let subtitle = [s.series.year.map(String.init), "\(s.episodeCount) 集"].compactMap { $0 }.joined(separator: " · ")
+            LandscapeCard(
+                source: s.series.backdropSource,
+                fallbacks: [s.series.posterSource],
+                title: s.series.title,
+                subtitle: subtitle,
+                rating: s.series.rating,
+                offline: s.isOffline,
+                width: 316,
+                onPlay: {
+                    Task {
+                        if let next = await model.nextEpisodeToPlay(seriesID: s.id) {
+                            let queue = await model.followingEpisodes(after: next.id)
+                            model.play(.episode(next.id), queue: queue)
+                        } else {
+                            model.path.append(.series(s.id))
+                        }
+                    }
+                },
+                onInfo: { model.path.append(.series(s.id)) }
+            )
+            .contextMenu { LibraryItemMenu(ref: .series(s.id), watched: s.isWatched, isFavorite: s.isFavorite, canManageFile: false, isOffline: s.isOffline) }
+        }
     }
 }
 

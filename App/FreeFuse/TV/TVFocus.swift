@@ -45,19 +45,29 @@ enum TVAction: Hashable {
     case toggleSort
     case toggleSortDirection
     case toggleBrowseStyle
+    case openSourcePriority
     case exitTV
     case none
 }
 
 /// Layout style for a `TVRow`.
 enum TVRowStyle {
-    case landscape, poster, grid, coverflow, buttons, pills, keys, setting
+    case hero, landscape, poster, grid, coverflow, buttons, pills, keys, setting
+}
+
+/// Which control in the top navigation bar has focus when `focusRow == -1`.
+enum TVTopBarTarget: Equatable {
+    case tab
+    case sourceDropdown
+    case desktopButton
 }
 
 /// Focusable item in TV mode.
 struct TVItem: Identifiable, Hashable {
     var id: String
     var title: String
+    /// Secondary / original title (e.g. English name alongside Chinese title in Cover Flow).
+    var originalTitle: String? = nil
     var subtitle: String? = nil
     var image: ArtworkSource? = nil
     /// Full-screen background while focused.
@@ -67,6 +77,8 @@ struct TVItem: Identifiable, Hashable {
     var overview: String? = nil
     var meta: String? = nil
     var badges: [String] = []
+    var ratingText: String? = nil
+    var heroBadge: String? = nil
     var progress: Double? = nil
     var watched = false
     var unwatchedCount: Int? = nil
@@ -76,6 +88,19 @@ struct TVItem: Identifiable, Hashable {
     var selected = false           // pills / toggles
     var dimmed = false
     var action: TVAction = .none
+    var detailAction: TVAction? = nil
+
+    /// Non-duplicate secondary title (normalizes width, punctuation & whitespace so near-duplicates don't repeat).
+    var distinctOriginalTitle: String? {
+        guard let orig = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !orig.isEmpty else { return nil }
+        func normalize(_ s: String) -> String {
+            let half = s.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? s
+            return half.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
+        }
+        let a = normalize(title)
+        let b = normalize(orig)
+        return (b.isEmpty || a == b) ? nil : orig
+    }
 }
 
 /// A horizontal shelf, 2D grid, pill bar, button strip, keyboard row, or setting row.
@@ -105,25 +130,44 @@ extension TVMode {
     /// Moves focus in 2D across the tab bar, shelves, and `.grid` rows.
     func moveFocus(dRow: Int = 0, dCol: Int = 0) {
         if focusRow == -1 {
-            // Tab bar.
-            if dRow > 0, !rows.isEmpty {
-                desktopButtonFocused = false
-                focusRow = 0
-                focusCol = rows[0].items.isEmpty ? 0 : min(memory(0), rows[0].items.count - 1)
-            } else if desktopButtonFocused {
-                if dCol < 0 { desktopButtonFocused = false }
-            } else if dCol != 0, let i = visibleTabs.firstIndex(of: tab) {
-                let n = i + dCol
-                if n >= visibleTabs.count {
-                    desktopButtonFocused = true
-                } else if n >= 0 {
-                    select(tab: visibleTabs[n])
+            // Top bar: visibleTabs -> [sourceDropdown (non-demo)] -> desktopButton.
+            if dRow > 0 {
+                topBarTarget = .tab
+                if screen == .tab(.search) {
+                    focusRow = 0
+                } else if let firstNonEmpty = rows.firstIndex(where: { !$0.items.isEmpty }) {
+                    focusRow = firstNonEmpty
+                    focusCol = min(memory(firstNonEmpty), rows[firstNonEmpty].items.count - 1)
+                }
+                return
+            }
+            if dCol != 0 {
+                switch topBarTarget {
+                case .desktopButton:
+                    if dCol < 0 {
+                        topBarTarget = showsSourceButton ? .sourceDropdown : .tab
+                    }
+                case .sourceDropdown:
+                    if dCol > 0 {
+                        topBarTarget = .desktopButton
+                    } else {
+                        topBarTarget = .tab
+                    }
+                case .tab:
+                    if let i = visibleTabs.firstIndex(of: tab) {
+                        let n = i + dCol
+                        if n >= visibleTabs.count {
+                            topBarTarget = showsSourceButton ? .sourceDropdown : .desktopButton
+                        } else if n >= 0 {
+                            select(tab: visibleTabs[n])
+                        }
+                    }
                 }
             }
             return
         }
 
-        desktopButtonFocused = false
+        topBarTarget = .tab
         guard rows.indices.contains(focusRow) else { return }
         let currentRow = rows[focusRow]
 
@@ -188,6 +232,7 @@ extension TVMode {
         if target < 0 {
             if isTabScreen {
                 remember()
+                topBarTarget = .tab
                 focusRow = -1
             }
             return

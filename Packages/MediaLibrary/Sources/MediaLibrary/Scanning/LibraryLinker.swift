@@ -6,6 +6,7 @@ enum LibraryLinker {
     struct Result {
         var movieIDs: Set<Int64> = []
         var seriesIDs: Set<Int64> = []
+        var createdEpisodeSeriesIDs: Set<Int64> = []
     }
 
     /// Links a file that has no link yet. Returns the works it touched.
@@ -30,10 +31,11 @@ enum LibraryLinker {
             let seasonNumber = parsed.season ?? 1
             let season = try findOrCreateSeason(seriesID: seriesID, number: seasonNumber, in: db)
             for number in parsed.episodes {
-                let episode = try findOrCreateEpisode(seriesID: seriesID, season: season, number: number,
-                                                      title: parsed.episodes.count == 1 ? parsed.episodeTitle : nil,
-                                                      airDate: parsed.episodes.count == 1 ? parsed.airDate : nil,
-                                                      in: db)
+                let (episode, created) = try findOrCreateEpisode(seriesID: seriesID, season: season, number: number,
+                                                                 title: parsed.episodes.count == 1 ? parsed.episodeTitle : nil,
+                                                                 airDate: parsed.episodes.count == 1 ? parsed.airDate : nil,
+                                                                 in: db)
+                if created { result.createdEpisodeSeriesIDs.insert(seriesID) }
                 guard let episodeID = episode.id else { continue }
                 let hasPrimary = try FileLink.filter(Column("episodeID") == episodeID).fetchCount(db) > 0
                 try FileLink(mediaFileID: fileID, episodeID: episodeID,
@@ -149,7 +151,7 @@ enum LibraryLinker {
     }
 
     static func findOrCreateEpisode(seriesID: Int64, season: Season, number: Int, title: String?,
-                                    airDate: String? = nil, in db: Database) throws -> Episode {
+                                    airDate: String? = nil, in db: Database) throws -> (episode: Episode, created: Bool) {
         if var e = try Episode.filter(Column("seriesID") == seriesID && Column("seasonNumber") == season.seasonNumber
                                       && Column("episodeNumber") == number).fetchOne(db) {
             if e.airDate == nil, let airDate {
@@ -157,10 +159,11 @@ enum LibraryLinker {
                 e.updatedAt = Date()
                 try e.update(db)
             }
-            return e
+            return (e, false)
         }
-        return try Episode(seriesID: seriesID, seasonID: season.id!, seasonNumber: season.seasonNumber,
-                           episodeNumber: number, title: title, airDate: airDate).insertAndFetch(db)
+        let created = try Episode(seriesID: seriesID, seasonID: season.id!, seasonNumber: season.seasonNumber,
+                                  episodeNumber: number, title: title, airDate: airDate).insertAndFetch(db)
+        return (created, true)
     }
 }
 

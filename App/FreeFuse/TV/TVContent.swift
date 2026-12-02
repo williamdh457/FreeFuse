@@ -22,19 +22,17 @@ enum TVContent {
         let scope = model.resolvedScope
         switch screen {
         case .tab(.search):
-            var rows = [keyboardRow()]
             let q = query.trimmingCharacters(in: .whitespaces)
-            if !q.isEmpty {
-                let results = (try? await store.search(q, limit: 60, scope: scope)) ?? []
-                rows.append(TVRow(id: "q", title: nil, style: .grid, items: results.map { r in
-                    let src: ArtworkSource = .library(r.ref, url: r.posterURL, path: r.posterPath)
-                    return TVItem(id: "q-\(r.id)", title: r.title, subtitle: r.year.map(String.init),
-                                  image: src, wash: src,
-                                  meta: [r.kind == .movie ? "电影" : "电视节目", r.year.map(String.init)].compactMap { $0 }.joined(separator: " · "),
-                                  action: r.kind == .movie ? .openMovie(r.itemID) : .openSeries(r.itemID))
-                }))
+            guard !q.isEmpty else { return Built(rows: []) }
+            let results = (try? await store.search(q, limit: 60, scope: scope)) ?? []
+            let items = results.map { r in
+                let src: ArtworkSource = .library(r.ref, url: r.posterURL, path: r.posterPath)
+                return TVItem(id: "q-\(r.id)", title: r.title, originalTitle: r.originalTitle, subtitle: r.year.map(String.init),
+                              image: src, wash: src,
+                              meta: [r.kind == .movie ? "电影" : "电视节目", r.year.map(String.init)].compactMap { $0 }.joined(separator: " · "),
+                              action: r.kind == .movie ? .openMovie(r.itemID) : .openSeries(r.itemID))
             }
-            return Built(rows: rows)
+            return Built(rows: [TVRow(id: "q", title: nil, style: .grid, items: items)])
 
         case .tab(.settings):
             return Built(rows: settingsRows())
@@ -49,51 +47,43 @@ enum TVContent {
             case .releaseDate: .releaseDate
             }
             let all = onlineFirst((try? await store.movies(filter: MovieFilter(scope: scope), sort: sort, ascending: TVMode.shared.sortAscending)) ?? [], isOffline: \.isOffline)
-            ArtworkLoader.shared.prefetch(all.map(\.movie.posterSource))
-            let sources = sourceRow()
-            let selectedSource = sources.items.firstIndex(where: \.selected) ?? 0
+            ArtworkLoader.shared.prefetch(all.map(\.movie.posterSource), maxPixel: TVCoverFlowController.artworkMaxPixel)
             let style: TVRowStyle = TVMode.shared.browseStyle == .coverFlow ? .coverflow : .grid
-            return Built(rows: [sources, TVRow(id: "mv", title: nil, style: style, items: all.map(movieItem))],
-                         initialRow: 1, initialCol: 0,
-                         columnHints: ["sources": selectedSource])
+            return Built(rows: [TVRow(id: "mv", title: nil, style: style, items: all.map(movieItem))],
+                         initialRow: 0, initialCol: 0)
 
         case .tab(.shows):
-            var all = (try? await store.allSeries(scope: scope)) ?? []
+            let order = TVMode.shared.sortOrder
             let asc = TVMode.shared.sortAscending
-            switch TVMode.shared.sortOrder {
-            case .title:
-                if !asc {
-                    all.sort { $0.series.title.localizedStandardCompare($1.series.title) == .orderedDescending }
-                }
-            case .dateAdded:
-                all.sort {
-                    let a = $0.lastEpisodeAddedAt ?? .distantPast
-                    let b = $1.lastEpisodeAddedAt ?? .distantPast
-                    return asc ? a > b : a < b
-                }
-            case .releaseDate:
-                all.sort {
-                    let a = $0.series.year ?? 0
-                    let b = $1.series.year ?? 0
-                    return asc ? a > b : a < b
-                }
-            }
+            var all = (try? await store.allSeries(scope: scope)) ?? []
+            all = sortSeries(all, by: order, ascending: asc)
             all = onlineFirst(all, isOffline: \.isOffline)
-            ArtworkLoader.shared.prefetch(all.map(\.series.posterSource))
-            let sources = sourceRow()
-            let selectedSource = sources.items.firstIndex(where: \.selected) ?? 0
+            ArtworkLoader.shared.prefetch(all.map(\.series.posterSource), maxPixel: TVCoverFlowController.artworkMaxPixel)
             let style: TVRowStyle = TVMode.shared.browseStyle == .coverFlow ? .coverflow : .grid
-            return Built(rows: [sources, TVRow(id: "tv", title: nil, style: .coverflow == style ? .coverflow : .grid, items: all.map(seriesItem))],
-                         initialRow: 1, initialCol: 0,
-                         columnHints: ["sources": selectedSource])
+            return Built(rows: [TVRow(id: "tv", title: nil, style: style, items: all.map(seriesItem))],
+                         initialRow: 0, initialCol: 0)
 
         case .tab(.watchlist):
-            let items = onlineFirst((try? await store.watchlist(scope: scope)) ?? [], isOffline: \.isOffline).map(item)
-            return Built(rows: [TVRow(id: "wl", title: nil, style: .grid, items: items)])
+            let order = TVMode.shared.sortOrder
+            let asc = TVMode.shared.sortAscending
+            let fetched = (try? await store.watchlist(scope: scope)) ?? []
+            let raw = onlineFirst(sortLibraryItems(fetched, by: order, ascending: asc), isOffline: \.isOffline)
+            let items = raw.map(item)
+            ArtworkLoader.shared.prefetch(items.compactMap(\.image), maxPixel: TVCoverFlowController.artworkMaxPixel)
+            let style: TVRowStyle = TVMode.shared.browseStyle == .coverFlow ? .coverflow : .grid
+            return Built(rows: [TVRow(id: "wl", title: nil, style: style, items: items)],
+                         initialRow: 0, initialCol: 0)
 
         case .tab(.favorites):
-            let items = onlineFirst((try? await store.favorites(scope: scope)) ?? [], isOffline: \.isOffline).map(item)
-            return Built(rows: [TVRow(id: "fav", title: nil, style: .grid, items: items)])
+            let order = TVMode.shared.sortOrder
+            let asc = TVMode.shared.sortAscending
+            let fetched = (try? await store.favorites(scope: scope)) ?? []
+            let raw = onlineFirst(sortLibraryItems(fetched, by: order, ascending: asc), isOffline: \.isOffline)
+            let items = raw.map(item)
+            ArtworkLoader.shared.prefetch(items.compactMap(\.image), maxPixel: TVCoverFlowController.artworkMaxPixel)
+            let style: TVRowStyle = TVMode.shared.browseStyle == .coverFlow ? .coverflow : .grid
+            return Built(rows: [TVRow(id: "fav", title: nil, style: style, items: items)],
+                         initialRow: 0, initialCol: 0)
 
         case .movie(let id):
             return await movie(id)
@@ -127,6 +117,47 @@ enum TVContent {
         let fav = await favTask ?? []
 
         var rows: [TVRow] = []
+        var heroCandidates: [(dedupeKey: String, item: TVItem)] = []
+        var seenHero = Set<String>()
+
+        func appendHero(_ dedupeKey: String, _ base: TVItem, eyebrow: String) {
+            guard heroCandidates.count < 6, !seenHero.contains(dedupeKey) else { return }
+            seenHero.insert(dedupeKey)
+            var h = base
+            h.id = "hero-\(base.id)"
+            h.heroBadge = eyebrow
+            heroCandidates.append((dedupeKey, h))
+        }
+
+        // 1) Prioritize Continue Watching (up to 3) so the user can resume immediately from the Hero.
+        for c in cw.prefix(3) {
+            let tvItem = item(c)
+            let key: String = switch c.content {
+            case .movie(let m): "movie-\(m.id ?? 0)"
+            case .episode(_, let s): "series-\(s.id ?? 0)"
+            }
+            appendHero(key, tvItem, eyebrow: c.isUpNext ? "下一集" : "继续观看")
+        }
+        // 2) Fill remaining Hero slots with backdrop-rich Daily Picks & Recent Additions.
+        let pickItems = picks.map { ($0.id, item($0), "每日精选") }
+        let recentMovieItems = rm.map { ("movie-\($0.id)", movieItem($0), "最近添加的电影") }
+        let recentSeriesItems = rs.map { ("series-\($0.id)", seriesItem($0), "最近更新的剧集") }
+        let pool = pickItems + recentMovieItems + recentSeriesItems
+        for entry in pool where entry.1.backdrop?.hasContent == true {
+            appendHero(entry.0, entry.1, eyebrow: entry.2)
+        }
+        for entry in pool {
+            appendHero(entry.0, entry.1, eyebrow: entry.2)
+        }
+        if heroCandidates.isEmpty {
+            for l in (wl + fav).prefix(6) {
+                appendHero(l.id, item(l), eyebrow: "精选推荐")
+            }
+        }
+        if !heroCandidates.isEmpty {
+            rows.append(TVRow(id: "hero", title: nil, style: .hero, items: heroCandidates.map(\.item)))
+        }
+
         for homeRow in prefs.visibleHomeRows {
             switch homeRow {
             case .continueWatching:
@@ -164,87 +195,119 @@ enum TVContent {
         return Built(rows: rows)
     }
 
-    // MARK: Source pills
+    // MARK: Compact Source Dropdown (replaces old sprawling TVSourceBar)
 
-    /// "全部来源" plus one pill per library / share, plus sort pills. The same `LibraryScope` the
-    /// desktop switcher writes, so choosing a source in TV mode is the same state the rest of the app sees.
-    static func sourceRow() -> TVRow {
+    /// Items for the top-right compact source & view dropdown, ordered by the user's global source priority.
+    static func sourceDropdownItems(includeBrowseOptions: Bool) -> (items: [TVItem], utilityStartIndex: Int) {
         let model = AppModel.shared
         var items: [TVItem] = [
-            TVItem(id: "scope-all", title: "全部来源", symbol: "square.stack.3d.up",
-                   selected: model.scope == .all, action: .scope(.all))
+            TVItem(id: "scope-all", title: "聚合全部来源", subtitle: "合并展示所有已入库来源",
+                   symbol: "square.stack.3d.up", selected: model.scope == .all, action: .scope(.all))
         ]
 
-        // Group the library rows by connection so a multi-library server also gets an "all libraries"
-        // choice. Shares and cloud drives have a single entry.
         var grouped: [UUID: [LibraryScopeEntry]] = [:]
         for entry in model.scopeEntries { grouped[entry.connectionID, default: []].append(entry) }
-        let ordered = model.sources.filter { grouped[$0.id] != nil }
+        let ordered = model.sources.filter(\.includedInLibrary)
 
-        for source in ordered {
-            let entries = (grouped[source.id] ?? []).sorted { $0.name < $1.name }
+        for (idx, source) in ordered.enumerated() {
+            let entries = (grouped[source.id] ?? []).filter { !$0.libraryID.isEmpty }.sorted {
+                $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
             let offline = model.availability[source.id]?.isOffline == true
-            let suffix = offline ? "（离线）" : ""
+            let priorityHint = idx == 0 ? "首选来源" : "优先级 #\(idx + 1)"
+            let statusNote = offline ? "\(priorityHint) · 离线" : priorityHint
+
             if source.kind.isMediaServer, entries.count > 1 {
-                let scope = LibraryScope.connection(source.id)
-                items.append(TVItem(id: "scope-conn-\(source.id)", title: source.displayName + " · 全部" + suffix,
-                                   symbol: source.symbol, selected: model.scope == scope, action: .scope(scope)))
+                let connScope = LibraryScope.connection(source.id)
+                items.append(TVItem(id: "scope-conn-\(source.id)",
+                                    title: source.displayName + " · 全部资料库",
+                                    subtitle: statusNote,
+                                    symbol: source.symbol,
+                                    selected: model.scope == connScope,
+                                    action: .scope(connScope)))
                 for entry in entries {
-                    let scope = LibraryScope.library(source.id, entry.libraryID)
-                    items.append(TVItem(id: "scope-\(entry.sourceID)", title: entry.name + suffix,
-                                       symbol: "folder", selected: model.scope == scope, action: .scope(scope)))
+                    let libScope = LibraryScope.library(source.id, entry.libraryID)
+                    items.append(TVItem(id: "scope-\(entry.sourceID)",
+                                        title: "    \(entry.name)",
+                                        subtitle: source.displayName + (offline ? "（离线）" : ""),
+                                        symbol: "folder",
+                                        selected: model.scope == libScope,
+                                        action: .scope(libScope)))
                 }
             } else {
-                let scope = LibraryScope.connection(source.id)
-                items.append(TVItem(id: "scope-conn-\(source.id)", title: source.displayName + suffix,
-                                   symbol: source.symbol, selected: model.scope == scope, action: .scope(scope)))
+                let connScope = LibraryScope.connection(source.id)
+                items.append(TVItem(id: "scope-conn-\(source.id)",
+                                    title: source.displayName,
+                                    subtitle: statusNote,
+                                    symbol: source.symbol,
+                                    selected: model.scope == connScope,
+                                    action: .scope(connScope)))
             }
         }
 
-        let tv = TVMode.shared
-        items.append(TVItem(id: "browse-style",
-                            title: tv.browseStyle == .coverFlow ? "海报墙" : "3D 封面流",
-                            symbol: tv.browseStyle == .coverFlow ? "square.grid.3x2" : "rectangle.stack",
-                            action: .toggleBrowseStyle))
-        items.append(TVItem(id: "sort-order", title: tv.sortOrder.title, symbol: "arrow.up.arrow.down", action: .toggleSort))
-        items.append(TVItem(id: "sort-dir", title: tv.sortAscending ? "升序" : "降序",
-                            symbol: tv.sortAscending ? "arrow.up" : "arrow.down", action: .toggleSortDirection))
-        return TVRow(id: "sources", title: nil, style: .pills, items: items)
+        let utilityStart = items.count
+        if includeBrowseOptions {
+            let tv = TVMode.shared
+            items.append(TVItem(id: "browse-style",
+                                title: tv.browseStyle == .coverFlow ? "切换为海报墙" : "切换为 3D 封面流",
+                                symbol: tv.browseStyle == .coverFlow ? "square.grid.3x2" : "rectangle.stack",
+                                action: .toggleBrowseStyle))
+            items.append(TVItem(id: "sort-order",
+                                title: "排序方式：\(tv.sortOrder.title)",
+                                symbol: "arrow.up.arrow.down",
+                                action: .toggleSort))
+            items.append(TVItem(id: "sort-dir",
+                                title: tv.sortAscending ? "排序方向：升序" : "排序方向：降序",
+                                symbol: tv.sortAscending ? "arrow.up" : "arrow.down",
+                                action: .toggleSortDirection))
+        }
+        items.append(TVItem(id: "hide-offline",
+                            title: model.hideOffline ? "显示离线影片" : "隐藏离线影片",
+                            symbol: model.hideOffline ? "eye" : "eye.slash",
+                            selected: model.hideOffline,
+                            action: .setting("hideOffline")))
+        return (items, utilityStart)
     }
 
-    // MARK: Search keyboard / settings
-
-    /// tvOS-style single-row keyboard: voice first, then letters, digits and editing keys.
-    static func keyboardRow() -> TVRow {
-        var keys = [TVItem(id: "k-voice", title: "语音", symbol: "mic.fill", action: .voice)]
-        keys += "abcdefghijklmnopqrstuvwxyz0123456789".map { c in TVItem(id: "k-\(c)", title: String(c), action: .key(String(c))) }
-        keys += [TVItem(id: "k-space", title: "空格", symbol: "space", action: .key(" ")),
-                 TVItem(id: "k-del", title: "删除", symbol: "delete.left", action: .backspace),
-                 TVItem(id: "k-clear", title: "清空", symbol: "xmark", action: .clearQuery)]
-        return TVRow(id: "keys", title: nil, style: .keys, items: keys)
-    }
+    // MARK: Settings
 
     static func settingsRows() -> [TVRow] {
         let model = AppModel.shared
         let p = model.prefs
-        func row(_ id: String, _ title: String, _ value: String, _ action: TVAction) -> TVRow {
-            TVRow(id: "set-\(id)", title: nil, style: .setting, items: [TVItem(id: id, title: title, subtitle: value, action: action)])
+        func row(_ id: String, _ title: String, _ value: String, _ symbol: String, _ desc: String, _ action: TVAction) -> TVRow {
+            TVRow(id: "set-\(id)", title: nil, style: .setting,
+                  items: [TVItem(id: id, title: title, subtitle: value, overview: desc, symbol: symbol, action: action)])
         }
-        let remote = RemoteInput.shared.hidAccess ? "已连接" : "未授权输入监控（主页/返回/菜单键不可用）"
-        let mic = VoiceDictation.miRemoteHelperRunning() ? "遥控器麦克风（MiRemote）" : "Mac 麦克风（MiRemote 未运行）"
+        let remote = RemoteInput.shared.hidAccess ? "已连接" : "未授权输入监控"
+        let mic = VoiceDictation.miRemoteHelperRunning() ? "遥控器麦克风" : "Mac 麦克风"
+        let topSource = model.sources.first(where: \.includedInLibrary)?.displayName ?? (model.sources.isEmpty ? "未添加" : "未入库")
         return [
-            row("ratings", "显示外部评分", p.showExternalRatings ? "开" : "关", .setting("ratings")),
-            row("spoilers", "防剧透（隐藏未看剧集简介）", p.hideSpoilers ? "开" : "关", .setting("spoilers")),
-            row("watched", "显示已观看标记", p.watchedIndicators ? "开" : "关", .setting("watched")),
-            row("resume", "打开看过一半的视频", [.ask: "每次询问", .resume: "自动继续", .restart: "从头播放"][p.resumeMode] ?? "", .setting("resume")),
-            row("sort", "默认排序", p.sortOrder.title, .setting("sort")),
-            row("browseStyle", "电影与剧集浏览样式", TVMode.shared.browseStyle.title, .setting("browseStyle")),
-            row("coverShape", "3D 封面流比例", TVMode.shared.coverShape.title, .setting("coverShape")),
-            row("hideOffline", "隐藏离线影片", model.hideOffline ? "开" : "关", .setting("hideOffline")),
-            row("skipIntros", "跳过片头", p.skipIntros.title, .setting("skipIntros")),
-            row("remote", "遥控器", remote, .none),
-            row("mic", "语音输入", mic, .none),
-            row("exit", "退出 TV 模式", "", .exitTV),
+            row("sourcePriority", "来源优先级排序", topSource, "list.number",
+                "调整媒体来源先后顺序。第 1 位作为默认打开的首选来源，聚合模式下同片多版本也会优先播放靠前的来源。", .openSourcePriority),
+            row("browseStyle", "浏览样式", TVMode.shared.browseStyle.title, "rectangle.stack",
+                "在经典 iPod 3D 封面流与平面海报墙之间切换（电影、电视节目、收藏与稍后观看通用）。", .setting("browseStyle")),
+            row("coverShape", "3D 封面比例", TVMode.shared.coverShape.title, "aspectratio",
+                "选择 3D 封面流卡片采用电影海报（2:3）或经典专辑方形（1:1）。", .setting("coverShape")),
+            row("sort", "默认排序", p.sortOrder.title, "arrow.up.arrow.down",
+                "决定电影与剧集列表的默认排列顺序。", .setting("sort")),
+            row("hideOffline", "隐藏离线影片", model.hideOffline ? "开" : "关", "eye.slash",
+                "当外接硬盘未连接或服务器离线时，隐藏仅存于离线来源的条目。", .setting("hideOffline")),
+            row("ratings", "显示外部评分", p.showExternalRatings ? "开" : "关", "star.bubble",
+                "在详情页与翻面卡片上展示 TMDB、IMDb、豆瓣等评分信息。", .setting("ratings")),
+            row("spoilers", "防剧透", p.hideSpoilers ? "开" : "关", "theatermasks",
+                "自动隐藏未观看剧集的剧情简介并模糊剧照，避免剧透。", .setting("spoilers")),
+            row("watched", "已观看标记", p.watchedIndicators ? "开" : "关", "checkmark.circle",
+                "在海报与分集列表中显示已看状态和未看集数。", .setting("watched")),
+            row("resume", "续播行为", [.ask: "每次询问", .resume: "自动继续", .restart: "从头播放"][p.resumeMode] ?? "", "play.circle",
+                "打开看过一半的影片时，决定自动续播、从头播放还是每次询问。", .setting("resume")),
+            row("skipIntros", "跳过片头", p.skipIntros.title, "forward.end",
+                "自动或手动一键跳过剧集片头。", .setting("skipIntros")),
+            row("remote", "遥控器状态", remote, "appletvremote.gen4",
+                "蓝牙遥控器 HID 输入监控状态。未授权时主页/返回/菜单键可能无法拦截。", .none),
+            row("mic", "语音输入", mic, "mic.fill",
+                "按语音键进行听写搜索时使用的麦克风来源。", .none),
+            row("exit", "退出 TV 模式", "", "macwindow",
+                "关闭 TV 界面并回到桌面窗口（快捷键 ⌃⌘T）。", .exitTV),
         ]
     }
 
@@ -284,19 +347,27 @@ enum TVContent {
         let blur = hideSpoilers && c.isUpNext
         switch c.content {
         case .movie(let m):
-            return TVItem(id: "cw-m\(m.id ?? 0)", title: m.title, subtitle: c.isUpNext ? "下一部" : remaining(c),
+            return TVItem(id: "cw-m\(m.id ?? 0)", title: m.title, originalTitle: m.originalTitle, subtitle: c.isUpNext ? "下一部" : remaining(c),
                           image: m.heroBackdrop ?? m.posterSource, backdrop: m.heroBackdrop, wash: m.posterSource, logo: m.logo,
                           overview: blur ? nil : m.overview,
-                          meta: m.year.map(String.init), progress: c.isUpNext ? nil : c.playback?.progress,
+                          meta: [m.year.map(String.init), formatRuntime(minutes: m.runtime)].compactMap { $0 }.joined(separator: " · "),
+                          ratingText: formatRating(m.rating),
+                          heroBadge: c.isUpNext ? "下一部" : "继续观看",
+                          progress: c.isUpNext ? nil : c.playback?.progress,
                           isOffline: c.isOffline, blur: blur, dimmed: c.isOffline,
-                          action: .play(c.ref, start: nil))
+                          action: .play(c.ref, start: nil),
+                          detailAction: m.id.map(TVAction.openMovie))
         case .episode(let e, let s):
-            return TVItem(id: "cw-e\(e.id ?? 0)", title: s.title, subtitle: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
+            return TVItem(id: "cw-e\(e.id ?? 0)", title: s.title, originalTitle: s.originalTitle, subtitle: "S\(e.seasonNumber) • E\(e.episodeNumber)" + (e.title.map { " - \($0)" } ?? ""),
                           image: e.stillSource, backdrop: s.heroBackdrop, wash: s.posterSource, logo: s.logo,
-                          overview: blur ? nil : e.overview,
-                          meta: c.isUpNext ? "下一集" : remaining(c), progress: c.isUpNext ? nil : c.playback?.progress,
+                          overview: blur ? nil : (e.overview ?? s.overview),
+                          meta: c.isUpNext ? "下一集" : remaining(c),
+                          ratingText: formatRating(s.rating),
+                          heroBadge: c.isUpNext ? "下一集" : "继续观看",
+                          progress: c.isUpNext ? nil : c.playback?.progress,
                           isOffline: c.isOffline, blur: blur, dimmed: c.isOffline,
-                          action: .playEpisode(e.id ?? -1, start: nil))
+                          action: .playEpisode(e.id ?? -1, start: nil),
+                          detailAction: s.id.map(TVAction.openSeries))
         }
     }
 
@@ -308,21 +379,35 @@ enum TVContent {
     }
 
     static func movieItem(_ m: MovieListItem) -> TVItem {
-        TVItem(id: "m\(m.id)", title: m.movie.title, subtitle: m.movie.year.map(String.init),
-               image: m.movie.posterSource, backdrop: m.movie.heroBackdrop, wash: m.movie.posterSource, logo: m.movie.logo,
-               overview: m.movie.overview,
-               meta: [m.movie.year.map(String.init), formatRuntime(minutes: m.movie.runtime)].compactMap { $0 }.joined(separator: " · "),
-               progress: m.playback?.progress, watched: m.isWatched, isOffline: m.isOffline, dimmed: m.isOffline,
-               action: .openMovie(m.id))
+        var badges: [String] = []
+        let res = m.resolution.displayName
+        if !res.isEmpty { badges.append(res) }
+        if m.hdrType != .sdr { badges.append(m.hdrType.displayName) }
+        return TVItem(id: "m\(m.id)", title: m.movie.title, originalTitle: m.movie.originalTitle, subtitle: m.movie.year.map(String.init),
+                      image: m.movie.posterSource, backdrop: m.movie.heroBackdrop, wash: m.movie.posterSource, logo: m.movie.logo,
+                      overview: m.movie.overview,
+                      meta: [m.movie.year.map(String.init), formatRuntime(minutes: m.movie.runtime)].compactMap { $0 }.joined(separator: " · "),
+                      badges: badges,
+                      ratingText: formatRating(m.movie.rating),
+                      progress: m.playback?.progress, watched: m.isWatched, isOffline: m.isOffline, dimmed: m.isOffline,
+                      action: .openMovie(m.id),
+                      detailAction: .openMovie(m.id))
     }
 
     static func seriesItem(_ s: SeriesListItem) -> TVItem {
-        TVItem(id: "s\(s.id)", title: s.series.title, subtitle: "\(s.episodeCount) 集",
+        TVItem(id: "s\(s.id)", title: s.series.title, originalTitle: s.series.originalTitle, subtitle: "\(s.episodeCount) 集",
                image: s.series.posterSource, backdrop: s.series.heroBackdrop, wash: s.series.posterSource, logo: s.series.logo,
                overview: s.series.overview,
                meta: [s.series.year.map(String.init), "\(s.episodeCount) 集"].compactMap { $0 }.joined(separator: " · "),
+               ratingText: formatRating(s.series.rating),
                watched: s.isWatched, unwatchedCount: s.unwatchedEpisodeCount, isOffline: s.isOffline, dimmed: s.isOffline,
-               action: .openSeries(s.id))
+               action: .openSeries(s.id),
+               detailAction: .openSeries(s.id))
+    }
+
+    private static func formatRating(_ rating: Double?) -> String? {
+        guard let rating, rating > 0 else { return nil }
+        return String(format: "%.1f", rating)
     }
 
     private static func remaining(_ c: ContinueWatchingItem) -> String? {
@@ -333,9 +418,10 @@ enum TVContent {
     // MARK: Detail screens
 
     static func movie(_ id: Int64) async -> Built {
-        let backend = AppModel.shared.backend
-        _ = await backend.enrichPresentation(.movie(id))
-        guard let d = try? await AppModel.shared.store.movieDetail(id: id) else { return Built(rows: []) }
+        let model = AppModel.shared
+        let scope = model.resolvedScope
+        _ = await model.backend.enrichPresentation(.movie(id))
+        guard let d = try? await model.store.movieDetail(id: id, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority) else { return Built(rows: []) }
         let ref = MediaItemRef.movie(id)
         let resume = d.playback.flatMap { !$0.isWatched && $0.position > 5 ? $0.position : nil }
         var buttons: [TVItem] = [
@@ -378,7 +464,8 @@ enum TVContent {
             let n = s.season.seasonNumber
             return TVItem(id: "season-\(n)", title: n == 0 ? "特别篇" : "第 \(n) 季", selected: n == season, action: .season(seriesID: id, number: n))
         }))
-        let episodes = (try? await model.store.episodes(seriesID: id, season: season)) ?? []
+        let scope = model.resolvedScope
+        let episodes = (try? await model.store.episodes(seriesID: id, season: season, prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)) ?? []
         let spoil = model.prefs.hideSpoilers
         rows.append(TVRow(id: "episodes-\(season)", title: nil, style: .landscape, items: episodes.map { e in
             let blurred = spoil && !e.isWatched
@@ -401,13 +488,104 @@ enum TVContent {
                               heading: next.map { "S\($0.episode.seasonNumber) • E\($0.episode.episodeNumber)" + ($0.episode.title.map { " - \($0)" } ?? "") },
                               meta: [d.series.year.map(String.init), "\(d.seasons.count) 季", d.genres.prefix(2).joined(separator: "、")]
                                 .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  "),
-                              badges: techBadges(for: next?.versions.first?.file, full: false),
+                              badges: techBadges(for: next?.versions.first(where: \.isPlayable)?.file ?? next?.versions.first?.file, full: false),
                               overview: (spoil && !(next?.isWatched ?? true) && resume == nil) ? d.series.overview : (next?.episode.overview ?? d.series.overview),
                               ratings: ratings)
         let epIndex = episodes.firstIndex { $0.id == next?.id }
         var built = Built(rows: rows, header: header)
         if let epIndex { built.columnHints["episodes-\(season)"] = epIndex }
         return built
+    }
+
+    // MARK: Unified Sorting Helpers
+
+    private static func compareTitle(_ a: String, _ b: String, ascending: Bool) -> Bool {
+        let cmp = a.localizedStandardCompare(b)
+        return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+    }
+
+    private static func releaseKey(date: String?, year: Int?) -> String? {
+        if let date, !date.isEmpty { return date }
+        return year.map { String(format: "%04d-12-31", $0) }
+    }
+
+    private static func compareRelease(_ a: String?, _ b: String?, fallbackTitleA: String, fallbackTitleB: String, ascending: Bool) -> Bool {
+        switch (a, b) {
+        case let (la?, lb?) where la != lb:
+            return ascending ? (la < lb) : (la > lb)
+        case (_?, nil):
+            return true
+        case (nil, _?):
+            return false
+        default:
+            return fallbackTitleA.localizedStandardCompare(fallbackTitleB) == .orderedAscending
+        }
+    }
+
+    private static func sortSeries(_ items: [SeriesListItem], by order: LibrarySortOrder, ascending: Bool) -> [SeriesListItem] {
+        items.sorted { lhs, rhs in
+            let titleA = lhs.series.sortTitle.isEmpty ? lhs.series.title : lhs.series.sortTitle
+            let titleB = rhs.series.sortTitle.isEmpty ? rhs.series.title : rhs.series.sortTitle
+            switch order {
+            case .title:
+                let cmp = titleA.localizedStandardCompare(titleB)
+                if cmp != .orderedSame {
+                    return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                }
+                let ya = lhs.series.year ?? 0
+                let yb = rhs.series.year ?? 0
+                if ya != yb { return ascending ? (ya < yb) : (ya > yb) }
+                return lhs.id < rhs.id
+            case .dateAdded:
+                let da = lhs.lastEpisodeAddedAt ?? lhs.series.addedAt
+                let db = rhs.lastEpisodeAddedAt ?? rhs.series.addedAt
+                if da != db { return ascending ? (da < db) : (da > db) }
+                return compareTitle(titleA, titleB, ascending: true)
+            case .releaseDate:
+                let ra = releaseKey(date: lhs.series.firstAirDate, year: lhs.series.year)
+                let rb = releaseKey(date: rhs.series.firstAirDate, year: rhs.series.year)
+                return compareRelease(ra, rb, fallbackTitleA: titleA, fallbackTitleB: titleB, ascending: ascending)
+            }
+        }
+    }
+
+    private static func sortLibraryItems(_ items: [MediaLibrary.LibraryItem], by order: LibrarySortOrder, ascending: Bool) -> [MediaLibrary.LibraryItem] {
+        func meta(_ item: MediaLibrary.LibraryItem) -> (sortTitle: String, addedAt: Date, release: String?, year: Int) {
+            switch item {
+            case .movie(let m):
+                let st = m.movie.sortTitle.isEmpty ? m.movie.title : m.movie.sortTitle
+                return (st, m.movie.addedAt, releaseKey(date: m.movie.releaseDate, year: m.movie.year), m.movie.year ?? 0)
+            case .series(let s):
+                let st = s.series.sortTitle.isEmpty ? s.series.title : s.series.sortTitle
+                return (st, s.lastEpisodeAddedAt ?? s.series.addedAt, releaseKey(date: s.series.firstAirDate, year: s.series.year), s.series.year ?? 0)
+            }
+        }
+        return items.sorted { lhs, rhs in
+            let a = meta(lhs)
+            let b = meta(rhs)
+            switch order {
+            case .title:
+                let cmp = a.sortTitle.localizedStandardCompare(b.sortTitle)
+                if cmp != .orderedSame {
+                    return ascending ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                }
+                if a.year != b.year { return ascending ? (a.year < b.year) : (a.year > b.year) }
+                return lhs.id < rhs.id
+            case .dateAdded:
+                if a.addedAt != b.addedAt { return ascending ? (a.addedAt < b.addedAt) : (a.addedAt > b.addedAt) }
+                return compareTitle(a.sortTitle, b.sortTitle, ascending: true)
+            case .releaseDate:
+                return compareRelease(a.release, b.release, fallbackTitleA: a.sortTitle, fallbackTitleB: b.sortTitle, ascending: ascending)
+            }
+        }
+    }
+
+    static func techBadgesPublic(for file: MediaFile?, full: Bool) -> [String] {
+        techBadges(for: file, full: full)
+    }
+
+    static func ratingsPublic(_ ref: MediaItemRef, base: Double?, source: String?, season: Int? = nil) async -> [HeroRating] {
+        await ratings(ref, base: base, source: source, season: season)
     }
 
     private static func techBadges(for file: MediaFile?, full: Bool) -> [String] {

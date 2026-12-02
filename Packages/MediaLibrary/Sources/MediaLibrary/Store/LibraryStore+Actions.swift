@@ -131,21 +131,19 @@ extension LibraryStore {
                     try state.update(db)
                 }
             case .episode(let id):
-                let existing = try PlaybackState.filter(Column("profileID") == owner).filter(Column("episodeID") == id).fetchOne(db)
-                let isInProgress = existing.map { state in
-                    state.position > 0 && state.lastPlayedAt != nil
-                        && (state.duration == nil || state.position < state.duration! * Self.watchedThreshold)
-                } ?? false
-                if isInProgress, var state = existing {
-                    state.hiddenFromContinueWatching = hidden
-                    state.updatedAt = now
-                    try state.update(db)
-                } else if let ep = try Episode.fetchOne(db, key: id) {
+                // Continue Watching shows at most one card per series; hiding an episode card hides
+                // all playback rows of that series so older half-watched episodes or same-timestamp
+                // watched episodes never resurface. Replaying any episode clears the flag on it.
+                if let ep = try Episode.fetchOne(db, key: id) {
                     try db.execute(sql: """
                         UPDATE playback_state
                         SET hiddenFromContinueWatching = ?, updatedAt = ?
                         WHERE profileID = ? AND episodeID IN (SELECT id FROM episode WHERE seriesID = ?)
                         """, arguments: [hidden, now, owner, ep.seriesID])
+                } else if var state = try PlaybackState.filter(Column("profileID") == owner).filter(Column("episodeID") == id).fetchOne(db) {
+                    state.hiddenFromContinueWatching = hidden
+                    state.updatedAt = now
+                    try state.update(db)
                 }
             case .series(let id):
                 try db.execute(sql: """
@@ -483,7 +481,7 @@ extension LibraryStore {
                             seriesID: seriesID, season: season, number: num,
                             title: epNumbers.count == 1 ? parsed.episodeTitle : nil,
                             airDate: epNumbers.count == 1 ? parsed.airDate : nil,
-                            in: db)
+                            in: db).episode
                         let hasPrimary = try FileLink.filter(Column("episodeID") == ep.id!).fetchCount(db) > 0
                         try FileLink(mediaFileID: file.id!, episodeID: ep.id!,
                                      versionLabel: link.versionLabel ?? file.derivedVersionLabel,

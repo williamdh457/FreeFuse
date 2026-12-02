@@ -133,6 +133,31 @@ struct StoreTests {
         }
         #expect(differentSomeDay)
         #expect(try await store.dailyPicks(count: 100, date: day).count == 8)   // 4 movies + 4 series
+
+        // Kind filter runs in SQL before prefix(count) so "movies only" / "shows only" fills requested count.
+        let moviesOnly = try await store.dailyPicks(count: 4, date: day, kind: .movies)
+        #expect(moviesOnly.count == 4)
+        #expect(moviesOnly.allSatisfy { if case .movie = $0 { true } else { false } })
+        let showsOnly = try await store.dailyPicks(count: 4, date: day, kind: .shows)
+        #expect(showsOnly.count == 4)
+        #expect(showsOnly.allSatisfy { if case .series = $0 { true } else { false } })
+
+        // Manual shuffle offset changes the order on the same day.
+        var shiftedDiffers = false
+        for offset in 1...6 where try await store.dailyPicks(count: 3, date: day, seedOffset: offset) != picks1 {
+            shiftedDiffers = true
+        }
+        #expect(shiftedDiffers)
+
+        // Watched movies are excluded when `excludeWatched == true`, included when `false`.
+        if case .movie(let firstMovie) = moviesOnly.first {
+            try await store.setWatched(.movie(firstMovie.id), watched: true)
+            let unwatchedOnly = try await store.dailyPicks(count: 10, date: day, kind: .movies, excludeWatched: true)
+            #expect(unwatchedOnly.count == 3)
+            #expect(!unwatchedOnly.contains { $0.ref == .movie(firstMovie.id) })
+            let includingWatched = try await store.dailyPicks(count: 10, date: day, kind: .movies, excludeWatched: false)
+            #expect(includingWatched.count == 4)
+        }
     }
 
     @Test func filtersAndSorting() async throws {
@@ -778,5 +803,104 @@ struct StoreTests {
         let rewatch = try await store.updatePlaybackProgressWithCompletion(.episode(ep.id), position: 100, duration: 1000)
         #expect(rewatch.state.isWatched == true)
         #expect(rewatch.reachedThreshold == false)
+    }
+
+    @Test func continueWatchingDeduplicatesMultipleInProgressEpisodesPerSeries() async throws {
+        let (_, store, _) = try await scanSamples()
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let shameless = try #require(try await store.allSeries().first { $0.series.title == "Shameless (US)" })
+        let bbEps = try await store.episodes(seriesID: bb.id, season: 1)
+        let shEps = try await store.episodes(seriesID: shameless.id, season: 1)
+        #expect(bbEps.count >= 3)
+        #expect(shEps.count >= 1)
+
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        // Older progress on another show, followed by 3 different in-progress episodes of Breaking Bad.
+        try await store.updatePlaybackProgress(.episode(shEps[0].id), position: 120, duration: 3000, at: t0)
+        try await store.updatePlaybackProgress(.episode(bbEps[0].id), position: 100, duration: 3000, at: t0.addingTimeInterval(60))
+        try await store.updatePlaybackProgress(.episode(bbEps[2].id), position: 200, duration: 3000, at: t0.addingTimeInterval(120))
+        try await store.updatePlaybackProgress(.episode(bbEps[1].id), position: 300, duration: 3000, at: t0.addingTimeInterval(180))
+
+        // Limit = 2 must return BOTH shows (Breaking Bad's 3 half-watched episodes deduplicate to 1
+        // before applying `limit`, keeping only the most recently played episode: E2).
+        let cw = try await store.continueWatching(limit: 2)
+        #expect(cw.count == 2)
+        #expect(cw[0].ref == .episode(bbEps[1].id))
+        #expect(cw[0].isUpNext == false)
+        #expect(cw[1].ref == .episode(shEps[0].id))
+        #expect(cw[1].isUpNext == false)
+    }
+
+    @Test func continueWatchingPrefersNewerFinishedEpisodeUpNextOverOlderInProgress() async throws {
+        let (_, store, _) = try await scanSamples()
+        let bb = try #require(try await store.allSeries().first { $0.series.title == "Breaking Bad" })
+        let eps = try await store.episodes(seriesID: bb.id, season: 1)
+        #expect(eps.count >= 3)
+
+        let t0 = Date(timeIntervalSince1970: 2_100_000)
+        // E1 left half-watched earlier, then user skips ahead and finishes E2 later.
+        try await store.updatePlaybackProgress(.episode(eps[0].id), position: 120, duration: 3000, at: t0)
+        try await store.updatePlaybackProgress(.episode(eps[1].id), position: 2900, duration: 3000, at: t0.addingTimeInterval(300))
+
+        let cw = try await store.continueWatching(limit: 10)
+        #expect(cw.map(\.ref) == [.episode(eps[2].id)])
+        #expect(cw[0].isUpNext == true)
+
+        // Removing E1/E3 from Continue Watching must not resurrect older half-watched episodes.
+        try await store.removeFromContinueWatching(.episode(eps[1].id))
+        let afterHide = try await store.continueWatching(limit: 10)
+        #expect(afterHide.isEmpty)
+
+        // Same-timestamp two half-watched episodes: removing the shown card hides the whole series
+        // instead of resurrecting the sibling episode.
+        let tSame = Date(timeIntervalSince1970: 2_200_000)
+        try await store.updatePlaybackProgress(.episode(eps[0].id), position: 100, duration: 3000, at: tSame)
+        try await store.updatePlaybackProgress(.episode(eps[2].id), position: 200, duration: 3000, at: tSame)
+        let shownSame = try await store.continueWatching(limit: 10)
+        #expect(shownSame.count == 1)
+        try await store.removeFromContinueWatching(shownSame[0].ref)
+        #expect(try await store.continueWatching(limit: 10).isEmpty)
+    }
+
+    @Test func continueWatchingOfflineMidRewatchDoesNotPushUpNext() async throws {
+        let tmp = try TempDir()
+        defer { tmp.cleanup() }
+        let dir1 = tmp.url.appendingPathComponent("src1")
+        let dir2 = tmp.url.appendingPathComponent("src2")
+        try FileManager.default.createDirectory(at: dir1, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+        try tmp.file("src1/Show/Season 1/Show.S01E01.mkv")
+        try tmp.file("src2/Show/Season 1/Show.S01E02.mkv")
+
+        let db = try LibraryDatabase.inMemory()
+        let scanner = LibraryScanner(database: db, prober: CountingProber())
+        let store = LibraryStore(database: db)
+        let s1 = try await scanner.addLocalSource(name: "Disk1", path: dir1.path)
+        let s2 = try await scanner.addLocalSource(name: "Disk2", path: dir2.path)
+        _ = try await scanner.scanAndWait(sourceID: s1.id!)
+        _ = try await scanner.scanAndWait(sourceID: s2.id!)
+
+        let show = try #require(try await store.allSeries().first)
+        let eps = try await store.episodes(seriesID: show.id, season: 1)
+        #expect(eps.count == 2)
+        let e1 = eps[0]
+
+        let t0 = Date(timeIntervalSince1970: 2_300_000)
+        // Finish E1 (isWatched = true), then start re-watching E1 and pause halfway (isWatched remains true).
+        try await store.updatePlaybackProgress(.episode(e1.id), position: 2900, duration: 3000, at: t0)
+        try await store.updatePlaybackProgress(.episode(e1.id), position: 500, duration: 3000, at: t0.addingTimeInterval(120))
+
+        // Take Disk1 (E1) offline while Disk2 (E2) stays online.
+        try await store.setOnline(false, sourceIDs: [s1.id!])
+
+        // With hideOffline = true (Home default), E1 is hidden as offline and E2 must NOT be pushed as Up Next.
+        let cwHidden = try await store.continueWatching(limit: 10, scope: SourceScope(hideOffline: true))
+        #expect(cwHidden.isEmpty)
+
+        // When hideOffline = false, E1 itself appears as in-progress (offline), not E2 as Up Next.
+        let cwAll = try await store.continueWatching(limit: 10, scope: SourceScope(hideOffline: false))
+        #expect(cwAll.map(\.ref) == [.episode(e1.id)])
+        #expect(cwAll[0].isUpNext == false)
+        #expect(cwAll[0].isOffline == true)
     }
 }

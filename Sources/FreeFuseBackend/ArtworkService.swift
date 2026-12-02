@@ -131,13 +131,182 @@ extension FreeFuseBackend {
         return protected.first { bindings.contains($0.id.uuidString) }
     }
 
+    private func releaseEpisodeMetadataWaiter(seriesID: Int64, task: Task<Bool, Error>, waiterID: UUID) {
+        guard episodeMetadataTasks[seriesID] == task else { return }
+        guard var waiters = episodeMetadataTaskWaiters[seriesID], waiters.remove(waiterID) != nil else { return }
+        if waiters.isEmpty {
+            episodeMetadataTasks[seriesID] = nil
+            episodeMetadataTaskWaiters[seriesID] = nil
+            task.cancel()
+        } else {
+            episodeMetadataTaskWaiters[seriesID] = waiters
+        }
+    }
+
+    private func finishEpisodeMetadataTask(seriesID: Int64, task: Task<Bool, Error>) {
+        if episodeMetadataTasks[seriesID] == task {
+            episodeMetadataTasks[seriesID] = nil
+            episodeMetadataTaskWaiters[seriesID] = nil
+        }
+    }
+
+    /// Backfills online episode metadata / stills when opening a series that has newly added
+    /// episodes or evicted local still paths. Coalesces concurrent requests per `seriesID` and
+    /// uses a cooldown (5m on clean run, 30s on provider error, none on cancellation) so transient
+    /// offline failures recover automatically later.
+    public func ensureSeriesEpisodeMetadataIfNeeded(seriesID: Int64) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard configuration.onlineMetadata, metadataSettings.onlineMetadata else { return false }
+        let now = Date()
+        if let until = episodeMetadataCooldownUntil[seriesID], until > now { return false }
+
+        let task: Task<Bool, Error>
+        if let existing = episodeMetadataTasks[seriesID], !existing.isCancelled {
+            task = existing
+        } else {
+            let created = Task<Bool, Error> {
+                try Task.checkCancellation()
+                let outcome = try await self.metadata.refreshSeriesIfEpisodesIncompleteWithOutcome(id: seriesID)
+                try Task.checkCancellation()
+                if outcome.refreshed {
+                    let ttl: TimeInterval = outcome.errors.isEmpty ? 300 : 30
+                    self.episodeMetadataCooldownUntil[seriesID] = Date().addingTimeInterval(ttl)
+                    return outcome.updated
+                }
+                return false
+            }
+            episodeMetadataTasks[seriesID] = created
+            episodeMetadataTaskWaiters[seriesID] = []
+            task = created
+            Task { [weak self] in
+                _ = try? await created.value
+                await self?.finishEpisodeMetadataTask(seriesID: seriesID, task: created)
+            }
+        }
+        let waiterID = UUID()
+        episodeMetadataTaskWaiters[seriesID, default: []].insert(waiterID)
+        do {
+            return try await withTaskCancellationHandler {
+                defer { releaseEpisodeMetadataWaiter(seriesID: seriesID, task: task, waiterID: waiterID) }
+                return try await task.value
+            } onCancel: {
+                Task { await self.releaseEpisodeMetadataWaiter(seriesID: seriesID, task: task, waiterID: waiterID) }
+            }
+        } catch is CancellationError {
+            return false
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return false
+        } catch {
+            if !Task.isCancelled {
+                episodeMetadataCooldownUntil[seriesID] = Date().addingTimeInterval(30)
+            }
+            return false
+        }
+    }
+
+    private func cancelFrameExtractionWaiter(bucket: String, id: UUID) {
+        if var list = frameExtractionWaiters[bucket], let idx = list.firstIndex(where: { $0.id == id }) {
+            let removed = list.remove(at: idx)
+            if list.isEmpty { frameExtractionWaiters[bucket] = nil } else { frameExtractionWaiters[bucket] = list }
+            removed.cont.resume(throwing: CancellationError())
+        } else {
+            pendingFrameExtractionWaiters.remove(id)
+        }
+    }
+
+    private func enqueueFrameExtractionWaiter(bucket: String, id: UUID, cont: CheckedContinuation<Void, any Error>) {
+        guard pendingFrameExtractionWaiters.remove(id) != nil, !Task.isCancelled else {
+            cont.resume(throwing: CancellationError())
+            return
+        }
+        frameExtractionWaiters[bucket, default: []].append((id: id, cont: cont))
+    }
+
+    private func releaseFrameExtractionSlot(bucket: String) {
+        if var waiters = frameExtractionWaiters[bucket], !waiters.isEmpty {
+            let waiter = waiters.removeFirst()
+            if waiters.isEmpty { frameExtractionWaiters[bucket] = nil } else { frameExtractionWaiters[bucket] = waiters }
+            // Direct slot ownership handoff: keep inFlight unchanged so the woken waiter always owns
+            // a slot and forwards it to the next waiter in its `defer` even if cancelled upon wakeup.
+            waiter.cont.resume(returning: ())
+            return
+        }
+        let nextCount = max(0, (frameExtractionInFlight[bucket] ?? 1) - 1)
+        if nextCount == 0 { frameExtractionInFlight[bucket] = nil } else { frameExtractionInFlight[bucket] = nextCount }
+    }
+
+    func withFrameExtractionSlot<T>(bucket: String, maxConcurrent: Int, _ body: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        let limit = max(1, maxConcurrent)
+        if (frameExtractionInFlight[bucket] ?? 0) < limit {
+            frameExtractionInFlight[bucket, default: 0] += 1
+        } else {
+            let waiterID = UUID()
+            pendingFrameExtractionWaiters.insert(waiterID)
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                    enqueueFrameExtractionWaiter(bucket: bucket, id: waiterID, cont: cont)
+                }
+            } onCancel: {
+                Task { await self.cancelFrameExtractionWaiter(bucket: bucket, id: waiterID) }
+            }
+        }
+        defer { releaseFrameExtractionSlot(bucket: bucket) }
+        try Task.checkCancellation()
+        return try await body()
+    }
+
+    private func releaseArtworkWaiter(key: String, task: Task<PreparedArtwork, Error>, waiterID: UUID) {
+        guard artworkTasks[key] == task else { return }
+        guard var waiters = artworkTaskWaiters[key], waiters.remove(waiterID) != nil else { return }
+        if waiters.isEmpty {
+            artworkTasks[key] = nil
+            artworkTaskWaiters[key] = nil
+            task.cancel()
+        } else {
+            artworkTaskWaiters[key] = waiters
+        }
+    }
+
     /// Idempotent lazy preparation also used by pre-cache jobs. A failed poster never removes a library item.
     public func prepareArtwork(for item: MediaItemRef, preferEmbedded: Bool = false, allowFrameExtraction: Bool? = nil) async throws -> PreparedArtwork {
-        let key = "\(item)-\(preferEmbedded)"
-        if let task = artworkTasks[key] { return try await task.value }
-        let task = Task { try await buildArtwork(for: item, preferEmbedded: preferEmbedded, allowFrameExtraction: allowFrameExtraction) }
-        artworkTasks[key] = task; defer { artworkTasks[key] = nil }
-        return try await task.value
+        try Task.checkCancellation()
+        let extractionTag = allowFrameExtraction.map(String.init) ?? "auto"
+        let key = "\(item)-\(preferEmbedded)-\(extractionTag)"
+        let task: Task<PreparedArtwork, Error>
+        if let existing = artworkTasks[key], !existing.isCancelled {
+            task = existing
+        } else {
+            let override = artworkBuildOverride
+            let created = Task {
+                if let override {
+                    return try await override(item)
+                }
+                return try await self.buildArtwork(for: item, preferEmbedded: preferEmbedded, allowFrameExtraction: allowFrameExtraction)
+            }
+            artworkTasks[key] = created
+            artworkTaskWaiters[key] = []
+            task = created
+            Task { [weak self] in
+                _ = try? await created.value
+                await self?.finishArtworkTask(key: key, task: created)
+            }
+        }
+        let waiterID = UUID()
+        artworkTaskWaiters[key, default: []].insert(waiterID)
+        return try await withTaskCancellationHandler {
+            defer { releaseArtworkWaiter(key: key, task: task, waiterID: waiterID) }
+            return try await task.value
+        } onCancel: {
+            Task { await self.releaseArtworkWaiter(key: key, task: task, waiterID: waiterID) }
+        }
+    }
+
+    private func finishArtworkTask(key: String, task: Task<PreparedArtwork, Error>) {
+        if artworkTasks[key] == task {
+            artworkTasks[key] = nil
+            artworkTaskWaiters[key] = nil
+        }
     }
 
     private func buildArtwork(for item: MediaItemRef, preferEmbedded: Bool, allowFrameExtraction: Bool?) async throws -> PreparedArtwork {
@@ -186,8 +355,20 @@ extension FreeFuseBackend {
             cacheGovernance.touchFile(at: result.url)
             return result
         }
-        if selection.poster == nil, let result = Self.artwork(destination, origin: "generated") {
+        let posterIsDeadLocalFile: Bool = {
+            guard let poster = selection.poster, let url = URL(string: poster), url.isFileURL else { return false }
+            return !FileManager.default.fileExists(atPath: url.path)
+        }()
+        if (selection.poster == nil || posterIsDeadLocalFile), let result = Self.artwork(destination, origin: "generated") {
             cacheGovernance.touchFile(at: result.url)
+            if posterIsDeadLocalFile, case .episode(let id) = item {
+                try? await database.writer.write { db in
+                    try db.execute(sql: """
+                        UPDATE episode SET stillURL = ?
+                        WHERE id = ? AND (stillURL IS NULL OR (stillURL NOT LIKE 'http%' AND stillURL NOT LIKE 'freefuse-artwork:%'))
+                        """, arguments: [result.url.absoluteString, id])
+                }
+            }
             return result
         }
 
@@ -201,26 +382,44 @@ extension FreeFuseBackend {
         // When the item's source is offline, return any previously generated local copy immediately (0 network, 0 probing).
         if !selection.isOnline, let cached = existingGeneratedCache() { return cached }
 
-        // Resolve the media file lazily so offline sources never block cached/public artwork
-        // and never trigger remote probing or frame extraction.
+        // Resolve the media file lazily via the artwork-specific probe-guarded helper so offline sources
+        // and `.strm` / `skipRemoteProbe` items never trigger remote probing or frame extraction, while
+        // concurrent playback `resolve(fileID:)` calls remain unaffected.
         var cachedPlayable: PlayableItem?
         func resolvePlayable() async throws -> PlayableItem {
             if let cachedPlayable { return cachedPlayable }
-            let resolved = try await resolve(fileID: fileID)
+            let resolved = try await resolvePlayableForArtwork(fileID: fileID)
             cachedPlayable = resolved
             return resolved
         }
 
+        let extractionSlot: (bucket: String, limit: Int) = await {
+            if let connID = try? await connectionID(forFileID: fileID),
+               let config = await registry.configuration(id: connID) {
+                let protected = isDiskProtected(config) || config.kind != .local
+                return (connID.uuidString, protected ? 1 : 2)
+            }
+            return ("default", 1)
+        }()
+
         func embedded() async throws -> PreparedArtwork? {
             guard selection.isOnline else { return nil }
             let request = try await resolvePlayable().openRequest()
-            let data: Data? = try await Task.detached(priority: .utility) {
-                let d = try Demuxer(url: request.url, options: request.options); defer { d.stop() }
-                guard let stream = d.info.videoStreams.first(where: \.isAttachedPic) else { return nil }
-                let packet = d.stream(stream.index).pointee.attached_pic
-                guard packet.size > 0, packet.size <= 16 << 20, let bytes = packet.data else { return nil }
-                return Data(bytes: bytes, count: Int(packet.size))
-            }.value
+            let data: Data? = try await withFrameExtractionSlot(bucket: extractionSlot.bucket, maxConcurrent: extractionSlot.limit) {
+                let token = CancellationToken()
+                var opts = request.options
+                opts.cancellationToken = token
+                return try await withTaskCancellationHandler {
+                    try await Task.detached(priority: .utility) {
+                        if token.isCancelled { throw CancellationError() }
+                        let d = try Demuxer(url: request.url, options: opts); defer { d.stop() }
+                        guard let stream = d.info.videoStreams.first(where: \.isAttachedPic) else { return nil }
+                        let packet = d.stream(stream.index).pointee.attached_pic
+                        guard packet.size > 0, packet.size <= 16 << 20, let bytes = packet.data else { return nil }
+                        return Data(bytes: bytes, count: Int(packet.size))
+                    }.value
+                } onCancel: { token.cancel() }
+            }
             guard let data else { return nil }
             let path = generated.appendingPathComponent(key + "-embedded.png")
             guard Self.image(data) != nil else { return nil }
@@ -240,7 +439,7 @@ extension FreeFuseBackend {
         if prepared == nil, let poster = selection.poster, let url = URL(string: poster) {
             if url.isFileURL { prepared = Self.artwork(url, origin: "local") }
             else if url.scheme == ServerArtworkReference.scheme {
-                if let data = try? await readRoutedArtwork(url), Self.image(data) != nil {
+                if selection.isOnline, let data = try? await readRoutedArtwork(url), Self.image(data) != nil {
                     try FileManager.default.createDirectory(at: generated, withIntermediateDirectories: true)
                     try Self.compactData(data).write(to: posterCache, options: .atomic)
                     prepared = Self.artwork(posterCache, origin: "metadata")
@@ -273,16 +472,39 @@ extension FreeFuseBackend {
         if prepared == nil && !preferEmbedded && selection.isOnline && !skipVideoFrameExtraction { prepared = try? await embedded() }
         if prepared == nil && selection.isOnline && !skipVideoFrameExtraction {
             let request = try await resolvePlayable().openRequest()
-            let generator = PreviewGenerator(url: request.url, options: request.options)
-            generator.width = 640
-            var chosen: CGImage?
-            let duration = file.duration ?? 0
-            for fraction in [0.1, 0.3, 0.5] {
-                try Task.checkCancellation()
-                if let image = try? await generator.image(at: max(0, duration * fraction)) {
-                    chosen = image
-                    if Self.meanLuminance(image) > 0.01 { break }
+            let chosen: CGImage? = try await withFrameExtractionSlot(bucket: extractionSlot.bucket, maxConcurrent: extractionSlot.limit) {
+                let generator = PreviewGenerator(url: request.url, options: request.options)
+                generator.width = 768
+                let knownDuration: Double?
+                if let d = file.duration, d > 0 {
+                    knownDuration = d
+                } else {
+                    knownDuration = try await generator.probeDuration()
                 }
+                let probeTimes: [Double]
+                if let d = knownDuration, d > 1 {
+                    probeTimes = [d * 0.15, d * 0.30, d * 0.50]
+                } else {
+                    probeTimes = [15.0, 45.0, 90.0]
+                }
+                var best: CGImage?
+                for t in probeTimes {
+                    try Task.checkCancellation()
+                    do {
+                        let image = try await generator.image(at: max(0, t))
+                        best = image
+                        if Self.meanLuminance(image) > 0.03 { break }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch let urlError as URLError where urlError.code == .cancelled {
+                        throw CancellationError()
+                    } catch {
+                        // Stop probing immediately if opening/reading the media fails instead of retrying 3x.
+                        if best == nil { throw error }
+                        break
+                    }
+                }
+                return best
             }
             if let image = chosen {
                 try FileManager.default.createDirectory(at: generated, withIntermediateDirectories: true)
@@ -299,18 +521,22 @@ extension FreeFuseBackend {
             switch item {
             case .movie(let id): try db.execute(sql: "UPDATE movie SET posterPath = ? WHERE id = ?", arguments: [result.url.path, id])
             case .series(let id): try db.execute(sql: "UPDATE series SET posterPath = ? WHERE id = ?", arguments: [result.url.path, id])
-            case .episode(let id): try db.execute(sql: "UPDATE episode SET stillURL = ? WHERE id = ?", arguments: [result.url.absoluteString, id])
+            case .episode(let id):
+                // Never overwrite an online/routed episode still URL with a local cache/frame path.
+                try db.execute(sql: """
+                    UPDATE episode SET stillURL = ?
+                    WHERE id = ? AND (stillURL IS NULL OR (stillURL NOT LIKE 'http%' AND stillURL NOT LIKE 'freefuse-artwork:%'))
+                    """, arguments: [result.url.absoluteString, id])
             }
         }
         let governance = cacheGovernance
-        Task { try? await governance.enforceL1Bounds() }
+        Task { await governance.recordL1Write() }
         return result
     }
 
     private func shouldSkipFrameExtractionForDiskProtection(fileID: Int64) async -> Bool {
         guard let connID = try? await connectionID(forFileID: fileID),
-              let config = await registry.configuration(id: connID),
-              config.kind == .local else { return false }
+              let config = await registry.configuration(id: connID) else { return false }
         return isDiskProtected(config) && config.indexing?.skipFrameExtractionOnProtectedDisk != false
     }
 

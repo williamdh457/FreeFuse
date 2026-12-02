@@ -119,14 +119,23 @@ extension PlayerController {
             do {
                 let file = try await client.download(sub)
                 guard epoch == playbackEpoch else { return }
+                markDownloadedSubtitle(path: file.path)
                 subtitleOptions.removeAll { $0.source == .external(file.path) }
                 subtitleOptions.insert(TrackOption(id: "x\(file.path)", title: sub.fileName ?? sub.title,
-                                                  detail: sub.provider.title, source: .external(file.path), audioIndex: nil), at: 0)
-                selectSubtitle(.external(file.path))
-                guard selectedSubtitle == .external(file.path) else { onlineStatus = "无法加载下载的字幕"; return }
-                selectedProviderSubtitleID = sub.id
-                setSubtitleDelay(0)
-                onlineStatus = "已加载：\(sub.fileName ?? sub.title)"
+                                                  detail: sub.provider.title, source: .external(file.path), audioIndex: nil,
+                                                  origin: .autoDownloaded), at: 0)
+                let displayName = sub.fileName ?? sub.title
+                let providerID = sub.id
+                selectSubtitle(.external(file.path)) { [weak self] ok, err in
+                    guard let self, epoch == self.playbackEpoch else { return }
+                    if ok {
+                        self.selectedProviderSubtitleID = providerID
+                        self.setSubtitleDelay(0)
+                        self.onlineStatus = "已加载：\(displayName)"
+                    } else {
+                        self.onlineStatus = "无法加载下载的字幕" + (err.map { "：\($0)" } ?? "")
+                    }
+                }
             } catch {
                 if epoch == playbackEpoch { onlineStatus = error.localizedDescription }
             }
@@ -142,16 +151,27 @@ extension PlayerController {
             do {
                 let file = try await client.download(sub)
                 guard epoch == playbackEpoch else { return }
+                markDownloadedSubtitle(path: file.path)
                 let title = "\(Self.languageName(sub.language)) · \(sub.release.isEmpty ? sub.fileName : sub.release)"
                 subtitleOptions.removeAll { $0.source == .external(file.path) }
                 subtitleOptions.insert(TrackOption(id: "x\(file.path)", title: title, detail: "OpenSubtitles\(sub.hashMatch ? " · 文件匹配" : "")",
-                                                   source: .external(file.path), audioIndex: nil), at: 0)
-                selectSubtitle(.external(file.path))
-                setSubtitleDelay(0)
-                onlineStatus = "已加载：\(title)"
-                showToast("已加载在线字幕：\(Self.languageName(sub.language))")
-                // Non-hash matches come from other releases and are often offset: line them up with the audio.
-                if autoSync && !sub.hashMatch { autoSyncSubtitles(window: 600) }
+                                                   source: .external(file.path), audioIndex: nil,
+                                                   origin: .autoDownloaded), at: 0)
+                let langLabel = Self.languageName(sub.language)
+                let hashMatch = sub.hashMatch
+                selectSubtitle(.external(file.path)) { [weak self] ok, err in
+                    guard let self, epoch == self.playbackEpoch else { return }
+                    if ok {
+                        self.setSubtitleDelay(0)
+                        self.onlineStatus = "已加载：\(title)"
+                        self.showToast("已加载在线字幕：\(langLabel)")
+                        if autoSync && !hashMatch { self.autoSyncSubtitles(window: 600) }
+                    } else {
+                        let msg = "无法加载下载的字幕" + (err.map { "：\($0)" } ?? "")
+                        self.onlineStatus = msg
+                        self.showToast(msg)
+                    }
+                }
             } catch { if epoch == playbackEpoch { onlineStatus = AppModel.describe(error); showToast(AppModel.describe(error)) } }
         }
     }

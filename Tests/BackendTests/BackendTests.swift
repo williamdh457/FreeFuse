@@ -1850,4 +1850,324 @@ final class BackendTests: XCTestCase {
             XCTFail("Expected DiscDetector to recognize resolved local root VIDEO_TS")
         }
     }
+
+    func testFrameExtractionSlotHandoffSurvivesCancelledWakeupWithoutDeadlockOrLeak() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false)
+        )
+        let bucket = "test-bucket"
+        let gateA = AsyncGate()
+        let enteredA = AsyncGate()
+        let enteredC = AsyncGate()
+
+        let taskA = Task {
+            try await backend.withFrameExtractionSlot(bucket: bucket, maxConcurrent: 1) {
+                await enteredA.open()
+                await gateA.wait()
+                return "A"
+            }
+        }
+        await enteredA.wait()
+
+        // Queue B and C behind A.
+        let taskB = Task {
+            try await backend.withFrameExtractionSlot(bucket: bucket, maxConcurrent: 1) {
+                return "B"
+            }
+        }
+        let taskC = Task {
+            try await backend.withFrameExtractionSlot(bucket: bucket, maxConcurrent: 1) {
+                await enteredC.open()
+                return "C"
+            }
+        }
+        // Let B and C enqueue in order.
+        for _ in 0..<40 {
+            let count = await backend.frameExtractionWaiters[bucket]?.count ?? 0
+            if count == 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let queued = await backend.frameExtractionWaiters[bucket]?.count ?? 0
+        XCTAssertEqual(queued, 2)
+
+        // Release A and cancel B simultaneously so B may wake cancelled; C must still receive the slot.
+        await gateA.open()
+        taskB.cancel()
+        let resA = try await taskA.value
+        XCTAssertEqual(resA, "A")
+        _ = try? await taskB.value
+        let resC = try await taskC.value
+        XCTAssertEqual(resC, "C")
+
+        // Give any async onCancel tasks a moment to drain, then assert zero leaked state.
+        try await Task.sleep(for: .milliseconds(30))
+        let inFlight = await backend.frameExtractionInFlight
+        let waiters = await backend.frameExtractionWaiters
+        let pending = await backend.pendingFrameExtractionWaiters
+        XCTAssertTrue(inFlight.isEmpty)
+        XCTAssertTrue(waiters.isEmpty)
+        XCTAssertTrue(pending.isEmpty)
+    }
+
+    func testResolveNotBlockedByConcurrentArtworkPreparationOnSTRM() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let targetVideoServer = try LoopbackHTTPServer { _, _ in (200, ["Content-Type": "video/mp4"], Data([0, 0, 0, 1])) }
+        let targetPort = targetVideoServer.port
+        let posterGate = DispatchSemaphore(value: 0)
+        let posterRequested = AsyncGate()
+        let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let posterServer = try LoopbackHTTPServer { req, _ in
+            if req.path == "/posters/slow.png" {
+                Task { await posterRequested.open() }
+                _ = posterGate.wait(timeout: .now() + 10)
+                return (200, ["Content-Type": "image/png"], tinyPNG)
+            }
+            return (404, [:], Data())
+        }
+        defer { posterGate.signal() }
+        let davServer = try LoopbackHTTPServer { req, _ in
+            if req.method == "PROPFIND" {
+                let xml = """
+                <?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                  <D:response><D:href>/dav/ConcurrentSTRM%20(2024).strm</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>80</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+                </D:multistatus>
+                """
+                return (207, ["Content-Type": "application/xml"], Data(xml.utf8))
+            }
+            if req.path.contains("ConcurrentSTRM") {
+                return (200, ["Content-Type": "text/plain"], Data("http://127.0.0.1:\(targetPort)/cdn/video.mp4\n".utf8))
+            }
+            return (404, [:], Data())
+        }
+
+        let keys = KeychainStore(service: "dev.freefuse.backend.concurrent." + UUID().uuidString)
+        defer { try? keys.deleteEverything() }
+        let registry = SourceRegistry(fileURL: dir.appendingPathComponent("sources.json"), keychain: keys)
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir, cacheDirectory: dir.appendingPathComponent("cache"), onlineMetadata: false),
+            registry: registry
+        )
+        var cfg = SourceConfiguration.webdav(URL(string: "http://127.0.0.1:\(davServer.port)/dav/")!, username: "u", auth: .none)
+        cfg.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false, skipRemoteProbe: false)
+        try await backend.addSource(cfg)
+        _ = try await backend.scan(connectionID: cfg.id)
+        let movies = try await backend.store.movies()
+        let movie = try XCTUnwrap(movies.first)
+        let versions = try await backend.store.versions(of: .movie(movie.id))
+        let fileID = try XCTUnwrap(versions.first?.file.id)
+        try await backend.database.writer.write { db in
+            try db.execute(sql: "UPDATE movie SET posterURL = ? WHERE id = ?",
+                           arguments: ["http://127.0.0.1:\(posterServer.port)/posters/slow.png", movie.id])
+        }
+
+        // Start prepareArtwork (blocks inside slow poster download on posterServer).
+        let artTask = Task { try await backend.prepareArtwork(for: .movie(movie.id)) }
+        await posterRequested.wait()
+
+        // Concurrent resolve(fileID:) on davServer must succeed instead of being blocked by active artwork preparation.
+        let resolved = try await backend.resolve(fileID: fileID)
+        XCTAssertEqual(resolved.url.absoluteString, "http://127.0.0.1:\(targetPort)/cdn/video.mp4")
+
+        posterGate.signal()
+        let art = try await artTask.value
+        XCTAssertEqual(art.origin, "metadata")
+        XCTAssertEqual(targetVideoServer.requests.count, 0)
+    }
+
+    func testEnsureSeriesEpisodeMetadataDeduplicatesAndDoesNotCooldownOnCancel() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let mediaDir = dir.appendingPathComponent("media/Show/Season 1", isDirectory: true)
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: mediaDir.appendingPathComponent("Show.S01E01.mkv"))
+
+        let provider = CountingSlowSeriesProvider()
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir.appendingPathComponent("data"),
+                                                cacheDirectory: dir.appendingPathComponent("cache"),
+                                                onlineMetadata: true)
+        )
+        await backend.metadata.setPipeline(MetadataPipeline(providers: [provider, FilenameMetadataProvider()]))
+        var cfg = SourceConfiguration.local(dir.appendingPathComponent("media"))
+        cfg.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        try await backend.addSource(cfg)
+        _ = try await backend.scan(connectionID: cfg.id)
+        let allSeries = try await backend.store.allSeries()
+        let series = try XCTUnwrap(allSeries.first)
+
+        // Reset series to unmatched so ensureSeriesEpisodeMetadataIfNeeded runs.
+        try await backend.database.writer.write { db in
+            try db.execute(sql: "UPDATE series SET metadataUpdatedAt = NULL WHERE id = ?", arguments: [series.id])
+        }
+        await provider.reset(hold: true)
+
+        // 1) Start and cancel the sole caller: must NOT write cooldown.
+        let cancelledTask = Task { await backend.ensureSeriesEpisodeMetadataIfNeeded(seriesID: series.id) }
+        await provider.waitForCall(1)
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        XCTAssertFalse(cancelledResult)
+        let cooldownAfterCancel = await backend.episodeMetadataCooldownUntil[series.id]
+        XCTAssertNil(cooldownAfterCancel)
+
+        // 2) Two concurrent callers after cancel coalesce to ONE provider invocation and succeed.
+        await provider.reset(hold: true)
+        let t1 = Task { await backend.ensureSeriesEpisodeMetadataIfNeeded(seriesID: series.id) }
+        await provider.waitForCall(1)
+        let t2 = Task { await backend.ensureSeriesEpisodeMetadataIfNeeded(seriesID: series.id) }
+        try await Task.sleep(for: .milliseconds(25))
+        await provider.release()
+        let (r1, r2) = await (t1.value, t2.value)
+        XCTAssertTrue(r1)
+        XCTAssertTrue(r2)
+        let calls = await provider.callCount
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testPrepareArtworkCancellationClearsTaskImmediatelySoRetryCreatesFreshTask() async throws {
+        let dir = try temp(); defer { try? FileManager.default.removeItem(at: dir) }
+        let posterGate = DispatchSemaphore(value: 0)
+        let firstRequested = AsyncGate()
+        let tinyPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let slowServer = try LoopbackHTTPServer { req, _ in
+            if req.path == "/posters/slow.png" {
+                Task { await firstRequested.open() }
+                _ = posterGate.wait(timeout: .now() + 10)
+                return (500, [:], Data())
+            }
+            return (404, [:], Data())
+        }
+        defer { posterGate.signal() }
+        let fastServer = try LoopbackHTTPServer { req, _ in
+            if req.path == "/posters/fast.png" {
+                return (200, ["Content-Type": "image/png"], tinyPNG)
+            }
+            return (404, [:], Data())
+        }
+        let mediaDir = dir.appendingPathComponent("media", isDirectory: true)
+        try FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: mediaDir.appendingPathComponent("RetryMovie (2024).mkv"))
+
+        let backend = try FreeFuseBackend(
+            configuration: BackendConfiguration(dataDirectory: dir.appendingPathComponent("data"),
+                                                cacheDirectory: dir.appendingPathComponent("cache"),
+                                                onlineMetadata: false)
+        )
+        var cfg = SourceConfiguration.local(mediaDir)
+        cfg.indexing = SourceIndexingOptions(preCacheDetails: false, preCacheArtwork: false)
+        try await backend.addSource(cfg)
+        _ = try await backend.scan(connectionID: cfg.id)
+        let movies = try await backend.store.movies()
+        let movie = try XCTUnwrap(movies.first)
+        try await backend.database.writer.write { db in
+            try db.execute(sql: "UPDATE movie SET posterURL = ? WHERE id = ?",
+                           arguments: ["http://127.0.0.1:\(slowServer.port)/posters/slow.png", movie.id])
+        }
+
+        // Start task 1 (blocked on slowServer), then cancel its sole waiter.
+        let t1 = Task { try await backend.prepareArtwork(for: .movie(movie.id), allowFrameExtraction: false) }
+        await firstRequested.wait()
+        try await backend.database.writer.write { db in
+            try db.execute(sql: "UPDATE movie SET posterURL = ? WHERE id = ?",
+                           arguments: ["http://127.0.0.1:\(fastServer.port)/posters/fast.png", movie.id])
+        }
+        t1.cancel()
+        do {
+            _ = try await t1.value
+            XCTFail("Expected cancelled prepareArtwork to fail")
+        } catch {}
+
+        // While slowServer is still blocked, a new caller must immediately create a fresh task (hitting fastServer)
+        // instead of reusing the cancelled task.
+        let art = try await backend.prepareArtwork(for: .movie(movie.id), allowFrameExtraction: false)
+        XCTAssertEqual(art.origin, "metadata")
+        posterGate.signal()
+    }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let list = waiters
+        waiters.removeAll()
+        list.forEach { $0.resume() }
+    }
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private actor CountingSlowSeriesProvider: MetadataProvider {
+    nonisolated let id = "counting-slow"
+    private(set) var callCount = 0
+    private var shouldHold = false
+    private var callWaiters: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+    private var releaseWaiters: [(id: UUID, cont: CheckedContinuation<Void, Error>)] = []
+
+    func reset(hold: Bool) {
+        callCount = 0
+        shouldHold = hold
+    }
+
+    func waitForCall(_ n: Int) async {
+        if callCount >= n { return }
+        await withCheckedContinuation { callWaiters.append((n, $0)) }
+    }
+
+    func release() {
+        shouldHold = false
+        let list = releaseWaiters
+        releaseWaiters.removeAll()
+        list.forEach { $0.cont.resume(returning: ()) }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        if let idx = releaseWaiters.firstIndex(where: { $0.id == id }) {
+            let removed = releaseWaiters.remove(at: idx)
+            removed.cont.resume(throwing: CancellationError())
+        }
+    }
+
+    nonisolated func movieMetadata(for query: MetadataQuery) async throws -> MovieMetadata? { nil }
+
+    nonisolated func seriesMetadata(for query: MetadataQuery) async throws -> SeriesMetadata? {
+        try await runSeries()
+    }
+
+    private func runSeries() async throws -> SeriesMetadata? {
+        callCount += 1
+        var remaining: [(target: Int, cont: CheckedContinuation<Void, Never>)] = []
+        for w in callWaiters {
+            if callCount >= w.target { w.cont.resume() } else { remaining.append(w) }
+        }
+        callWaiters = remaining
+        if shouldHold {
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled || !shouldHold {
+                        if Task.isCancelled { cont.resume(throwing: CancellationError()) }
+                        else { cont.resume(returning: ()) }
+                        return
+                    }
+                    releaseWaiters.append((waiterID, cont))
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(waiterID) }
+            }
+        }
+        try Task.checkCancellation()
+        return SeriesMetadata(
+            title: "Show",
+            seasons: [SeasonMetadata(seasonNumber: 1, episodes: [
+                EpisodeMetadata(seasonNumber: 1, episodeNumber: 1, title: "Pilot", stillURL: URL(string: "https://img.example/s1e1.jpg"))
+            ])],
+            sources: [id]
+        )
+    }
 }

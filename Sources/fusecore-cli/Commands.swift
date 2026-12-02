@@ -166,7 +166,7 @@ enum CLICommands {
         if let audio = s.audioOutput, let data = try? JSONEncoder().encode(audio), let json = String(data: data, encoding: .utf8) {
             print("audio-output \(json)")
         }
-        if s.networkBytes > 0 { print(String(format: "network: fetched=%.1fMB throughput=%.1fMB/s cacheAhead=%.1fMB stalls=%d", Double(s.networkBytes) / 1e6, s.networkThroughput / 1e6, Double(s.cacheAhead) / 1e6, s.bufferReloads)) }
+        if s.networkBytes > 0 { print(String(format: "network: fetched=%.1fMB throughput=%.1fMB/s cacheAhead=%.1fMB reqs=%d reconnects=%d rateLimits=%d reFetches=%lld stalls=%d", Double(s.networkBytes) / 1e6, s.networkThroughput / 1e6, Double(s.cacheAhead) / 1e6, s.httpRequests, s.httpReconnects, s.httpRateLimits, s.cacheReFetches, s.bufferReloads)) }
         let mean = errors.isEmpty ? 0 : errors.reduce(0, +) / Double(errors.count)
         let maxE = errors.map(abs).max() ?? 0
         print(String(format: "played %.2fs state=%@ presented=%d dropped=%d decoder=%@ hw=%@ syncErr mean=%.1fms max=%.1fms audio=%@",

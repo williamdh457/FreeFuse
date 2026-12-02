@@ -115,7 +115,10 @@ public struct VideoDisplayDiagnostics: Codable, Sendable {
 public final class MetalVideoView: NSView, CALayerDelegate {
     public var engine: PlayerEngine? {
         didSet {
-            if engine !== oldValue { resetAutoCrop() }
+            if engine !== oldValue {
+                resetAutoCrop()
+                resetHostedLayersForEngineChange()
+            }
             needsRedraw = true
             lastReportedOutput = nil
             reportVideoOutput()
@@ -125,6 +128,9 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     /// so HEVC HDR10/DV can be routed to AVSampleBufferDisplayLayer. Set false to force Metal-only hosting.
     public var allowsSystemVideoLayer = true { didSet { lastReportedOutput = nil; reportVideoOutput() } }
     private weak var hostedSystemLayer: AVSampleBufferDisplayLayer?
+    private var overlayMetalLayer: CAMetalLayer?
+    private var lastOverlayConfig: OutputConfig?
+    private var overlayHasPresentedContent = false
     private weak var lastKnownScreen: NSScreen?
     private var lastReportedOutput: VideoOutputCapabilities?
     private var screenObservers: [NSObjectProtocol] = []
@@ -209,6 +215,8 @@ public final class MetalVideoView: NSView, CALayerDelegate {
     private var needsRedraw = true
     private var lastFrameID: ObjectIdentifier?
     private var lastHeadroom: Double = 1
+    private var lastPotentialHeadroom: Double = 1
+    private var lastEDRAllowed: Bool = false
     private var lastGamut: DisplayGamut = .srgb
     private var lastReferenceHeadroom: Double = 0
     private var lastDrawTime: CFTimeInterval = 0
@@ -261,7 +269,10 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                                (NSApplication.didChangeScreenParametersNotification, nil),
                                (AVPlayer.eligibleForHDRPlaybackDidChangeNotification, nil)] {
             screenObservers.append(center.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.reportVideoOutput() }
+                MainActor.assumeIsolated {
+                    self?.needsRedraw = true
+                    self?.reportVideoOutput()
+                }
             })
         }
         reportVideoOutput()
@@ -296,8 +307,21 @@ public final class MetalVideoView: NSView, CALayerDelegate {
 
     private func updateDrawableSize() {
         let scale = window?.backingScaleFactor ?? 2
+        let drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
         metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        metalLayer.drawableSize = drawableSize
+        if hostedSystemLayer != nil || overlayMetalLayer != nil {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            if let systemLayer = hostedSystemLayer, let system = engine?.systemVideo {
+                systemLayer.frame = fitRect(content: system.displaySize, in: bounds.size)
+            }
+            if let overlayMetalLayer {
+                overlayMetalLayer.frame = bounds
+                overlayMetalLayer.contentsScale = scale
+                overlayMetalLayer.drawableSize = drawableSize
+            }
+            CATransaction.commit()
+        }
     }
 
     public func setNeedsRedraw() { needsRedraw = true }
@@ -312,7 +336,8 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         // Potential decides whether to opt in; current decides how much light can be rendered now.
         // Using potential until opt-in overestimates the first frame, and disabling EDR at current=1
         // creates a feedback loop between P3/EDR and sRGB/SDR during the system's ramp.
-        return DisplayCapabilities(headroom: current, edrAllowed: potential > 1.01, gamut: gamut, referenceHeadroom: reference)
+        return DisplayCapabilities(headroom: current, edrAllowed: potential > 1.01, gamut: gamut,
+                                   referenceHeadroom: reference, potentialHeadroom: potential)
     }
 
     static func detectDisplayGamut(for screen: NSScreen?) -> DisplayGamut {
@@ -355,6 +380,10 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         let (frame, changed) = engine.presenter.frame(for: t, force: !engine.clock.isRunning, tolerance: tol)
         engine.scheduleTick()
         hostSystemLayer(engine.systemVideo)
+        if let system = engine.systemVideo {
+            renderSystemLayerOverlays(engine: engine, system: system, time: t)
+            return
+        }
         guard let frame, engine.renderEpoch == epochBefore else { return }
         if autoCrop && engine.discMenu?.isInMenu != true {
             let resolvedStereo = renderer.resolvedStereo3DMode(for: frame)
@@ -369,8 +398,14 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             resetAutoCrop()
         }
         let caps = displayCaps
-        if abs(caps.headroom - lastHeadroom) > 0.01 || caps.gamut != lastGamut || abs(caps.referenceHeadroom - lastReferenceHeadroom) > 0.01 {
+        if abs(caps.headroom - lastHeadroom) > 0.01
+            || abs(caps.potentialHeadroom - lastPotentialHeadroom) > 0.01
+            || caps.edrAllowed != lastEDRAllowed
+            || caps.gamut != lastGamut
+            || abs(caps.referenceHeadroom - lastReferenceHeadroom) > 0.01 {
             lastHeadroom = caps.headroom
+            lastPotentialHeadroom = caps.potentialHeadroom
+            lastEDRAllowed = caps.edrAllowed
             lastGamut = caps.gamut
             lastReferenceHeadroom = caps.referenceHeadroom
             needsRedraw = true
@@ -528,7 +563,7 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         defer { lastRenderCPUMilliseconds = (CACurrentMediaTime() - started) * 1000 }
         guard let targetEngine = engine, targetEngine.renderEpoch == expectedEpoch else { return false }
         renderer.settings = targetEngine.renderSettings
-        let cfg = renderer.outputConfig(for: frame.color, display: caps)
+        let cfg = renderer.outputConfig(for: frame, display: caps, supportsSystemEDRMetadata: CAEDRMetadata.isAvailable)
         let ctx = MetalContext.shared
         let ds = metalLayer.drawableSize
         let icc: (MPSImageConversion, MTLTexture, MTLTexture)?
@@ -549,13 +584,25 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         }
         let profileID = (icc == nil) ? nil : displayProfile?.id
         let layerFormat: MTLPixelFormat = (icc != nil) ? .bgra8Unorm : cfg.pixelFormat
-        if cfg != lastConfig || profileID != taggedProfileID || metalLayer.pixelFormat != layerFormat {
+        let surfaceChanged = cfg.pixelFormat != lastConfig?.pixelFormat
+            || cfg.colorSpaceName != lastConfig?.colorSpaceName
+            || cfg.wantsEDR != lastConfig?.wantsEDR
+            || profileID != taggedProfileID
+            || metalLayer.pixelFormat != layerFormat
+        if surfaceChanged {
             metalLayer.pixelFormat = layerFormat
             metalLayer.colorspace = profileID != nil ? displayProfilePass?.colorSpace ?? cfg.colorSpace : cfg.colorSpace
             metalLayer.wantsExtendedDynamicRangeContent = cfg.wantsEDR
-            lastConfig = cfg
-            taggedProfileID = profileID
         }
+        if cfg.edrMetadata != lastConfig?.edrMetadata || profileID != taggedProfileID || surfaceChanged {
+            if profileID == nil, let meta = cfg.edrMetadata {
+                metalLayer.edrMetadata = Self.makeCAEDRMetadata(meta)
+            } else {
+                metalLayer.edrMetadata = nil
+            }
+        }
+        lastConfig = cfg
+        taggedProfileID = profileID
         metalLayer.allowsNextDrawableTimeout = true
         let drawableStarted = CACurrentMediaTime()
         guard let drawable = metalLayer.nextDrawable() else { return false }
@@ -663,14 +710,31 @@ public final class MetalVideoView: NSView, CALayerDelegate {
                 NSLog("render error \(error)")
             }
         }
-        for o in overlays {
-            if let disc = o as? DiscMenuOverlay {
-                disc.encodeOverlay(encoder: enc, commandBuffer: cb, target: cfg, viewport: ds, videoRect: rect, time: time)
-            } else {
-                o.encodeOverlay(encoder: enc, target: cfg, viewport: ds, videoRect: rect, time: time)
+        let separateEDROverlays = (cfg.edrMetadata != nil && profileID == nil)
+        if !separateEDROverlays {
+            if let ol = overlayMetalLayer, hostedSystemLayer == nil {
+                if overlayHasPresentedContent {
+                    clearTransparentOverlayLayer(ol)
+                    overlayHasPresentedContent = false
+                }
+                if !ol.isHidden {
+                    CATransaction.begin(); CATransaction.setDisableActions(true)
+                    ol.isHidden = true
+                    CATransaction.commit()
+                }
+            }
+            for o in overlays {
+                if let disc = o as? DiscMenuOverlay {
+                    disc.encodeOverlay(encoder: enc, commandBuffer: cb, target: cfg, viewport: ds, videoRect: rect, time: time)
+                } else {
+                    o.encodeOverlay(encoder: enc, target: cfg, viewport: ds, videoRect: rect, time: time)
+                }
             }
         }
         enc.endEncoding()
+        if separateEDROverlays {
+            renderDisplayRelativeOverlays(caps: caps, viewport: ds, videoRect: rect, time: time)
+        }
         if let (conversion, source, output) = icc {
             displayProfilePass?.encode(conversion: conversion, source: source, destination: output, commandBuffer: cb)
             let final = MTLRenderPassDescriptor()
@@ -715,6 +779,23 @@ public final class MetalVideoView: NSView, CALayerDelegate {
         engine.updateVideoOutput(caps)
     }
 
+    private func resetHostedLayersForEngineChange() {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        hostedSystemLayer?.removeFromSuperlayer()
+        hostedSystemLayer = nil
+        if let ol = overlayMetalLayer {
+            if overlayHasPresentedContent {
+                clearTransparentOverlayLayer(ol)
+                overlayHasPresentedContent = false
+            }
+            ol.isHidden = true
+        }
+        CATransaction.commit()
+        lastOverlayIDs = []
+        lastOverlayVersions = [:]
+        lastOverlayConfig = nil
+    }
+
     /// Keeps the system sample-buffer layer (when the engine chose it) above the Metal layer, placed with the same
     /// gravity/aspect/zoom/shift rules as the Metal picture.
     private func hostSystemLayer(_ system: SystemVideoRenderer?) {
@@ -725,14 +806,279 @@ public final class MetalVideoView: NSView, CALayerDelegate {
             if let target {
                 target.backgroundColor = NSColor.black.cgColor
                 target.videoGravity = .resize
+                target.zPosition = 0
                 layer?.addSublayer(target)
                 clearDrawable()   // letterbox areas must not keep the last Metal picture
+            } else if let ol = overlayMetalLayer {
+                if overlayHasPresentedContent {
+                    clearTransparentOverlayLayer(ol)
+                    overlayHasPresentedContent = false
+                }
+                ol.isHidden = true
             }
             hostedSystemLayer = target; needsRedraw = true
         }
         guard let target, let system else { return }
         let rect = fitRect(content: system.displaySize, in: bounds.size)
-        if target.frame != rect { target.frame = rect }
+        if target.frame != rect { target.frame = rect; needsRedraw = true }
+    }
+
+    private static func makeCAEDRMetadata(_ meta: SystemEDRMetadata) -> CAEDRMetadata {
+        switch meta {
+        case .hlg:
+            return CAEDRMetadata.hlg
+        case let .hdr10(minLum, maxLum, maxCLL, maxFALL, scale):
+            if maxCLL != nil || maxFALL != nil {
+                // ISO/IEC 23008-2 D.2.28 (24-byte big-endian MDCV, P3-D65 primaries + actual mastering min/max)
+                // and D.2.35 (4-byte big-endian CLLI) so macOS receives MDCV, MaxCLL, and MaxFALL separately.
+                var mdcv = Data(capacity: 24)
+                func appendBE16(_ v: UInt16, to d: inout Data) { var be = v.bigEndian; withUnsafeBytes(of: &be) { d.append(contentsOf: $0) } }
+                func appendBE32(_ v: UInt32, to d: inout Data) { var be = v.bigEndian; withUnsafeBytes(of: &be) { d.append(contentsOf: $0) } }
+                // G, B, R, D65 white in 0.00002 chromaticity units (SMPTE ST 2086 P3-D65 mastering standard)
+                appendBE16(13250, to: &mdcv); appendBE16(34500, to: &mdcv)
+                appendBE16(7500, to: &mdcv);  appendBE16(3000, to: &mdcv)
+                appendBE16(34000, to: &mdcv); appendBE16(16000, to: &mdcv)
+                appendBE16(15635, to: &mdcv); appendBE16(16450, to: &mdcv)
+                let maxCode = UInt32(min(Double(UInt32.max), max(10000.0, Double(maxLum) * 10000.0)).rounded())
+                let minCode = UInt32(min(Double(maxCode), max(0.0, Double(minLum) * 10000.0)).rounded())
+                appendBE32(maxCode, to: &mdcv)
+                appendBE32(minCode, to: &mdcv)
+                var clli = Data(capacity: 4)
+                appendBE16(maxCLL ?? 0, to: &clli)
+                appendBE16(maxFALL ?? 0, to: &clli)
+                return CAEDRMetadata.hdr10(displayInfo: mdcv, contentInfo: clli, opticalOutputScale: scale)
+            }
+            return CAEDRMetadata.hdr10(minLuminance: minLum, maxLuminance: maxLum, opticalOutputScale: scale)
+        }
+    }
+
+    /// Composites subtitles/danmaku/disc overlays onto the transparent display-relative `overlayMetalLayer`
+    /// above a `CAEDRMetadata`-tagged video layer so UI/subtitles are never altered by system HDR/HLG tone mapping.
+    private func renderDisplayRelativeOverlays(caps: DisplayCapabilities, viewport ds: CGSize, videoRect rect: CGRect, time: Double) {
+        if overlays.isEmpty {
+            if let ol = overlayMetalLayer {
+                if overlayHasPresentedContent {
+                    clearTransparentOverlayLayer(ol)
+                    overlayHasPresentedContent = false
+                }
+                if !ol.isHidden {
+                    CATransaction.begin(); CATransaction.setDisableActions(true)
+                    ol.isHidden = true
+                    CATransaction.commit()
+                }
+            }
+            return
+        }
+        let scale = window?.backingScaleFactor ?? 2
+        let ol = ensureOverlayMetalLayer()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if ol.frame != bounds { ol.frame = bounds }
+        if ol.contentsScale != scale { ol.contentsScale = scale }
+        if ol.drawableSize != ds { ol.drawableSize = ds }
+        CATransaction.commit()
+        let overlayCfg: OutputConfig
+        if caps.edrAllowed {
+            let csName: CFString
+            switch caps.gamut {
+            case .bt2020: csName = CGColorSpace.extendedLinearITUR_2020
+            case .p3: csName = CGColorSpace.extendedLinearDisplayP3
+            case .srgb: csName = CGColorSpace.extendedLinearSRGB
+            }
+            overlayCfg = OutputConfig(pixelFormat: .rgba16Float, colorSpaceName: csName as String, wantsEDR: true)
+        } else {
+            let csName: CFString
+            switch caps.gamut {
+            case .bt2020: csName = CGColorSpace.itur_2020_sRGBGamma
+            case .p3: csName = CGColorSpace.displayP3
+            case .srgb: csName = CGColorSpace.sRGB
+            }
+            overlayCfg = OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: csName as String, wantsEDR: false)
+        }
+        if overlayCfg != lastOverlayConfig || ol.pixelFormat != overlayCfg.pixelFormat {
+            ol.pixelFormat = overlayCfg.pixelFormat
+            ol.colorspace = overlayCfg.colorSpace
+            ol.wantsExtendedDynamicRangeContent = overlayCfg.wantsEDR
+            ol.edrMetadata = nil
+            lastOverlayConfig = overlayCfg
+        }
+        ol.allowsNextDrawableTimeout = true
+        guard let drawable = ol.nextDrawable(), let cb = MetalContext.shared.queue.makeCommandBuffer() else { return }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = drawable.texture
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+        for o in overlays {
+            if let disc = o as? DiscMenuOverlay {
+                disc.encodeOverlay(encoder: enc, commandBuffer: cb, target: overlayCfg, viewport: ds, videoRect: rect, time: time)
+            } else {
+                o.encodeOverlay(encoder: enc, target: overlayCfg, viewport: ds, videoRect: rect, time: time)
+            }
+        }
+        enc.endEncoding()
+        if ol.isHidden {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            ol.isHidden = false
+            CATransaction.commit()
+        }
+        overlayHasPresentedContent = true
+        cb.present(drawable); cb.commit()
+    }
+
+    private func ensureOverlayMetalLayer() -> CAMetalLayer {
+        if let existing = overlayMetalLayer {
+            if existing.superlayer !== layer {
+                layer?.addSublayer(existing)
+            }
+            return existing
+        }
+        let scale = window?.backingScaleFactor ?? 2
+        let l = CAMetalLayer()
+        l.device = MetalContext.shared.device
+        l.framebufferOnly = true
+        l.pixelFormat = .bgra8Unorm
+        l.isOpaque = false
+        l.backgroundColor = NSColor.clear.cgColor
+        l.maximumDrawableCount = 3
+        l.displaySyncEnabled = true
+        l.allowsNextDrawableTimeout = true
+        l.zPosition = 10
+        l.isHidden = true
+        l.frame = bounds
+        l.contentsScale = scale
+        l.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        layer?.addSublayer(l)
+        overlayMetalLayer = l
+        return l
+    }
+
+    private func clearTransparentOverlayLayer(_ targetLayer: CAMetalLayer) {
+        targetLayer.allowsNextDrawableTimeout = true
+        guard let drawable = targetLayer.nextDrawable(), let cb = MetalContext.shared.queue.makeCommandBuffer() else { return }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = drawable.texture
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        rp.colorAttachments[0].storeAction = .store
+        cb.makeRenderCommandEncoder(descriptor: rp)?.endEncoding()
+        cb.present(drawable); cb.commit()
+    }
+
+    /// Renders subtitles/danmaku on a transparent Metal layer above `AVSampleBufferDisplayLayer`,
+    /// avoiding decoder teardown or video seek when toggling/switching subtitles.
+    private func renderSystemLayerOverlays(engine: PlayerEngine, system: SystemVideoRenderer, time: Double) {
+        let caps = displayCaps
+        if abs(caps.headroom - lastHeadroom) > 0.01
+            || abs(caps.potentialHeadroom - lastPotentialHeadroom) > 0.01
+            || caps.edrAllowed != lastEDRAllowed
+            || caps.gamut != lastGamut
+            || abs(caps.referenceHeadroom - lastReferenceHeadroom) > 0.01 {
+            lastHeadroom = caps.headroom
+            lastPotentialHeadroom = caps.potentialHeadroom
+            lastEDRAllowed = caps.edrAllowed
+            lastGamut = caps.gamut
+            lastReferenceHeadroom = caps.referenceHeadroom
+            needsRedraw = true
+        }
+        let scale = window?.backingScaleFactor ?? 2
+        let ds = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        let rect = fitRect(content: system.displaySize, in: ds)
+        videoRect = rect
+
+        if overlays.isEmpty {
+            if let ol = overlayMetalLayer {
+                if overlayHasPresentedContent {
+                    clearTransparentOverlayLayer(ol)
+                    overlayHasPresentedContent = false
+                }
+                if !ol.isHidden {
+                    CATransaction.begin(); CATransaction.setDisableActions(true)
+                    ol.isHidden = true
+                    CATransaction.commit()
+                }
+            }
+            lastOverlayIDs = []
+            needsRedraw = false
+            return
+        }
+
+        let ol = ensureOverlayMetalLayer()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        if ol.frame != bounds { ol.frame = bounds; needsRedraw = true }
+        if ol.contentsScale != scale { ol.contentsScale = scale; needsRedraw = true }
+        if ol.drawableSize != ds { ol.drawableSize = ds; needsRedraw = true }
+        let wasHidden = ol.isHidden
+        CATransaction.commit()
+        if wasHidden { needsRedraw = true }
+
+        let currentOverlayIDs = overlays.map { ObjectIdentifier($0) }
+        var overlayNeedsDraw = currentOverlayIDs != lastOverlayIDs
+        for o in overlays {
+            if let sub = o as? SubtitleOverlay {
+                if sub.prepareIfChanged(at: time, viewport: ds, videoRect: rect) {
+                    overlayNeedsDraw = true
+                }
+            } else if engine.clock.isRunning {
+                overlayNeedsDraw = true
+            }
+        }
+        guard needsRedraw || overlayNeedsDraw else { return }
+
+        let wantsEDR = caps.edrAllowed
+        let cfg: OutputConfig
+        if wantsEDR {
+            let csName: CFString
+            switch caps.gamut {
+            case .bt2020: csName = CGColorSpace.extendedLinearITUR_2020
+            case .p3: csName = CGColorSpace.extendedLinearDisplayP3
+            case .srgb: csName = CGColorSpace.extendedLinearSRGB
+            }
+            cfg = OutputConfig(pixelFormat: .rgba16Float, colorSpaceName: csName as String, wantsEDR: true)
+        } else {
+            let csName: CFString
+            switch caps.gamut {
+            case .bt2020: csName = CGColorSpace.itur_2020_sRGBGamma
+            case .p3: csName = CGColorSpace.displayP3
+            case .srgb: csName = CGColorSpace.sRGB
+            }
+            cfg = OutputConfig(pixelFormat: .bgra8Unorm, colorSpaceName: csName as String, wantsEDR: false)
+        }
+        if cfg != lastOverlayConfig || ol.pixelFormat != cfg.pixelFormat {
+            ol.pixelFormat = cfg.pixelFormat
+            ol.colorspace = cfg.colorSpace
+            ol.wantsExtendedDynamicRangeContent = cfg.wantsEDR
+            lastOverlayConfig = cfg
+        }
+        ol.allowsNextDrawableTimeout = true
+        guard let drawable = ol.nextDrawable(), let cb = MetalContext.shared.queue.makeCommandBuffer() else { return }
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = drawable.texture
+        rp.colorAttachments[0].loadAction = .clear
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0)
+        rp.colorAttachments[0].storeAction = .store
+        guard let enc = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
+        for o in overlays {
+            if let disc = o as? DiscMenuOverlay {
+                disc.encodeOverlay(encoder: enc, commandBuffer: cb, target: cfg, viewport: ds, videoRect: rect, time: time)
+            } else {
+                o.encodeOverlay(encoder: enc, target: cfg, viewport: ds, videoRect: rect, time: time)
+            }
+        }
+        enc.endEncoding()
+        cb.present(drawable)
+        cb.commit()
+        if wasHidden {
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            ol.isHidden = false
+            CATransaction.commit()
+        }
+        lastOverlayIDs = currentOverlayIDs
+        overlayHasPresentedContent = true
+        needsRedraw = false
+        for o in overlays {
+            if let sub = o as? SubtitleOverlay { sub.markPresented() }
+        }
     }
 
     private func clearDrawable() {

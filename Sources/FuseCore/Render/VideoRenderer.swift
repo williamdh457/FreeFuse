@@ -6,7 +6,38 @@ import Metal
 import simd
 
 public enum ToneMapping: Int32, Sendable, CaseIterable {
-    case clip = 0, bt2390 = 1, hable = 2, reinhard = 3, spline = 4
+    case clip = 0, bt2390 = 1, hable = 2, reinhard = 3, spline = 4, appleEDR = 5
+}
+
+/// CoreAnimation EDR metadata attached to `CAMetalLayer` when delegating final display tone mapping
+/// and ambient/backlight adaptation to macOS WindowServer (`CAEDRMetadata`, Apple public API).
+public enum SystemEDRMetadata: Equatable, Sendable {
+    /// Display-referred linear BT.2020 nits scaled by `opticalOutputScale` (`1.0` = `100 nits` diffuse white).
+    /// Carries static mastering display luminance and optional CLLI (`maxCLL` / `maxFALL`) separately without conflating them.
+    case hdr10(minLuminance: Float, maxLuminance: Float, maxCLL: UInt16?, maxFALL: UInt16?, opticalOutputScale: Float)
+    /// Scene-referred HLG linear BT.2020 scaled to Apple's `0...12` convention (`0.5 -> 1.0`, `0.75 -> 3.1796`, `1.0 -> 12.0`).
+    /// macOS applies the display-referred HLG OOTF and ambient viewing adaptation natively.
+    case hlg
+}
+
+/// HDR display brightness & shadow adaptation profile for SDR / low-headroom screens (e.g. MacBook Air LCD).
+/// Automatically yields to Apple XDR Reference Mode (`referenceHeadroom > 1.01`).
+public enum HDRDisplayAdaptation: String, Sendable, CaseIterable, Codable {
+    /// Strict studio reference white (203 nits, or 100 nits in Reference Mode) with zero shadow lift.
+    case reference
+    /// Automatically adapts reference white (~145 nits) and gentle black-anchored shadow lift on non-XDR / low-headroom
+    /// displays (`potentialHeadroom <= 2.2`), while staying neutral on true HDR/XDR displays (`potentialHeadroom > 2.2`).
+    case balanced
+    /// Stronger brightness (~110 nits white) and shadow recovery for very dark HDR masters in lit rooms / SDR laptops.
+    case darkRoomBoost
+
+    public var title: String {
+        switch self {
+        case .reference: "标准参考"
+        case .balanced: "均衡自适应"
+        case .darkRoomBoost: "暗场增强"
+        }
+    }
 }
 
 /// Physical color gamut capability of the target display surface.
@@ -26,6 +57,8 @@ public enum DisplayGamut: String, Sendable, Equatable, Codable {
 public struct DisplayCapabilities: Sendable, Equatable {
     /// Current EDR headroom (1.0 = SDR only).
     public var headroom: Double = 1
+    /// Maximum potential EDR headroom of the screen (e.g. 1.0 SDR monitor, 2.0 MacBook Air LCD, 16.0 MacBook Pro XDR).
+    public var potentialHeadroom: Double = 1
     /// Whether the display/surface can use EDR, independent of its momentary headroom.
     public var edrAllowed: Bool
     /// Target display color gamut (sRGB / Display P3 / BT.2020).
@@ -33,10 +66,16 @@ public struct DisplayCapabilities: Sendable, Equatable {
     /// Non-zero when macOS Reference Mode is active (e.g. 10.0 for 1000-nit XDR Reference Mode at 100-nit SDR white).
     public var referenceHeadroom: Double = 0
 
-    public init(headroom: Double = 1, edrAllowed: Bool? = nil, gamut: DisplayGamut? = nil, referenceHeadroom: Double = 0) {
+    public init(headroom: Double = 1, edrAllowed: Bool? = nil, gamut: DisplayGamut? = nil,
+                referenceHeadroom: Double = 0, potentialHeadroom: Double? = nil) {
         self.headroom = headroom.isFinite ? max(1, headroom) : 1
         let edr = edrAllowed ?? (self.headroom > 1.01)
         self.edrAllowed = edr
+        if let p = potentialHeadroom, p.isFinite {
+            self.potentialHeadroom = max(self.headroom, max(1, p))
+        } else {
+            self.potentialHeadroom = edr ? max(self.headroom, 2.0) : max(self.headroom, 1.0)
+        }
         self.gamut = gamut ?? (edr ? .p3 : .srgb)
         self.referenceHeadroom = (referenceHeadroom.isFinite && referenceHeadroom > 0) ? referenceHeadroom : 0
     }
@@ -47,8 +86,18 @@ public struct OutputConfig: Equatable, Sendable {
     public var pixelFormat: MTLPixelFormat
     public var colorSpaceName: String
     public var wantsEDR: Bool
+    public var edrMetadata: SystemEDRMetadata?
+
+    public init(pixelFormat: MTLPixelFormat, colorSpaceName: String, wantsEDR: Bool, edrMetadata: SystemEDRMetadata? = nil) {
+        self.pixelFormat = pixelFormat
+        self.colorSpaceName = colorSpaceName
+        self.wantsEDR = wantsEDR
+        self.edrMetadata = edrMetadata
+    }
+
     public static func == (a: OutputConfig, b: OutputConfig) -> Bool {
-        a.pixelFormat == b.pixelFormat && a.wantsEDR == b.wantsEDR && a.colorSpaceName == b.colorSpaceName
+        a.pixelFormat == b.pixelFormat && a.wantsEDR == b.wantsEDR
+            && a.colorSpaceName == b.colorSpaceName && a.edrMetadata == b.edrMetadata
     }
     public var colorSpace: CGColorSpace { CGColorSpace(name: colorSpaceName as CFString)! }
 
@@ -131,6 +180,12 @@ public struct RenderSettings: Sendable {
     public var sdrWhiteNits: Double = 203
     /// Automatically align SDR reference white to 100 nits when macOS Reference Mode is active (`referenceHeadroom > 1.01`).
     public var autoReferenceWhite = true
+    /// HDR display adaptation profile for SDR / low-headroom laptop screens (default `.reference` in FuseCore for deterministic CLI/tests).
+    public var hdrDisplayAdaptation: HDRDisplayAdaptation = .reference
+    /// Manual HDR exposure adjustment in EV stops (`-1.0 ... +1.5`, 0 = neutral). Adjusts effective HDR diffuse white without lifting pure black.
+    public var hdrBrightnessEV: Float = 0
+    /// Manual black-anchored PQ shadow lift (`0.0 ... 1.0`, 0 = neutral) for dark HDR scenes.
+    public var hdrShadowLift: Float = 0
     public var hdrEnabled = true
     public var hlgPeakNits: Double = 1000
     /// Apply Dolby Vision RPU reshaping (P5 needs it to look right; P8 falls back to its HDR10 base layer when off).
@@ -160,7 +215,8 @@ public struct RenderSettings: Sendable {
 
     public var requiresMetalComposition: Bool {
         normalizedUserRotation != 0 || flipHorizontal || flipVertical || !equalizer.isIdentity
-            || toneMapping == .spline || dynamicPeakDetection
+            || toneMapping == .spline || toneMapping == .appleEDR || dynamicPeakDetection
+            || hdrDisplayAdaptation != .reference || abs(hdrBrightnessEV) > 1e-4 || hdrShadowLift > 1e-4
             || !cropInsets.isZero || abs(panOffset.x) > 1e-4 || abs(panOffset.y) > 1e-4
             || (stereo3DMode != .off && stereo3DMode != .automatic)
     }
@@ -183,12 +239,60 @@ public struct RenderSettings: Sendable {
         dolbyVisionEnabled && (dolbyVisionFEL || dolbyVisionTrims)
     }
 
-    /// Effective SDR reference white in nits for the current display (100 nits in Apple XDR Reference Mode, otherwise `sdrWhiteNits`).
+    /// Effective SDR reference white in nits for the current display (100 nits when Reference Mode is active
+    /// and `autoReferenceWhite` is enabled, otherwise `sdrWhiteNits`).
+    /// Per Apple's Reference Display documentation, any non-zero `referenceHeadroom > 0` identifies a Reference Mode.
     public func effectiveSDRWhiteNits(for display: DisplayCapabilities) -> Double {
-        if autoReferenceWhite && display.referenceHeadroom > 1.01 {
+        if autoReferenceWhite && display.referenceHeadroom > 0 {
             return 100.0
         }
         return sdrWhiteNits.isFinite && sdrWhiteNits > 10 ? sdrWhiteNits : 203.0
+    }
+
+    /// Effective HDR diffuse white in nits after applying display adaptation (MacBook Air / SDR LCD) and manual `hdrBrightnessEV`.
+    /// Yields automatic adaptation in Apple XDR Reference Mode (`referenceHeadroom > 0`).
+    public func effectiveHDRWhiteNits(for display: DisplayCapabilities) -> Double {
+        let base = effectiveSDRWhiteNits(for: display)
+        let inReferenceMode = display.referenceHeadroom > 0
+        var adapted = base
+        if !inReferenceMode {
+            switch hdrDisplayAdaptation {
+            case .reference:
+                break
+            case .balanced:
+                // Smooth transition across low-headroom panels (1.0..2.2 -> 145/203, 2.2..3.0 -> smoothly to 1.0)
+                // so MacBook Air / SDR monitors gain legibility without a discontinuous jump at 2.20.
+                let t = min(1.0, max(0.0, (display.potentialHeadroom - 2.0) / 1.0))
+                let smooth = t * t * (3.0 - 2.0 * t)
+                let scale = (145.0 / 203.0) + (1.0 - 145.0 / 203.0) * smooth
+                adapted = base * scale
+            case .darkRoomBoost:
+                adapted = base * (110.0 / 203.0)
+            }
+        }
+        let ev = hdrBrightnessEV.isFinite ? Double(min(1.5, max(-1.0, hdrBrightnessEV))) : 0.0
+        let scaled = adapted * pow(2.0, -ev)
+        return min(400.0, max(50.0, scaled))
+    }
+
+    /// Effective black-anchored PQ shadow lift `[0, 1]` for HDR content on the current display.
+    public func effectiveHDRShadowLift(for display: DisplayCapabilities) -> Float {
+        let inReferenceMode = display.referenceHeadroom > 0
+        var autoLift: Float = 0
+        if !inReferenceMode {
+            switch hdrDisplayAdaptation {
+            case .reference:
+                autoLift = 0
+            case .balanced:
+                let t = Float(min(1.0, max(0.0, (display.potentialHeadroom - 2.0) / 1.0)))
+                let smooth = t * t * (3.0 - 2.0 * t)
+                autoLift = 0.20 * (1.0 - smooth)
+            case .darkRoomBoost:
+                autoLift = 0.45
+            }
+        }
+        let manual = hdrShadowLift.isFinite ? min(1.0, max(0.0, hdrShadowLift)) : 0
+        return min(1.0, max(0.0, autoLift + manual))
     }
 }
 
@@ -214,18 +318,99 @@ public final class VideoRenderer: @unchecked Sendable {
     }
     deinit { sws_freeContext(swsCtx) }
 
+    /// Frame-aware overload of `outputConfig`:
+    /// - Inspects Dolby Vision static mastering peak when container HDR10 mastering metadata is absent (only when DV reconstruction is active).
+    /// - Yields `CAEDRMetadata` back to self-contained Metal tone mapping when active HDR10+ curves or active DV L2/L8 trims must execute,
+    ///   or when the display is in Apple Reference Mode (`referenceHeadroom > 0`).
+    /// - Distinguishes reconstructed DV P8.4 (display-referred linear nits -> `.hdr10`) from plain HLG (scene-referred -> `.hlg`).
+    public func outputConfig(for frame: VideoFrame, display: DisplayCapabilities, forceSDR: Bool = false,
+                             supportsSystemEDRMetadata: Bool = false) -> OutputConfig {
+        var color = frame.color
+        let reconstructDovi = settings.dolbyVisionEnabled || color.dolbyVision?.profile == 5
+        let hasActiveDoviRPU = reconstructDovi && color.isHDR && (frame.nativeDovi != nil || frame.doviMetadata != nil)
+        let hasActiveDoviTrims: Bool = {
+            guard hasActiveDoviRPU, settings.dolbyVisionTrims else { return false }
+            if let dv = frame.nativeDovi { return !dv.trims.isEmpty }
+            if let md = frame.doviMetadata {
+                let count = Int(md.pointee.num_ext_blocks)
+                for i in 0..<count {
+                    let level = av_dovi_get_ext(md, Int32(i)).pointee.level
+                    if level == 2 || level == 8 { return true }
+                }
+            }
+            return false
+        }()
+        let hasActiveHDR10Plus = (frame.hdr10Plus != nil) && !hasActiveDoviRPU
+        if hasActiveDoviRPU {
+            // Reconstructed Dolby Vision outputs display-referred linear BT.2020 nits (even for P8.4 HLG base layer).
+            if color.transfer == .hlg { color.transfer = .pq }
+            if color.mastering == nil {
+                if let dv = frame.nativeDovi, dv.sourceMaxNits.isFinite, dv.sourceMaxNits >= 100 {
+                    let minLum = dv.minimumNits.isFinite ? max(0, dv.minimumNits) : 0.005
+                    color.mastering = MasteringDisplay(minLuminance: minLum, maxLuminance: dv.sourceMaxNits)
+                } else if let md = frame.doviMetadata {
+                    let col = av_dovi_get_color(md).pointee
+                    let maxNits = ColorMath.pqEOTF(Double(col.source_max_pq) / 4095.0)
+                    let minNits = ColorMath.pqEOTF(Double(col.source_min_pq) / 4095.0)
+                    if maxNits.isFinite, maxNits >= 100 {
+                        color.mastering = MasteringDisplay(minLuminance: minNits.isFinite ? max(0, minNits) : 0.005, maxLuminance: maxNits)
+                    }
+                }
+            }
+        }
+        // When active HDR10+ dynamic Bezier curves or DV L2/L8 creative trims are enabled, run a single authoritative
+        // self-contained Metal tone-mapping pass (edrMetadata = nil) instead of silently bypassing those curves.
+        let allowSystemEDR = supportsSystemEDRMetadata && !hasActiveHDR10Plus && !hasActiveDoviTrims
+        return outputConfig(for: color, display: display, forceSDR: forceSDR, supportsSystemEDRMetadata: allowSystemEDR)
+    }
+
     /// Decide the output surface for this frame on this display.
-    public func outputConfig(for color: ColorInfo, display: DisplayCapabilities, forceSDR: Bool = false) -> OutputConfig {
+    /// Pass `supportsSystemEDRMetadata: true` only when presenting on a live `CAMetalLayer` that supports `CAEDRMetadata`.
+    public func outputConfig(for color: ColorInfo, display: DisplayCapabilities, forceSDR: Bool = false,
+                             supportsSystemEDRMetadata: Bool = false) -> OutputConfig {
         if color.isHDR && (forceSDR || !settings.hdrEnabled) {
             // tone-mapped SDR into an sRGB-encoding target (PiP / thumbnails / forced SDR)
             return OutputConfig(pixelFormat: .bgra8Unorm_srgb, colorSpaceName: CGColorSpace.sRGB as String, wantsEDR: false)
         }
         if color.isHDR && settings.hdrEnabled {
+            let edr = display.edrAllowed
+            // Per Apple's Reference Display guide, any Reference Mode (`referenceHeadroom > 0`) must disable
+            // system tone-mapping metadata and run deterministic reference-bounded tone mapping.
+            let isReferenceDisplay = display.referenceHeadroom > 0
+            if settings.toneMapping == .appleEDR && edr && supportsSystemEDRMetadata && !isReferenceDisplay {
+                if color.transfer == .hlg {
+                    // Scene-referred HLG linear BT.2020 (0...12); macOS applies display-referred OOTF & ambient adaptation.
+                    return OutputConfig(
+                        pixelFormat: .rgba16Float,
+                        colorSpaceName: CGColorSpace.extendedLinearITUR_2020 as String,
+                        wantsEDR: true,
+                        edrMetadata: .hlg
+                    )
+                }
+                // Static HDR10 MDCV luminance and CLLI (maxCLL / maxFALL) are carried separately without conflating them.
+                let rawMin = color.mastering?.minLuminance ?? 0.005
+                let minNits = Float(rawMin.isFinite ? min(5.0, max(0.0, rawMin)) : 0.005)
+                let rawMax = color.mastering?.maxLuminance ?? 1000.0
+                let maxNits = Float(rawMax.isFinite ? min(10000.0, max(100.0, rawMax)) : 1000.0)
+                let cll: UInt16? = {
+                    guard let v = color.contentLight?.maxCLL, v.isFinite, v >= 1 else { return nil }
+                    return UInt16(min(10000.0, v.rounded()))
+                }()
+                let fall: UInt16? = {
+                    guard let v = color.contentLight?.maxFALL, v.isFinite, v >= 1 else { return nil }
+                    return UInt16(min(10000.0, v.rounded()))
+                }()
+                return OutputConfig(
+                    pixelFormat: .rgba16Float,
+                    colorSpaceName: CGColorSpace.extendedLinearITUR_2020 as String,
+                    wantsEDR: true,
+                    edrMetadata: .hdr10(minLuminance: minNits, maxLuminance: maxNits, maxCLL: cll, maxFALL: fall, opticalOutputScale: 100.0)
+                )
+            }
             // Current headroom can drop to 1 during the EDR ramp or at high brightness.
             // Keep a capable layer opted in; only the tone-mapping ceiling follows current headroom.
             // Target primaries adapt to the physical screen gamut (sRGB / Display P3 / BT.2020)
             // so even SDR wide-gamut displays (e.g. MacBook Air / P3 monitors) retain full P3 color volume.
-            let edr = display.edrAllowed
             let csName: CFString
             switch display.gamut {
             case .bt2020: csName = CGColorSpace.extendedLinearITUR_2020
@@ -280,6 +465,7 @@ public final class VideoRenderer: @unchecked Sendable {
         var chroma: SIMD4<Float> = SIMD4(0, 0, 1, 1)
         var srcLuma: SIMD4<Float> = SIMD4(0.212639, 0.715169, 0.072192, 0)
         var outLuma: SIMD4<Float> = SIMD4(0.212639, 0.715169, 0.072192, 0)
+        var hdrOpt: SIMD4<Float> = .zero
     }
 
     struct DoviHDR10ExtUniforms {
@@ -442,8 +628,10 @@ public final class VideoRenderer: @unchecked Sendable {
 
     /// Encodes the frame into `pass` (already begun) covering `rect` (NDC x0,y0,x1,y1),
     /// returning both retained resources and whether a draw was actually encoded.
+    /// Pass `allowDynamicPeakUpdate: false` for auxiliary passes (e.g. ambient glow) so they do not perturb main `PeakDetector` state.
     public func encodeStatus(_ frame: VideoFrame, encoder enc: MTLRenderCommandEncoder, target: OutputConfig,
-                             display: DisplayCapabilities, rect: SIMD4<Float>) throws -> (keep: [Any], didEncode: Bool) {
+                             display: DisplayCapabilities, rect: SIMD4<Float>,
+                             allowDynamicPeakUpdate: Bool = true) throws -> (keep: [Any], didEncode: Bool) {
         lastEncodeFELApplied = false
         guard let upload = makeTextures(frame) else { return ([], false) }
         let textures = upload.tex
@@ -468,33 +656,87 @@ public final class VideoRenderer: @unchecked Sendable {
         else if c.transfer == .pq || (c.dolbyVision != nil && c.transfer != .hlg) { mode = 1 }
         else if c.transfer == .hlg { mode = 2 }
         else { mode = 3 }
-        let sdrWhite = settings.effectiveSDRWhiteNits(for: display)
+        let isHDRMode = (mode == 1 || mode == 2 || mode == 4)
+        let isReferenceDisplay = display.referenceHeadroom > 0
+        // System CAEDRMetadata mode requires HDR enabled, live EDR target, and non-reference display.
+        let systemEDRKind: SystemEDRMetadata? = {
+            guard isHDRMode, settings.hdrEnabled, target.wantsEDR, !isReferenceDisplay else { return nil }
+            guard let meta = target.edrMetadata else { return nil }
+            if case .hlg = meta, mode != 2 { return nil }
+            return meta
+        }()
+        let usesSystemEDR = systemEDRKind != nil
+        let isSystemHLG: Bool = {
+            if case .hlg = systemEDRKind { return true }
+            return false
+        }()
+        let baseSDRWhite = settings.effectiveSDRWhiteNits(for: display)
+        let displayWhite: Double
+        let shadowLift: Float
+        let hdrLinearGain: Float
+        if let meta = systemEDRKind {
+            switch meta {
+            case .hlg:
+                // Apple CAEDRMetadata.hlg expects scene-referred linear values in 0...12 (0.5 -> 1.0, 0.75 -> 3.1796, 1.0 -> 12.0).
+                displayWhite = 1.0
+            case let .hdr10(_, _, _, _, scale):
+                displayWhite = Double(scale)
+            }
+            let autoEV: Double = (!isReferenceDisplay && settings.hdrDisplayAdaptation == .darkRoomBoost) ? 0.5 : 0.0
+            let manualEV = settings.hdrBrightnessEV.isFinite ? Double(min(1.5, max(-1.0, settings.hdrBrightnessEV))) : 0.0
+            hdrLinearGain = Float(pow(2.0, min(1.5, max(-1.0, autoEV + manualEV))))
+            let autoLift: Float = (!isReferenceDisplay && settings.hdrDisplayAdaptation == .darkRoomBoost) ? 0.35 : 0.0
+            let manualLift = settings.hdrShadowLift.isFinite ? min(1.0, max(0.0, settings.hdrShadowLift)) : 0
+            shadowLift = min(1.0, max(0.0, autoLift + manualLift))
+        } else {
+            displayWhite = isHDRMode
+                ? settings.effectiveHDRWhiteNits(for: display)
+                : baseSDRWhite
+            shadowLift = isHDRMode ? settings.effectiveHDRShadowLift(for: display) : 0
+            hdrLinearGain = 1.0
+        }
         var srcPeak: Double = c.transfer == .hlg ? settings.hlgPeakNits : 1000
         if let m = c.mastering, m.maxLuminance > 0 { srcPeak = m.maxLuminance }
-        if let cl = c.contentLight, cl.maxCLL > 100 { srcPeak = min(srcPeak, cl.maxCLL) }
+        if let cl = c.contentLight, cl.maxCLL >= 10 { srcPeak = min(srcPeak, cl.maxCLL) }
         var sceneAvgPQ: Float = 0
-        if settings.dynamicPeakDetection, let measurement = peakDetector.measure(frame, hlgPeakNits: settings.hlgPeakNits) {
+        if !usesSystemEDR, allowDynamicPeakUpdate, settings.dynamicPeakDetection,
+           let measurement = peakDetector.measure(frame, hlgPeakNits: settings.hlgPeakNits, floorNits: displayWhite) {
             srcPeak = measurement.peakNits
             sceneAvgPQ = Float(measurement.avgPQ)
         }
-        if let d = frame.dynamicPeak, d > 100 {
-            if frame.hdr10Plus == nil || frame.hdr10Plus?.hasGlobalCurve == true {
+        // Only apply RPU-sourced dynamicPeak when DV reconstruction is enabled (or when frame has HDR10+ dynamic metadata).
+        if let d = frame.dynamicPeak, d >= 10 {
+            let allowDynamicPeak = (frame.hdr10Plus != nil && frame.hdr10Plus?.hasGlobalCurve == true) || (frame.hdr10Plus == nil && reconstructDovi)
+            if allowDynamicPeak {
                 srcPeak = d
             }
         }
         // Source black is passed as 0 (no BT.2390 black-point mapping): the display black level is unknown (dstMin = 0),
         // avoiding headroom-dependent shadow crushing.
         let srcMin: Double = 0
-        if let (mx, _) = doviPeak, mx > 100 { srcPeak = mx }
+        if let (mx, _) = doviPeak, mx >= 10 { srcPeak = mx }
         if let doviMeta, doviMeta.l1AvgNits > 0, sceneAvgPQ <= 0 {
             sceneAvgPQ = Float(ColorMath.pqOETF(doviMeta.l1AvgNits))
         }
-        // In Apple Reference Mode (`referenceHeadroom > 1.01`), cap effective peak headroom at `referenceHeadroom`
-        // so content stays inside the calibrated un-tonemapped luminance range.
-        let effectiveHeadroom = (settings.autoReferenceWhite && display.referenceHeadroom > 1.01)
+        // Always cap effective headroom at `referenceHeadroom` on Reference Displays (`referenceHeadroom > 0`),
+        // independent of the `autoReferenceWhite` preference.
+        let effectiveHeadroom = isReferenceDisplay
             ? min(display.headroom, display.referenceHeadroom)
             : display.headroom
-        let dstPeak = target.wantsEDR ? max(sdrWhite, sdrWhite * effectiveHeadroom) : sdrWhite
+        let dstPeak: Double
+        if isSystemHLG {
+            dstPeak = 12.0
+        } else if usesSystemEDR {
+            // Preserve the full legal PQ signal range (up to 10,000 nits) into WindowServer without pre-clipping to masteringMax.
+            dstPeak = 10000.0
+        } else {
+            dstPeak = target.wantsEDR ? max(displayWhite, displayWhite * effectiveHeadroom) : displayWhite
+        }
+        let effectiveTonemap: ToneMapping = {
+            if usesSystemEDR { return .appleEDR }
+            // Offscreen, Reference Mode, active HDR10+/DV trims, or pure SDR monitor: fall back from appleEDR to adaptive Spline.
+            return settings.toneMapping == .appleEDR ? .spline : settings.toneMapping
+        }()
         let srcPrimaries: ColorPrimaries = c.primaries == .unknown ? .bt709 : c.primaries
         let outPrimaries: ColorPrimaries = target.primaries
         let sdrNeedsGamutConvert: Bool = mode == 0 && c.primariesExplicit && (srcPrimaries == .bt601 || srcPrimaries == .bt601PAL || srcPrimaries == .dciP3) && srcPrimaries != outPrimaries
@@ -530,13 +772,14 @@ public final class VideoRenderer: @unchecked Sendable {
             yuv: ColorMath.yuvToRGB(matrix: effectiveMatrix, fullRange: effectiveFullRange, bitDepth: upload.isFloat ? 8 : bitDepth),
             gamut: ColorMath.float4x4(ColorMath.gamut(from: srcPrimaries, to: outPrimaries)),
             p0: SIMD4(Float(texScale), Float(srcPeak), Float(srcMin), Float(dstPeak)),
-            p1: SIMD4(0, Float(sdrWhite), Float(settings.hlgPeakNits), Float(sdrWhite)),
+            p1: SIMD4(0, Float(displayWhite), Float(settings.hlgPeakNits), Float(displayWhite)),
             p2: SIMD4(ditherScale, settings.scaling == .lanczos ? 1 : 0, sceneAvgPQ, hdr10pTargetDisplayNits),
             eq0: SIMD4(min(0.5, max(-0.5, eq.brightness)), min(1.5, max(0.5, eq.contrast)), min(2.0, max(0.0, eq.saturation)), min(2.0, max(0.5, eq.gamma))),
             eq1: SIMD4(cos(hueRad), sin(hueRad), eqActive, sdrNeedsGamutConvert ? 1 : 0),
             chroma: chromaXform,
             srcLuma: SIMD4(srcLuma.x, srcLuma.y, srcLuma.z, decodeFlags),
-            outLuma: SIMD4(outLuma.x, outLuma.y, outLuma.z, srcTransferCode))
+            outLuma: SIMD4(outLuma.x, outLuma.y, outLuma.z, srcTransferCode),
+            hdrOpt: SIMD4(shadowLift, hdrLinearGain, isSystemHLG ? 1 : 0, 0))
         var ext = DoviHDR10ExtUniforms()
         if let hdr = frame.hdr10Plus, doviBytes == nil {
             func packAnchors(_ list: [Double]) -> (SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>) {
@@ -607,9 +850,11 @@ public final class VideoRenderer: @unchecked Sendable {
             keep.append(contentsOf: elUpload.keep)
             felApplied = true
         }
-        if reconstructDovi, doviBytes != nil, settings.dolbyVisionTrims,
+        // Decouple Dolby Vision creative trim selection from user exposure EV by targeting the calibrated display peak.
+        let trimTargetPeak = target.wantsEDR ? max(baseSDRWhite, baseSDRWhite * effectiveHeadroom) : baseSDRWhite
+        if !usesSystemEDR, reconstructDovi, doviBytes != nil, settings.dolbyVisionTrims,
            let doviMeta, !doviMeta.trims.isEmpty,
-           let trim = DoviTrimPass.interpolated(from: doviMeta.trims, targetPeakNits: dstPeak,
+           let trim = DoviTrimPass.interpolated(from: doviMeta.trims, targetPeakNits: trimTargetPeak,
                                                 targetPrimaries: outPrimaries, targetMinNits: 0,
                                                 sourcePeakNits: doviMeta.sourceMaxNits),
            !trim.isNeutral {
@@ -620,7 +865,7 @@ public final class VideoRenderer: @unchecked Sendable {
             let l1MaxPQ = Float(ColorMath.pqOETF(max(1, doviMeta.maximumNits)))
             ext.trim2 = SIMD4(trim.clipTrim, l1MinPQ, l1AvgPQ, l1MaxPQ)
         }
-        let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: settings.toneMapping.rawValue, ambient: false, format: target.pixelFormat))
+        let pipe = try ctx.videoPipeline(.init(planar: planar, mode: mode, tonemap: effectiveTonemap.rawValue, ambient: false, format: target.pixelFormat))
         enc.setRenderPipelineState(pipe)
         let uv = resolvedSourceUV(for: frame)
         var vp = VideoVertexParams(rect: rect, rotation: Int32(effectiveRotation(for: frame)), flipH: settings.flipHorizontal ? 1 : 0, flipV: settings.flipVertical ? 1 : 0,

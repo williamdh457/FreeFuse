@@ -9,6 +9,7 @@ public final class PreviewGenerator: @unchecked Sendable {
     private let url: String
     private let options: OpenOptions
     private var demuxer: Demuxer?
+    private var demuxerToken: CancellationToken?
     private var codec: UnsafeMutablePointer<AVCodecContext>?
     private var stream = -1
     private var streamColor = ColorInfo()
@@ -16,6 +17,7 @@ public final class PreviewGenerator: @unchecked Sendable {
     private var sampleAspect: Double = 1
     private var timeBase = AVRational(num: 1, den: 1000)
     private var startTime: Double = 0
+    private var mediaDurationSec: Double? = nil
     private let queue = DispatchQueue(label: "fusecore.preview", qos: .userInitiated)
     private let lock = NSLock()
     private var cache: [Int: CGImage] = [:]
@@ -29,7 +31,9 @@ public final class PreviewGenerator: @unchecked Sendable {
     }
 
     deinit {
+        cancelActiveDemuxer()
         avcodec_free_context(&codec)
+        demuxer?.stop()
         demuxer = nil
     }
 
@@ -50,34 +54,150 @@ public final class PreviewGenerator: @unchecked Sendable {
         }
     }
 
-    /// Backend extraction without main-queue callbacks or latest-request cancellation semantics.
-    public func image(at time: Double) async throws -> CGImage {
+    /// Container duration discovered via lightweight demuxer open (propagates cancellation & open errors).
+    public func probeDuration() async throws -> Double? {
         let token = CancellationToken()
+        if let external = options.cancellationToken {
+            external.onCancel { token.cancel() }
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
                     do {
+                        if isCancelled(token) { throw CancellationError() }
+                        if let cached = mediaDurationSec {
+                            continuation.resume(returning: cached)
+                            return
+                        }
+                        try openLightweightIfNeeded(cancellation: token)
+                        if isCancelled(token) {
+                            resetLightweight()
+                            throw CancellationError()
+                        }
+                        continuation.resume(returning: mediaDurationSec)
+                    } catch {
+                        if isCancelled(token) {
+                            resetLightweight()
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            token.cancel()
+            self.cancelActiveDemuxer()
+        }
+    }
+
+    /// Non-throwing convenience wrapper kept for backwards compatibility.
+    public func mediaDuration() async -> Double? {
+        try? await probeDuration()
+    }
+
+    /// Backend extraction without main-queue callbacks or latest-request cancellation semantics.
+    /// Uses lightweight keyframe decode first (reusing the demuxer across probes) and falls back
+    /// to a full `PlayerEngine` open only if keyframe decode cleanly yields no frame.
+    public func image(at time: Double) async throws -> CGImage {
+        let token = CancellationToken()
+        if let external = options.cancellationToken {
+            external.onCancel { token.cancel() }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    do {
+                        if isCancelled(token) { throw CancellationError() }
+                        if let fast = try decodeKeyframe(at: time, cancellation: token) {
+                            continuation.resume(returning: fast)
+                            return
+                        }
+                        // Release the lightweight demuxer before opening a full PlayerEngine so we
+                        // never hold two simultaneous connections to single-stream servers.
+                        resetLightweight()
+                        if isCancelled(token) { throw CancellationError() }
                         guard let image = try generateWithEngine(at: time, cancellation: token) else {
                             throw FFError(code: -1, context: "preview has no frame")
                         }
                         continuation.resume(returning: image)
-                    } catch { continuation.resume(throwing: error) }
+                    } catch {
+                        if isCancelled(token) {
+                            resetLightweight()
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
+                    }
                 }
             }
-        } onCancel: { token.cancel() }
+        } onCancel: {
+            token.cancel()
+            self.cancelActiveDemuxer()
+        }
+    }
+
+    private func isCancelled(_ token: CancellationToken?) -> Bool {
+        token?.isCancelled == true || options.cancellationToken?.isCancelled == true
+    }
+
+    private func cancelActiveDemuxer() {
+        lock.lock()
+        let token = demuxerToken
+        lock.unlock()
+        token?.cancel()
+    }
+
+    private func makeDemuxerToken(linkedTo cancellation: CancellationToken?) -> CancellationToken {
+        let token = CancellationToken()
+        if let external = options.cancellationToken {
+            external.onCancel { token.cancel() }
+        }
+        cancellation?.onCancel { token.cancel() }
+        lock.lock()
+        demuxerToken = token
+        lock.unlock()
+        return token
     }
 
     private func resetLightweight() {
         avcodec_free_context(&codec)
+        demuxer?.stop()
         demuxer = nil
         stream = -1
+        lock.lock()
+        let old = demuxerToken
+        demuxerToken = nil
+        lock.unlock()
+        old?.cancel()
     }
 
-    private func openLightweightIfNeeded() throws {
-        if demuxer != nil && codec != nil && stream >= 0 { return }
+    private func openLightweightIfNeeded(cancellation: CancellationToken? = nil) throws {
+        if isCancelled(cancellation) { throw CancellationError() }
+        lock.lock()
+        let activeDemuxerToken = demuxerToken
+        lock.unlock()
+        if demuxer != nil && codec != nil && stream >= 0, activeDemuxerToken?.isCancelled != true {
+            if let activeDemuxerToken {
+                cancellation?.onCancel { activeDemuxerToken.cancel() }
+            }
+            return
+        }
         resetLightweight()
+        if isCancelled(cancellation) { throw CancellationError() }
+        let activeToken = makeDemuxerToken(linkedTo: cancellation)
         var opts = options
         opts.cacheMB = 4
+        // Never inherit the main player's 512MB/multi-worker disk cache for scrub thumbnails.
+        opts.streamingCache = StreamingCacheConfiguration(
+            mode: .legacy,
+            memoryMB: 4,
+            diskMB: 0,
+            prefetchConcurrency: 1,
+            coalescedRunChunks: 1,
+            forwardSeekAbsorptionBytes: 0
+        )
+        opts.cancellationToken = activeToken
         let d = try Demuxer(url: url, options: opts)
         guard let fmt = d.ctx else { throw FFError(code: -1, context: "preview demuxer missing context") }
         let idx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nil, 0)
@@ -110,42 +230,65 @@ public final class PreviewGenerator: @unchecked Sendable {
         timeBase = avStream.time_base
         let fs = fmt.pointee.start_time
         startTime = fs == AV_NOPTS ? 0 : Double(fs) / Double(AV_TIME_BASE)
+        let dur = fmt.pointee.duration
+        if dur != AV_NOPTS && dur > 0 {
+            mediaDurationSec = Double(dur) / Double(AV_TIME_BASE)
+        }
     }
 
-    private func decodeKeyframe(at t: Double) throws -> CGImage? {
+    private func decodeKeyframe(at t: Double, cancellation: CancellationToken? = nil) throws -> CGImage? {
         do {
-            try openLightweightIfNeeded()
-            if let img = try attemptDecode(at: t, skipMode: AVDISCARD_NONKEY, maxPackets: 120) {
+            try openLightweightIfNeeded(cancellation: cancellation)
+            if let img = try attemptDecode(at: t, skipMode: AVDISCARD_NONKEY, maxPackets: 120, cancellation: cancellation) {
                 return img
             }
+            if isCancelled(cancellation) { throw CancellationError() }
             // Some streams lack keyframe packet flags; retry once without discarding non-keys.
-            return try attemptDecode(at: t, skipMode: AVDISCARD_DEFAULT, maxPackets: 160)
+            return try attemptDecode(at: t, skipMode: AVDISCARD_DEFAULT, maxPackets: 160, cancellation: cancellation)
         } catch {
             resetLightweight()
             throw error
         }
     }
 
-    private func attemptDecode(at t: Double, skipMode: AVDiscard, maxPackets: Int) throws -> CGImage? {
+    private func attemptDecode(at t: Double, skipMode: AVDiscard, maxPackets: Int, cancellation: CancellationToken? = nil) throws -> CGImage? {
         guard let d = demuxer, let fmt = d.ctx, let c = codec, stream >= 0 else { return nil }
+        if isCancelled(cancellation) { throw CancellationError() }
         c.pointee.skip_frame = skipMode
         let target = max(0, t)
         let seekSec = startTime + target
         let tb = timeBase.num > 0 && timeBase.den > 0 ? Double(timeBase.num) / Double(timeBase.den) : 1.0 / 1000.0
         let ts = Int64((seekSec / tb).rounded())
         if av_seek_frame(fmt, Int32(stream), ts, AVSEEK_FLAG_BACKWARD) < 0 {
+            if isCancelled(cancellation) { throw CancellationError() }
+            if let pbErr = fmt.pointee.pb?.pointee.error, pbErr < 0 {
+                throw FFError(code: pbErr, context: "preview seek io error")
+            }
             let globalTS = Int64(seekSec * Double(AV_TIME_BASE))
             _ = av_seek_frame(fmt, -1, globalTS, AVSEEK_FLAG_BACKWARD)
+            if isCancelled(cancellation) { throw CancellationError() }
+            if let pbErr = fmt.pointee.pb?.pointee.error, pbErr < 0 {
+                throw FFError(code: pbErr, context: "preview seek io error")
+            }
         }
+        if isCancelled(cancellation) { throw CancellationError() }
         avcodec_flush_buffers(c)
 
         let pkt = Packet()
         let frame = Frame()
         var seenVideoPackets = 0
         for _ in 0..<maxPackets {
+            if isCancelled(cancellation) { throw CancellationError() }
             av_packet_unref(pkt.ptr)
             let r = av_read_frame(fmt, pkt.ptr)
-            if r < 0 { break }
+            if r < 0 {
+                if isCancelled(cancellation) { throw CancellationError() }
+                if let pbErr = fmt.pointee.pb?.pointee.error, pbErr < 0 {
+                    throw FFError(code: pbErr, context: "preview read io error")
+                }
+                if r == FFError.eof { break }
+                throw FFError(code: r, context: "preview av_read_frame")
+            }
             guard Int(pkt.ptr.pointee.stream_index) == stream else { continue }
             seenVideoPackets += 1
             if skipMode == AVDISCARD_NONKEY && seenVideoPackets > 40 { break }
@@ -161,9 +304,11 @@ public final class PreviewGenerator: @unchecked Sendable {
                 return try renderThumbnail(frame)
             }
         }
+        if isCancelled(cancellation) { throw CancellationError() }
         // Drain one delayed frame on EOF
         _ = avcodec_send_packet(c, nil)
         if avcodec_receive_frame(c, frame.ptr) == 0 {
+            if isCancelled(cancellation) { throw CancellationError() }
             return try renderThumbnail(frame)
         }
         return nil
@@ -184,16 +329,20 @@ public final class PreviewGenerator: @unchecked Sendable {
         let engine = PlayerEngine()
         defer { engine.close() }
         engine.audioPassthrough = false
+        let engineToken = CancellationToken()
+        cancellation?.onCancel { engineToken.cancel() }
+        options.cancellationToken?.onCancel { engineToken.cancel() }
         var request = PlayerEngine.OpenRequest(url: url)
-        request.options = options; request.options.cacheMB = 8; request.options.cancellationToken = cancellation ?? options.cancellationToken
+        request.options = options; request.options.cacheMB = 8; request.options.cancellationToken = engineToken
         request.autoplay = false; request.startTime = max(0, t)
         try engine.open(request)
         let deadline = Date().addingTimeInterval(10)
         while engine.state != .paused, Date() < deadline {
-            if cancellation?.isCancelled == true { throw URLError(.cancelled) }
+            if engineToken.isCancelled { throw CancellationError() }
             if case .failed(let message) = engine.state { throw FFError(code: -1, context: message) }
             usleep(2000)
         }
+        if engineToken.isCancelled { throw CancellationError() }
         guard let frame = engine.presenter.current else { throw FFError(code: -1, context: "preview timed out") }
         let height = max(1, (width / max(1, frame.displaySize.width) * frame.displaySize.height).rounded())
         return try offscreen.renderSDR(frame, size: CGSize(width: width, height: height))

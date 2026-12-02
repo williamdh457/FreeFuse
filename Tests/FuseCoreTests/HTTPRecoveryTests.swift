@@ -586,4 +586,248 @@ final class HTTPRecoveryTests: XCTestCase {
         XCTAssertEqual(d2.count, 2)
         XCTAssertGreaterThan(unvalHTTP.contentEpoch, epoch2)
     }
+
+    func testStreamingRangeResumesAfterMidStreamDisconnectWithoutDuplicateBytes() throws {
+        final class MidStreamDropStub: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var requestedRanges: [String] = []
+            nonisolated(unsafe) static var droppedOnce = false
+            static let payload = Data((0..<16384).map { UInt8($0 % 251) })
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "stream-resume.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.payload.count - 1)
+                let slice = Self.payload.subdata(in: start..<(end + 1))
+                let shouldDrop: Bool = Self.lock.withLock {
+                    Self.requestedRanges.append(range)
+                    if slice.count > 1 && !Self.droppedOnce {
+                        Self.droppedOnce = true
+                        return true
+                    }
+                    return false
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(Self.payload.count)",
+                    "Content-Length": "\(slice.count)",
+                    "ETag": "\"stream-v1\"",
+                ])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                if shouldDrop {
+                    client?.urlProtocol(self, didLoad: slice.prefix(4096))
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) {
+                        self.client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                    }
+                    return
+                }
+                client?.urlProtocol(self, didLoad: slice)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        MidStreamDropStub.lock.withLock {
+            MidStreamDropStub.requestedRanges = []
+            MidStreamDropStub.droppedOnce = false
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MidStreamDropStub.self]
+        let src = try HTTPSource(
+            url: URL(string: "https://stream-resume.invalid/file")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 3, initialBackoff: 0)
+        )
+
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            var data = Data()
+            var chunks = 0
+            func append(_ d: Data) { lock.lock(); data.append(d); chunks += 1; lock.unlock() }
+        }
+        let collector = Collector()
+        let total = try src.readStreaming(at: 0, count: MidStreamDropStub.payload.count) { chunk in
+            collector.append(chunk)
+            return true
+        }
+        XCTAssertEqual(total, MidStreamDropStub.payload.count)
+        XCTAssertEqual(collector.data, MidStreamDropStub.payload)
+        XCTAssertGreaterThanOrEqual(collector.chunks, 2)
+        XCTAssertEqual(src.reconnects, 1)
+        let ranges = MidStreamDropStub.lock.withLock { MidStreamDropStub.requestedRanges }
+        XCTAssertTrue(ranges.contains("bytes=0-16383"))
+        XCTAssertTrue(ranges.contains("bytes=4096-16383"))
+    }
+
+    func testStreamingRangeRejectsMutatedValidatorBeforeDeliveringAnyBytes() throws {
+        final class MutatedStreamStub: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "stream-mutate.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], 4095)
+                let slice = Data(repeating: start == 0 ? 0x11 : 0x22, count: end - start + 1)
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/4096",
+                    "Content-Length": "\(slice.count)",
+                    "ETag": start == 0 ? "\"v1\"" : "\"v2\"",
+                ])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: slice)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MutatedStreamStub.self]
+        let src = try HTTPSource(url: URL(string: "https://stream-mutate.invalid/file")!, configuration: cfg, recoveryPolicy: .init(maximumRetries: 0))
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls = 0
+            func inc() { lock.lock(); calls += 1; lock.unlock() }
+            var value: Int { lock.lock(); defer { lock.unlock() }; return calls }
+        }
+        let callbackCalls = Counter()
+        XCTAssertThrowsError(try src.readStreaming(at: 1024, count: 1024) { _ in
+            callbackCalls.inc()
+            return true
+        }) { error in
+            XCTAssertEqual(error as? HTTPSourceError, .resourceChanged)
+        }
+        XCTAssertEqual(callbackCalls.value, 0, "Mutated response must be rejected at headers before any body bytes reach onChunk")
+    }
+
+    func testStreamingRangePerRequestCancellationLeavesSourceUsable() throws {
+        final class SlowCancelStub: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var stoppedCount = 0
+            static let startedSlow = DispatchSemaphore(value: 0)
+            private var cancelled = false
+
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "stream-cancel.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {
+                cancelled = true
+                Self.lock.withLock { Self.stoppedCount += 1 }
+            }
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], 8191)
+                let slice = Data((start...end).map { UInt8($0 % 251) })
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/8192",
+                    "Content-Length": "\(slice.count)",
+                    "ETag": "\"cancel-v1\"",
+                ])!
+                if start == 1024 {
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    Self.startedSlow.signal()
+                    // Hold open without delivering until cancelled.
+                    return
+                }
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: slice)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        SlowCancelStub.lock.withLock { SlowCancelStub.stoppedCount = 0 }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [SlowCancelStub.self]
+        let src = try HTTPSource(url: URL(string: "https://stream-cancel.invalid/file")!, configuration: cfg, recoveryPolicy: .init(maximumRetries: 0, requestTimeout: 5))
+
+        let reqToken = CancellationToken()
+        let done = expectation(description: "per-request cancel completed")
+        let errBox = NSLock()
+        nonisolated(unsafe) var caught: Error?
+        let t0 = Date()
+        DispatchQueue.global().async {
+            defer { done.fulfill() }
+            do {
+                _ = try src.readStreaming(at: 1024, count: 4096, cancellationToken: reqToken) { _ in true }
+            } catch {
+                errBox.withLock { caught = error }
+            }
+        }
+        XCTAssertEqual(SlowCancelStub.startedSlow.wait(timeout: .now() + 2), .success)
+        reqToken.cancel()
+        wait(for: [done], timeout: 1.0)
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 0.5)
+        XCTAssertEqual(errBox.withLock { caught } as? HTTPSourceError, .cancelled)
+        XCTAssertGreaterThanOrEqual(SlowCancelStub.lock.withLock { SlowCancelStub.stoppedCount }, 1)
+
+        // Source itself remains healthy for subsequent reads.
+        let followUp = try src.read(at: 4096, count: 16)
+        XCTAssertEqual(followUp, Data((4096..<4112).map { UInt8($0 % 251) }))
+    }
+
+    func testHTTP429RetryAfterHeaderHonoredAndTracked() throws {
+        final class RateLimitStub: URLProtocol {
+            static let lock = NSLock()
+            nonisolated(unsafe) static var dataAttempt = 0
+            static let payload = Data((0..<4096).map { UInt8($0 % 251) })
+            override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "rate-limit-429.invalid" }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func stopLoading() {}
+            override func startLoading() {
+                let url = request.url!
+                let range = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-0"
+                let bounds = range.dropFirst(6).split(separator: "-").map { Int($0)! }
+                let start = bounds[0], end = min(bounds[1], Self.payload.count - 1)
+                let length = end - start + 1
+                if length > 1 {
+                    let attempt = Self.lock.withLock { () -> Int in Self.dataAttempt += 1; return Self.dataAttempt }
+                    if attempt == 1 {
+                        let resp = HTTPURLResponse(url: url, statusCode: 429, httpVersion: "HTTP/1.1", headerFields: [
+                            "Retry-After": "1",
+                            "Content-Length": "0",
+                        ])!
+                        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                        client?.urlProtocolDidFinishLoading(self)
+                        return
+                    }
+                }
+                let slice = Self.payload[start...end]
+                let resp = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [
+                    "Content-Range": "bytes \(start)-\(end)/\(Self.payload.count)",
+                    "Content-Length": "\(slice.count)",
+                    "ETag": "\"rl-v1\"",
+                ])!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(slice))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+
+        RateLimitStub.lock.withLock { RateLimitStub.dataAttempt = 0 }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RateLimitStub.self]
+        let src = try HTTPSource(
+            url: URL(string: "https://rate-limit-429.invalid/media.mkv")!,
+            configuration: cfg,
+            recoveryPolicy: .init(maximumRetries: 2, requestTimeout: 5, initialBackoff: 0.05)
+        )
+        let t0 = Date()
+        let receivedLock = NSLock()
+        nonisolated(unsafe) var received = Data()
+        let count = try src.readStreaming(at: 0, count: 2048) { chunk in
+            receivedLock.withLock { received.append(chunk) }
+            return true
+        }
+        let elapsed = Date().timeIntervalSince(t0)
+        XCTAssertEqual(count, 2048)
+        XCTAssertEqual(receivedLock.withLock { received }, RateLimitStub.payload.prefix(2048))
+        XCTAssertGreaterThanOrEqual(elapsed, 0.85, "429 Retry-After: 1 must override tiny 0.05s exponential backoff (elapsed=\(elapsed)s)")
+        XCTAssertEqual(src.rateLimitCount, 1)
+        XCTAssertEqual(src.reconnects, 1)
+        XCTAssertEqual(src.requestCount, 3)
+    }
 }

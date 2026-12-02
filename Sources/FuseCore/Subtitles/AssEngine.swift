@@ -44,10 +44,18 @@ public final class AssEngine: @unchecked Sendable {
     }
 
     public func addFont(name: String, data: Data) {
-        guard !data.isEmpty, data.count <= 32 << 20 else { return }
+        addFonts([(name: name, data: data)])
+    }
+
+    /// Registers a batch of fonts and refreshes the libass font provider only once.
+    public func addFonts(_ fonts: [(name: String, data: Data)]) {
+        let valid = fonts.filter { !$0.data.isEmpty && $0.data.count <= 32 << 20 }
+        guard !valid.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
-        data.withUnsafeBytes { raw in
-            ass_add_font(lib, name, raw.baseAddress!.assumingMemoryBound(to: CChar.self), Int32(data.count))
+        for font in valid {
+            font.data.withUnsafeBytes { raw in
+                ass_add_font(lib, font.name, raw.baseAddress!.assumingMemoryBound(to: CChar.self), Int32(font.data.count))
+            }
         }
         ass_set_fonts(renderer, nil, "PingFang SC", Int32(ASS_FONTPROVIDER_AUTODETECT.rawValue), nil, 1)
     }
@@ -98,11 +106,14 @@ public final class AssEngine: @unchecked Sendable {
         if isNativeASS && !style.overrideASS {
             if style.topAligned {
                 var st = ASS_Style()
+                let name = strdup("FreeFuseTop"), font = strdup(style.fontName)
+                st.Name = name; st.FontName = font
                 st.Alignment = 6
                 st.MarginL = Int32(playResY * 0.05); st.MarginR = st.MarginL
                 st.MarginV = Int32(playResY * 0.04)
                 ass_set_selective_style_override(renderer, &st)
                 ass_set_selective_style_override_enabled(renderer, Int32(ASS_OVERRIDE_BIT_ALIGNMENT.rawValue | ASS_OVERRIDE_BIT_MARGINS.rawValue))
+                free(name); free(font)
             } else {
                 ass_set_selective_style_override_enabled(renderer, 0)
             }

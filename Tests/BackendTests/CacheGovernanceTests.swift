@@ -83,11 +83,20 @@ final class CacheGovernanceTests: XCTestCase {
         ))
         let gov = backend.cacheGovernance
 
-        // L2 quota clamped between 128 MB and 2 GB and <= 10% free disk space.
+        // L2 quota clamped between 128 MB and 4 GB and <= 10% free disk space.
         await backend.setCacheQuotas(l2MaxBytes: 10 << 30)
         let quotas = await gov.quotas()
-        XCTAssertLessThanOrEqual(quotas.l2MaxBytes, 2 << 30)
+        XCTAssertEqual(quotas.l2MaxBytes, 4 << 30)
         XCTAssertLessThanOrEqual(quotas.l2EffectiveMaxBytes, quotas.l2MaxBytes)
+
+        // Default `.limited` presets (both 128 MB and 512 MB cold-start defaults) honour the configured L2 effective cap.
+        await backend.setCacheQuotas(l2MaxBytes: 1 << 30)
+        let limitedCfg = await gov.streamingCacheConfiguration(basedOn: .limited)
+        let coldStartLimitedCfg = await gov.streamingCacheConfiguration(basedOn: StreamingCacheConfiguration(mode: .limited, diskMB: 512))
+        let expectedCapMB = max(16, Int(await gov.effectiveL2MaxBytes() / (1 << 20)))
+        XCTAssertEqual(limitedCfg.diskMB, expectedCapMB)
+        XCTAssertEqual(coldStartLimitedCfg.diskMB, expectedCapMB)
+        await backend.setCacheQuotas(l2MaxBytes: 4 << 30)
 
         // L3 sidecars & subtitles TTL (30 days) + 128 MB cap.
         let oldSub = gov.l3SubtitlesDirectory.appendingPathComponent("expired.srt")
@@ -201,5 +210,49 @@ final class CacheGovernanceTests: XCTestCase {
         }
         XCTAssertFalse(memHasCache, ".memoryOnly must pass diskCache: nil to ServerTimelinePreview")
         XCTAssertTrue(autoHasCache, ".automatic must pass timelinePreviewCache to ServerTimelinePreview")
+    }
+
+    func testRecordL1WriteThrottlesTrimUntilThresholdOrForce() async throws {
+        let dataDir = temp.appendingPathComponent("data-throttle", isDirectory: true)
+        let cacheDir = temp.appendingPathComponent("cache-throttle", isDirectory: true)
+        let backend = try FreeFuseBackend(configuration: BackendConfiguration(
+            dataDirectory: dataDir, cacheDirectory: cacheDir, onlineMetadata: false
+        ))
+        let gov = backend.cacheGovernance
+
+        // Establish a 256 MB L1 cap and reset the throttle window (`lastL1TrimAt = now`, `l1WritesSinceTrim = 0`).
+        await backend.setCacheQuotas(l1MaxBytes: 256 << 20)
+
+        // Seed 320 MB of cold L1 files exceeding the 256 MB cap.
+        var coldFiles: [URL] = []
+        for i in 0..<5 {
+            let file = gov.l1ThumbsDirectory.appendingPathComponent("throttle-\(i).bin")
+            try Data(repeating: UInt8(i), count: 64 << 20).write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(Double(i * 10 - 200))], ofItemAtPath: file.path)
+            coldFiles.append(file)
+        }
+
+        // First 23 writes inside the 5-minute window must NOT scan/trim L1.
+        for _ in 0..<23 {
+            await gov.recordL1Write()
+        }
+        for file in coldFiles {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "Writes below threshold (24) must not trigger L1 trim")
+        }
+
+        // 24th write hits the threshold and trims L1 down toward 80%.
+        await gov.recordL1Write()
+        let reportAfterThreshold = await backend.cacheUsageReport()
+        XCTAssertLessThanOrEqual(reportAfterThreshold.l1.usedBytes, (256 << 20) * 85 / 100)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: coldFiles[0].path))
+
+        // Add another 128 MB to exceed 256 MB again and verify `force: true` trims immediately on write #1.
+        let extraA = gov.l1ThumbsDirectory.appendingPathComponent("force-a.bin")
+        let extraB = gov.l1ThumbsDirectory.appendingPathComponent("force-b.bin")
+        try Data(repeating: 0xAA, count: 64 << 20).write(to: extraA)
+        try Data(repeating: 0xBB, count: 64 << 20).write(to: extraB)
+        await gov.recordL1Write(force: true)
+        let reportAfterForce = await backend.cacheUsageReport()
+        XCTAssertLessThanOrEqual(reportAfterForce.l1.usedBytes, (256 << 20) * 85 / 100)
     }
 }

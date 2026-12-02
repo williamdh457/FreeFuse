@@ -37,9 +37,23 @@ final class RemoteInput: ObservableObject {
         guard keyMonitor == nil else { return }
         // Key events: only consumed while the TV window is key (the player has its own key handling).
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
-            guard let self, TVMode.shared.isKeyWindow(e.window), !(e.window?.firstResponder is NSTextView) else { return e }
+            guard let self, TVMode.shared.isKeyWindow(e.window) else { return e }
+            if e.keyCode == 50 { return nil }   // ` from the voice key: handled through HID (never leak into search box)
+            if let textView = e.window?.firstResponder as? NSTextView {
+                // When focus is in search results or on the top bar (and no IME session is open),
+                // intercept Space so it triggers .select instead of inserting a space into the search box.
+                if e.keyCode == 49,
+                   e.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+                   !textView.hasMarkedText(),
+                   TVMode.shared.isSearch,
+                   (TVMode.shared.searchInResults || TVMode.shared.focusRow == -1) {
+                    self.handler?(.select)
+                    return nil
+                }
+                return e
+            }
+            guard e.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return e }
             if TVMode.shared.handleText(e) { return nil }
-            if e.keyCode == 50 { return nil }   // ` from the voice key: handled through HID
             guard let cmd = Self.command(forKeyCode: e.keyCode) else { return e }
             self.handler?(cmd)
             return nil

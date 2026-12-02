@@ -72,6 +72,7 @@ public struct MetadataPipeline: Sendable {
     public struct Outcome<T: Sendable>: Sendable {
         public var metadata: T
         public var errors: [String]
+        public var wasCancelled: Bool = false
     }
 
     public func movieMetadata(for query: MetadataQuery) async -> Outcome<MovieMetadata> {
@@ -89,8 +90,10 @@ public struct MetadataPipeline: Sendable {
         var query = query
         var local = empty, online = empty, fallback = empty
         var errors: [String] = []
+        var wasCancelled = false
         let localWinsEverything = preferLocalMetadata && preferLocalArtwork
         for provider in providers {
+            if Task.isCancelled { wasCancelled = true; break }
             if local.lockData == true, provider.id != "filename" { continue }
             let combined = Self.combine(local, online, fallback, metadata: preferLocalMetadata, artwork: preferLocalArtwork)
             if combined.isComplete, localWinsEverything || online.title != nil { break }
@@ -106,11 +109,22 @@ public struct MetadataPipeline: Sendable {
                 query.bangumiID = query.bangumiID ?? now.bangumiID
                 if let series = now as? SeriesMetadata { query.tvmazeID = query.tvmazeID ?? series.tvmazeID }
                 if query.year == nil, T.self == MovieMetadata.self { query.year = now.year }
+            } catch is CancellationError {
+                wasCancelled = true
+                break
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                wasCancelled = true
+                break
             } catch {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
                 errors.append("\(provider.id): \(error)")
             }
         }
-        return Outcome(metadata: Self.combine(local, online, fallback, metadata: preferLocalMetadata, artwork: preferLocalArtwork), errors: errors)
+        return Outcome(metadata: Self.combine(local, online, fallback, metadata: preferLocalMetadata, artwork: preferLocalArtwork),
+                       errors: errors, wasCancelled: wasCancelled || Task.isCancelled)
     }
 
     static func combine<T: PipelineMetadata>(_ local: T, _ online: T, _ fallback: T, metadata localFirst: Bool, artwork localArt: Bool) -> T {
@@ -129,14 +143,23 @@ public struct MetadataPipeline: Sendable {
     public func search(_ text: String, kind: MetadataKind, year: Int? = nil) async -> Outcome<[MetadataCandidate]> {
         var all: [MetadataCandidate] = []
         var errors: [String] = []
+        var wasCancelled = false
         for provider in providers {
+            if Task.isCancelled { wasCancelled = true; break }
             do {
                 all += try await provider.search(text, kind: kind, year: year)
+            } catch is CancellationError {
+                wasCancelled = true
+                break
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                wasCancelled = true
+                break
             } catch {
+                if Task.isCancelled { wasCancelled = true; break }
                 errors.append("\(provider.id): \(error)")
             }
         }
-        return Outcome(metadata: all, errors: errors)
+        return Outcome(metadata: all, errors: errors, wasCancelled: wasCancelled || Task.isCancelled)
     }
 
     /// Full metadata for a chosen candidate, from its provider, with the

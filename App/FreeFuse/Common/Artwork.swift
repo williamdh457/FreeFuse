@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
@@ -239,28 +240,46 @@ final class ArtworkLoader {
     /// Decode sizes (longest edge, pixels); views ask for the smallest bucket that covers them.
     static let buckets = [256, 512, 768, 1024, 1536, 2048, 2880]
     private let cache = NSCache<NSString, NSImage>()
+    private let ambientCache = NSCache<NSString, NSImage>()
     private var inflight: [String: Task<CGImage?, Never>] = [:]
+    private var fallbackInflight: [UUID: Task<CGImage?, Never>] = [:]
+    private var ambientInflight: [String: (allowBackendFallback: Bool, task: Task<CGImage?, Never>)] = [:]
     private var prefetchTask: Task<Void, Never>?
+    private nonisolated static let ciContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false,
+    ])
 
     init() {
         cache.totalCostLimit = 384 << 20
         cache.countLimit = 2_000
+        ambientCache.totalCostLimit = 32 << 20
+        ambientCache.countLimit = 32
     }
 
     /// Drops decoded images (used after clearing the disk tier).
     func clearMemory() {
         prefetchTask?.cancel()
         cache.removeAllObjects()
+        ambientCache.removeAllObjects()
     }
 
     func cancelRouteReads() async {
         let tasks = Array(inflight.values)
         inflight.removeAll()
+        let fallbackTasks = Array(fallbackInflight.values)
+        fallbackInflight.removeAll()
+        let ambTasks = ambientInflight.values.map(\.task)
+        ambientInflight.removeAll()
         let prefetch = prefetchTask
         prefetchTask = nil
         prefetch?.cancel()
         for task in tasks { task.cancel() }
+        for task in fallbackTasks { task.cancel() }
+        for task in ambTasks { task.cancel() }
         for task in tasks { _ = await task.value }
+        for task in fallbackTasks { _ = await task.value }
+        for task in ambTasks { _ = await task.value }
         await prefetch?.value
     }
 
@@ -274,7 +293,128 @@ final class ArtworkLoader {
 
     private func memoryKey(_ source: ArtworkSource, _ maxPixel: Int) -> NSString { "\(source.key)@\(maxPixel)" as NSString }
 
+    private func ambientKey(_ source: ArtworkSource, maxPixel: Int, blurRadius: CGFloat, saturation: CGFloat) -> NSString {
+        "\(source.key)@amb-\(maxPixel)-b\(Int((blurRadius * 10).rounded()))-s\(Int((saturation * 100).rounded()))" as NSString
+    }
+
     func cached(_ source: ArtworkSource, maxPixel: Int = 1024) -> NSImage? { cache.object(forKey: memoryKey(source, maxPixel)) }
+
+    func cachedAmbient(_ source: ArtworkSource, maxPixel: Int = 256, blurRadius: CGFloat = 6, saturation: CGFloat = 1.0) -> NSImage? {
+        ambientCache.object(forKey: ambientKey(source, maxPixel: maxPixel, blurRadius: blurRadius, saturation: saturation))
+    }
+
+    private func startAmbientTask(for source: ArtworkSource,
+                                  maxPixel: Int,
+                                  blurRadius: CGFloat,
+                                  saturation: CGFloat,
+                                  allowBackendFallback: Bool) -> Task<CGImage?, Never> {
+        Task<CGImage?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            let baseImage: NSImage?
+            if let existing = self.smallestCached(source) {
+                baseImage = existing
+            } else {
+                baseImage = await self.image(for: source, maxPixel: maxPixel, allowBackendFallback: allowBackendFallback)
+            }
+            guard !Task.isCancelled, let baseImage else { return nil }
+            var rect = NSRect(origin: .zero, size: baseImage.size)
+            guard let baseCG = baseImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
+            let renderTask = Task.detached(priority: .utility) { () -> CGImage? in
+                guard !Task.isCancelled else { return nil }
+                return Self.renderAmbientCGImage(from: baseCG, maxPixel: maxPixel, blurRadius: blurRadius, saturation: saturation)
+            }
+            return await withTaskCancellationHandler {
+                await renderTask.value
+            } onCancel: {
+                renderTask.cancel()
+            }
+        }
+    }
+
+    /// Decodes a low-resolution copy (reusing the smallest in-memory decoded image when available) and pre-blurs
+    /// it off the main thread once, avoiding per-frame full-screen real-time GPU blur passes.
+    func ambientImage(for source: ArtworkSource,
+                      maxPixel: Int = 256,
+                      blurRadius: CGFloat = 6,
+                      saturation: CGFloat = 1.0,
+                      allowBackendFallback: Bool = false) async -> NSImage? {
+        let key = ambientKey(source, maxPixel: maxPixel, blurRadius: blurRadius, saturation: saturation)
+        if let img = ambientCache.object(forKey: key) { return img }
+        let id = key as String
+        let entry: (allowBackendFallback: Bool, task: Task<CGImage?, Never>)
+        if let existing = ambientInflight[id] {
+            entry = existing
+        } else {
+            let created = startAmbientTask(for: source,
+                                           maxPixel: maxPixel,
+                                           blurRadius: blurRadius,
+                                           saturation: saturation,
+                                           allowBackendFallback: allowBackendFallback)
+            entry = (allowBackendFallback, created)
+            ambientInflight[id] = entry
+        }
+        var cg = await entry.task.value
+        if ambientInflight[id]?.task == entry.task { ambientInflight[id] = nil }
+        guard !Task.isCancelled else { return nil }
+        if cg == nil, allowBackendFallback, !entry.allowBackendFallback {
+            let fallbackEntry: (allowBackendFallback: Bool, task: Task<CGImage?, Never>)
+            if let existing = ambientInflight[id], existing.allowBackendFallback {
+                fallbackEntry = existing
+            } else {
+                let created = startAmbientTask(for: source,
+                                               maxPixel: maxPixel,
+                                               blurRadius: blurRadius,
+                                               saturation: saturation,
+                                               allowBackendFallback: true)
+                fallbackEntry = (true, created)
+                ambientInflight[id] = fallbackEntry
+            }
+            cg = await fallbackEntry.task.value
+            if ambientInflight[id]?.task == fallbackEntry.task { ambientInflight[id] = nil }
+            guard !Task.isCancelled else { return nil }
+        }
+        guard let cg else { return nil }
+        if let img = ambientCache.object(forKey: key) { return img }
+        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        ambientCache.setObject(img, forKey: key, cost: cg.width * cg.height * 4)
+        return img
+    }
+
+    private nonisolated static func renderAmbientCGImage(from cg: CGImage,
+                                                         maxPixel: Int,
+                                                         blurRadius: CGFloat,
+                                                         saturation: CGFloat) -> CGImage {
+        var input = CIImage(cgImage: cg)
+        let longest = max(input.extent.width, input.extent.height)
+        if maxPixel > 0, longest > CGFloat(maxPixel) && longest > 0 {
+            let ratio = CGFloat(maxPixel) / longest
+            input = input.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
+        }
+        let extent = input.extent.integral
+        guard !extent.isEmpty else { return cg }
+        guard blurRadius > 0.05 || abs(saturation - 1.0) > 0.01 else {
+            return ciContext.createCGImage(input, from: extent) ?? cg
+        }
+        var current = input.clampedToExtent()
+        if blurRadius > 0.05, let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(current, forKey: kCIInputImageKey)
+            blur.setValue(blurRadius, forKey: kCIInputRadiusKey)
+            if let out = blur.outputImage { current = out }
+        }
+        if abs(saturation - 1.0) > 0.01, let color = CIFilter(name: "CIColorControls") {
+            color.setValue(current, forKey: kCIInputImageKey)
+            color.setValue(saturation, forKey: kCIInputSaturationKey)
+            if let out = color.outputImage { current = out }
+        }
+        let cropped = current.cropped(to: extent)
+        return ciContext.createCGImage(cropped, from: extent) ?? cg
+    }
+
+    /// Smallest decoded size already in memory — avoids re-scaling huge hero images for low-res blur/palette passes.
+    func smallestCached(_ source: ArtworkSource) -> NSImage? {
+        for bucket in Self.buckets { if let image = cache.object(forKey: memoryKey(source, bucket)) { return image } }
+        return nil
+    }
 
     /// Any decoded size already in memory — shown immediately while the right size loads.
     func anyCached(_ source: ArtworkSource) -> NSImage? {
@@ -319,16 +459,27 @@ final class ArtworkLoader {
         }
         var cg = await task.value
         if inflight[id] == task { inflight[id] = nil }
+        guard !Task.isCancelled else { return nil }
         // Stage 2 (foreground only): backend fallback (embedded cover / frame grab), coalesced inside `backend.artworkTasks`.
         if cg == nil, allowBackendFallback, case .library(let ref, _, _) = source {
             let backend = AppModel.shared.backend
             let preferEmbedded = AppModel.shared.prefs.preferEmbeddedArtwork
-            cg = await Task.detached(priority: .userInitiated) {
+            let fallbackID = UUID()
+            let fallbackTask = Task.detached(priority: .userInitiated) { () -> CGImage? in
+                guard !Task.isCancelled else { return nil }
                 guard let art = try? await backend.prepareArtwork(for: ref, preferEmbedded: preferEmbedded) else { return nil }
+                guard !Task.isCancelled else { return nil }
                 return Self.decode(file: art.url, maxPixel: maxPixel)
-            }.value
+            }
+            fallbackInflight[fallbackID] = fallbackTask
+            defer { fallbackInflight[fallbackID] = nil }
+            cg = await withTaskCancellationHandler {
+                await fallbackTask.value
+            } onCancel: {
+                fallbackTask.cancel()
+            }
         }
-        guard let cg else { return nil }
+        guard !Task.isCancelled, let cg else { return nil }
         if let img = cache.object(forKey: key) { return img }
         let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         cache.setObject(img, forKey: key, cost: cg.width * cg.height * 4)
@@ -391,7 +542,7 @@ final class ArtworkLoader {
                 }
             }
             guard !Task.isCancelled, !tail.isEmpty else { return }
-            await Task.detached(priority: .utility) {
+            let tailTask = Task.detached(priority: .utility) {
                 await withTaskGroup(of: Void.self) { group in
                     for (index, url) in tail.enumerated() {
                         if index >= 4 { await group.next() }
@@ -400,7 +551,12 @@ final class ArtworkLoader {
                         group.addTask { await Self.warmDisk(url, backend: backend) }
                     }
                 }
-            }.value
+            }
+            await withTaskCancellationHandler {
+                await tailTask.value
+            } onCancel: {
+                tailTask.cancel()
+            }
         }
     }
 

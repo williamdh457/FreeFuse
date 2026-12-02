@@ -77,10 +77,20 @@ final class AppModel: ObservableObject {
     /// Personal ratings of items shown on screen (loaded lazily by detail pages).
     @Published var userRatings: [MediaItemRef: Double] = [:]
     @Published var counts: LibraryCounts?
-    /// Top-right source switcher (persisted). Changing it re-resolves the source rows and reloads every page.
-    @Published var scope: LibraryScope = AppModel.loadScope() {
-        didSet { guard scope != oldValue else { return }; Self.saveScope(scope); Task { await resolveScope() } }
+    /// Top-right source switcher (persisted once the user explicitly picks one). Changing it re-resolves the source rows and reloads every page.
+    @Published var scope: LibraryScope = .all {
+        didSet {
+            guard scope != oldValue else { return }
+            if !applyingAutoScope {
+                Self.saveScope(scope)
+                hasSavedScope = true
+                Task { await resolveScope() }
+            }
+        }
     }
+    private var hasSavedScope = false
+    private var applyingAutoScope = false
+    private var scopeGeneration = 0
     @Published var hideOffline = UserDefaults.standard.bool(forKey: "library.hideOffline") {
         didSet { guard hideOffline != oldValue else { return }; UserDefaults.standard.set(hideOffline, forKey: "library.hideOffline"); Task { await resolveScope() } }
     }
@@ -103,6 +113,7 @@ final class AppModel: ObservableObject {
     private(set) var player: PlayerController?
     private var editingSourceProxy: UUID?
     private var preparingSourceDownloads: [UUID: Int] = [:]
+    private var cacheSyncTask: Task<Void, Never>?
     let startupError: String?
 
     private init() {
@@ -118,6 +129,7 @@ final class AppModel: ObservableObject {
         config.onlineMetadata = env["FREEFUSE_OFFLINE"] == nil
         config.metadataSettings = initialPrefs.metadataSettings
         config.streamingCache.mode = StreamingCacheConfiguration.Mode(rawValue: initialPrefs.streamingCache) ?? .automatic
+        config.streamingCache.diskMB = initialPrefs.l2CacheQuotaMB
         config.streamingCache.directory = config.cacheDirectory.appendingPathComponent("WarmCache/streaming")
         let defaultDownloadsURL = config.dataDirectory.appendingPathComponent("Downloads")
         let resolvedDownloadsURL: URL = {
@@ -164,6 +176,12 @@ final class AppModel: ObservableObject {
             }
         )
         unlocked = !prefs.parentalEnabled || ParentalLock.passcode == nil
+        if let saved = Self.loadPersistedScope() {
+            applyingAutoScope = true
+            scope = saved
+            applyingAutoScope = false
+            hasSavedScope = true
+        }
         Self.loaded = self
         Task { await bootstrap() }
     }
@@ -179,12 +197,8 @@ final class AppModel: ObservableObject {
             deleteWatchedAfterCompletion: prefs.smartDownloadsDeleteWatched
         )
         await backend.attachDownloadManager(downloads, smartPolicy: smartPolicy)
-        await backend.setCacheQuotas(
-            l1MaxBytes: Int64(prefs.l1CacheQuotaMB) << 20,
-            l2MaxBytes: Int64(prefs.l2CacheQuotaMB) << 20
-        )
-        let l1ThumbsBudget = await backend.l1ThumbsBudgetBytes()
-        ArtworkDiskCache.shared.setMaximumBytes(l1ThumbsBudget)
+        scheduleCacheSettingsSync()
+        await cacheSyncTask?.value
         await downloads.setMaxConcurrent(prefs.downloadMaxConcurrent)
         let bps: Int64? = prefs.downloadSpeedLimitMBps > 0 ? Int64(prefs.downloadSpeedLimitMBps * 1_048_576) : nil
         await downloads.setSpeedLimitBytesPerSecond(bps)
@@ -253,13 +267,10 @@ final class AppModel: ObservableObject {
             || prefs.smartGroups != old.smartGroups || prefs.ratingSources != old.ratingSources || prefs.ratingScope != old.ratingScope { refreshToken += 1 }
         if prefs.hideSpoilers != old.hideSpoilers || prefs.watchedIndicators != old.watchedIndicators || prefs.picksOfTheDay != old.picksOfTheDay
             || prefs.sortOrder != old.sortOrder || prefs.showPosterTitles != old.showPosterTitles || prefs.showFilenames != old.showFilenames { refreshToken += 1 }
-        if prefs.streamingCache != old.streamingCache {
-            let mode = StreamingCacheConfiguration.Mode(rawValue: prefs.streamingCache) ?? .automatic
-            Task {
-                var cfg = await backend.currentStreamingCacheConfiguration()
-                cfg.mode = mode
-                await backend.updateStreamingCache(cfg)
-            }
+        if prefs.streamingCache != old.streamingCache
+            || prefs.l1CacheQuotaMB != old.l1CacheQuotaMB
+            || prefs.l2CacheQuotaMB != old.l2CacheQuotaMB {
+            scheduleCacheSettingsSync()
         }
         if prefs.preferOfflinePlayback != old.preferOfflinePlayback {
             let preferOffline = prefs.preferOfflinePlayback
@@ -283,15 +294,36 @@ final class AppModel: ObservableObject {
             )
             Task { await backend.smartDownloads?.updatePolicy(policy) }
         }
-        if prefs.l1CacheQuotaMB != old.l1CacheQuotaMB || prefs.l2CacheQuotaMB != old.l2CacheQuotaMB {
-            let l1 = Int64(prefs.l1CacheQuotaMB) << 20
-            let l2 = Int64(prefs.l2CacheQuotaMB) << 20
-            Task {
-                await backend.setCacheQuotas(l1MaxBytes: l1, l2MaxBytes: l2)
-                let l1Budget = await backend.l1ThumbsBudgetBytes()
-                await MainActor.run { ArtworkDiskCache.shared.setMaximumBytes(l1Budget) }
-            }
+    }
+
+    private func scheduleCacheSettingsSync() {
+        let previous = cacheSyncTask
+        previous?.cancel()
+        cacheSyncTask = Task { [weak self] in
+            _ = await previous?.value
+            guard let self, !Task.isCancelled else { return }
+            await self.syncCacheSettingsNow()
         }
+    }
+
+    private func syncCacheSettingsNow() async {
+        let mode = StreamingCacheConfiguration.Mode(rawValue: prefs.streamingCache) ?? .automatic
+        let l1 = Int64(prefs.l1CacheQuotaMB) << 20
+        let l2 = Int64(prefs.l2CacheQuotaMB) << 20
+        let l2MB = prefs.l2CacheQuotaMB
+        await backend.setCacheQuotas(l1MaxBytes: l1, l2MaxBytes: l2)
+        guard !Task.isCancelled else { return }
+        var cfg = await backend.currentStreamingCacheConfiguration()
+        guard !Task.isCancelled else { return }
+        cfg.mode = mode
+        if mode == .automatic || mode == .limited {
+            cfg.diskMB = l2MB
+        }
+        await backend.updateStreamingCache(cfg)
+        guard !Task.isCancelled else { return }
+        let l1Budget = await backend.l1ThumbsBudgetBytes()
+        guard !Task.isCancelled else { return }
+        ArtworkDiskCache.shared.setMaximumBytes(l1Budget)
     }
 
     // MARK: Personal rating
@@ -390,7 +422,7 @@ final class AppModel: ObservableObject {
     /// Library item → its file on a share. When `fileID` is given, only that exact copy is eligible
     /// (never falling back to a copy on another source). Server items have no file operations.
     func manageLibraryFile(_ ref: MediaItemRef, fileID: Int64? = nil, delete: Bool) async {
-        let versions = (try? await store.versions(of: ref, prefer: resolvedScope.preferredSourceIDs)) ?? []
+        let versions = (try? await store.versions(of: ref, prefer: resolvedScope.preferredSourceIDs, sourcePriority: resolvedScope.sourcePriority)) ?? []
         let candidates: [MediaVersion]
         if let fileID {
             candidates = versions.filter { $0.file.id == fileID && $0.isPlayable }
@@ -494,17 +526,61 @@ final class AppModel: ObservableObject {
 
     // MARK: Scope / availability
 
-    private static func loadScope() -> LibraryScope {
-        UserDefaults.standard.data(forKey: "library.scope").flatMap { try? JSONDecoder().decode(LibraryScope.self, from: $0) } ?? .all
+    private static let scopeDefaultsKey = "library.scope"
+
+    private static func loadPersistedScope() -> LibraryScope? {
+        UserDefaults.standard.data(forKey: scopeDefaultsKey)
+            .flatMap { try? JSONDecoder().decode(LibraryScope.self, from: $0) }
     }
+
     private static func saveScope(_ scope: LibraryScope) {
-        UserDefaults.standard.set(try? JSONEncoder().encode(scope), forKey: "library.scope")
+        UserDefaults.standard.set(try? JSONEncoder().encode(scope), forKey: scopeDefaultsKey)
+    }
+
+    /// Defaults to aggregating all online library sources (`.all`) so newly added library sources
+    /// appear on Home immediately, while preserving any explicitly saved single-source selection.
+    func preferredDefaultScope() -> LibraryScope {
+        .all
+    }
+
+    private func setAutoScope(_ newScope: LibraryScope) {
+        guard scope != newScope else { return }
+        applyingAutoScope = true
+        scope = newScope
+        applyingAutoScope = false
+    }
+
+    private func isScopeValid(_ candidate: LibraryScope, entries: [LibraryScopeEntry]) -> Bool {
+        switch candidate {
+        case .all:
+            return true
+        case .connection(let id):
+            return source(id)?.includedInLibrary == true
+        case .library(let id, let lib):
+            guard source(id)?.includedInLibrary == true else { return false }
+            return entries.isEmpty || entries.contains { $0.connectionID == id && $0.libraryID == lib }
+        }
     }
 
     func resolveScope() async {
-        scopeEntries = (try? await backend.scopeEntries()) ?? []
-        if let id = scope.connectionID, source(id) == nil { scope = .all; return } // removed source
-        resolvedScope = (try? await backend.sourceScope(for: scope, hideOffline: hideOffline)) ?? SourceScope(hideOffline: hideOffline)
+        scopeGeneration &+= 1
+        let gen = scopeGeneration
+        let entries = (try? await backend.scopeEntries()) ?? []
+        guard gen == scopeGeneration else { return }
+        scopeEntries = entries
+
+        if !isScopeValid(scope, entries: entries) {
+            hasSavedScope = false
+            UserDefaults.standard.removeObject(forKey: Self.scopeDefaultsKey)
+            setAutoScope(preferredDefaultScope())
+        } else if !hasSavedScope {
+            let auto = preferredDefaultScope()
+            if scope != auto { setAutoScope(auto) }
+        }
+
+        let resolved = (try? await backend.sourceScope(for: scope, hideOffline: hideOffline)) ?? SourceScope(hideOffline: hideOffline)
+        guard gen == scopeGeneration else { return }
+        resolvedScope = resolved
         refreshToken += 1
     }
 
@@ -517,9 +593,25 @@ final class AppModel: ObservableObject {
         // Re-render when reachability flips OR when the first check reveals a persisted selected scope is offline
         // (so Home switches from `hideOffline: true` to showing the explicitly selected offline source).
         let onlineFlipped = old != nil && old != .unknown && old?.isOnline != event.availability.isOnline
+        if !hasSavedScope {
+            let desired = preferredDefaultScope()
+            if desired != scope {
+                setAutoScope(desired)
+                Task {
+                    if onlineFlipped { await reloadSources() }
+                    await resolveScope()
+                }
+                return
+            }
+        }
         if onlineFlipped || wasSelectedOffline != nowSelectedOffline {
             refreshToken += 1
-            if onlineFlipped { Task { await reloadSources() } } // a relocated disk may have a new root
+            if onlineFlipped {
+                Task {
+                    await reloadSources() // a relocated disk may have a new root
+                    await resolveScope()
+                }
+            }
         }
     }
 
@@ -562,7 +654,9 @@ final class AppModel: ObservableObject {
     /// while still showing them when the user explicitly selects an offline source in `ScopeMenu`.
     var homeScope: SourceScope {
         if isSelectedScopeOffline { return resolvedScope }
-        return SourceScope(sourceIDs: resolvedScope.sourceIDs, hideOffline: true, preferredSourceIDs: resolvedScope.preferredSourceIDs)
+        return SourceScope(sourceIDs: resolvedScope.sourceIDs, hideOffline: true,
+                           preferredSourceIDs: resolvedScope.preferredSourceIDs,
+                           sourcePriority: resolvedScope.sourcePriority)
     }
 
     func refreshAvailability() {
@@ -619,6 +713,44 @@ final class AppModel: ObservableObject {
     func reloadSources() async {
         sources = await backend.registry.configurations
         syncOfflineArtworkHosts()
+    }
+
+    private var reorderTask: Task<Void, Never>?
+
+    private func enqueueReorder(_ operation: @escaping @MainActor () async throws -> Void) async {
+        let previous = reorderTask
+        let next = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            do {
+                try await operation()
+                await self.reloadSources()
+                await self.resolveScope()
+            } catch {
+                self.lastError = "调整来源顺序失败：" + Self.describe(error)
+            }
+        }
+        reorderTask = next
+        await next.value
+    }
+
+    /// Reorders saved sources (index 0 = highest priority) and refreshes scope/version priority.
+    func moveSources(fromOffsets: IndexSet, toOffset: Int) async {
+        await enqueueReorder { [backend] in
+            try await backend.registry.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        }
+    }
+
+    func moveSource(_ id: UUID, delta: Int) async {
+        await enqueueReorder { [backend] in
+            try await backend.registry.move(id: id, delta: delta)
+        }
+    }
+
+    func pinSourceToTop(_ id: UUID) async {
+        await enqueueReorder { [backend] in
+            try await backend.registry.pinToTop(id: id)
+        }
     }
 
     func source(_ id: UUID) -> SourceConfiguration? { sources.first { $0.id == id } }
@@ -714,6 +846,7 @@ final class AppModel: ObservableObject {
         if source(id)?.kind.isMediaServer == true { options.libraryMode = on } else { options.showInLibrary = on }
         do { try await backend.setIndexing(connectionID: id, options: options) } catch { lastError = "\(error)" }
         await reloadSources()
+        await resolveScope()
         if source(id)?.includedInLibrary == true { scan(id) } else { bump() }
     }
 
@@ -918,10 +1051,10 @@ final class AppModel: ObservableObject {
         openPlayer(.url(url, subtitle: subtitle), start: start, queue: [])
     }
 
-    func playDownload(_ item: DownloadItem, startOverride: Double? = nil) {
+    func playDownload(_ item: DownloadItem, startOverride: Double? = nil, queue: [QueueItem] = []) {
         var start = startOverride
         if start == nil, prefs.resumeMode == .restart { start = 0 }
-        openPlayer(.download(item), start: start, queue: [])
+        openPlayer(.download(item), start: start, queue: queue)
     }
 
     func playPluginEntry(_ entry: PluginExtensionHandle.Entry, source: PluginExtensionHandle) {
@@ -965,9 +1098,11 @@ final class AppModel: ObservableObject {
 
     func allEpisodes(ofEpisode episodeID: Int64) async throws -> [EpisodeListItem] {
         guard let ep = try await store.database.reader.read({ try Episode.fetchOne($0, key: episodeID) }) else { return [] }
+        let scope = resolvedScope
         var result: [EpisodeListItem] = []
         for season in try await store.seasons(seriesID: ep.seriesID) {
-            result += try await store.episodes(seriesID: ep.seriesID, season: season.season.seasonNumber)
+            result += try await store.episodes(seriesID: ep.seriesID, season: season.season.seasonNumber,
+                                               prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)
         }
         return result
     }
@@ -975,9 +1110,11 @@ final class AppModel: ObservableObject {
     /// First unwatched (or in-progress) episode of a series — Infuse 的“播放”按钮行为。
     func nextEpisodeToPlay(seriesID: Int64) async -> EpisodeListItem? {
         guard let seasons = try? await store.seasons(seriesID: seriesID) else { return nil }
+        let scope = resolvedScope
         var first: EpisodeListItem?
         for s in seasons.sorted(by: { ($0.season.seasonNumber == 0 ? 999 : $0.season.seasonNumber) < ($1.season.seasonNumber == 0 ? 999 : $1.season.seasonNumber) }) {
-            for e in (try? await store.episodes(seriesID: seriesID, season: s.season.seasonNumber)) ?? []
+            for e in (try? await store.episodes(seriesID: seriesID, season: s.season.seasonNumber,
+                                                prefer: scope.preferredSourceIDs, sourcePriority: scope.sourcePriority)) ?? []
             where (e.isAvailable && !e.isOffline) || isDownloaded(episodeID: e.id) {
                 if first == nil { first = e }
                 if !e.isWatched { return e }
@@ -1053,12 +1190,13 @@ final class AppModel: ObservableObject {
         let backend = backend
         let store = store
         let prefer = resolvedScope.preferredSourceIDs
+        let priority = resolvedScope.sourcePriority
         let isServerSource = { (cid: UUID) -> Bool in
             self.sources.first(where: { $0.id == cid })?.kind.isMediaServer ?? false
         }
         Task {
             do {
-                let versions = try await store.versions(of: ref, prefer: prefer)
+                let versions = try await store.versions(of: ref, prefer: prefer, sourcePriority: priority)
                 let candidate: MediaVersion? = if let fileID {
                     versions.first { $0.file.id == fileID && $0.isPlayable && $0.sourceKind != .local }
                 } else {

@@ -172,7 +172,8 @@ extension FreeFuseBackend {
     }
 
     public func prepareEpisodeDownload(episodeID: Int64) async throws -> PreparedSourceDownload {
-        let versions = try await store.versions(of: .episode(episodeID))
+        let priority = await orderedSourceIDs()
+        let versions = try await store.versions(of: .episode(episodeID), sourcePriority: priority)
         guard let version = versions.first(where: { $0.isPlayable && $0.sourceKind != .local }),
               let fileID = version.file.id else {
             throw BackendError.unsupported

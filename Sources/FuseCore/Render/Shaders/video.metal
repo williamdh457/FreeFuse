@@ -5,7 +5,7 @@ using namespace metal;
 
 constant bool  kPlanar   [[function_constant(0)]];   // 3 textures (Y,U,V) vs 2 (Y, UV)
 constant int   kMode     [[function_constant(1)]];   // 0 SDR passthrough/gamut, 1 PQ, 2 HLG, 3 SDR->linear, 4 DoVi (IPTPQc2)
-constant int   kTonemap  [[function_constant(2)]];   // 0 clip, 1 BT.2390, 2 Hable, 3 Reinhard, 4 Spline (libplacebo)
+constant int   kTonemap  [[function_constant(2)]];   // 0 clip, 1 BT.2390, 2 Hable, 3 Reinhard, 4 Spline, 5 Apple CAEDRMetadata passthrough
 constant bool  kAmbient  [[function_constant(3)]];
 
 struct Uniforms {
@@ -21,6 +21,7 @@ struct Uniforms {
     float4   chroma;  // chromaOffset.x, chromaOffset.y, chromaScale.x, chromaScale.y
     float4   srcLuma; // srcLuma.r, srcLuma.g, srcLuma.b, decodeFlags (bit0=BT.2020 CL, bit1=srcIsBT2020)
     float4   outLuma; // outLuma.r, outLuma.g, outLuma.b, srcTransferCode (0=sRGB/709, 1=linear, 2=SMPTE428/DCI2.6)
+    float4   hdrOpt;  // x = shadowLift [0..1], y = hdrLinearGain (1.0 neutral), z = isSystemHLG (0/1), w = reserved
 };
 
 struct DoviHDR10ExtUniforms {
@@ -358,6 +359,8 @@ inline float3 apply_hdr10p_window(float3 rgb, float srcPeak, float dstPeak, floa
 
 inline float3 tonemap(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext,
                       float2 uv, float3 srcLuma, bool srcIsBT2020) {
+    // Apple CAEDRMetadata mode passes un-tonemapped legal linear signals straight to macOS WindowServer without pre-clipping.
+    if (kTonemap == 5) return max(rgb, 0.0);
     bool hasHDR10Plus = (u.hdrKnee.w > 0.5) || (ext.hdr10pWin1Knee.x > 0.0) || (ext.hdr10pWin2Knee.x > 0.0);
     if (kTonemap == 0) return min(rgb, u.p0.w);
     if (!hasHDR10Plus) {
@@ -414,8 +417,11 @@ inline float pivoted_scurve(float v, float pivot) {
     return (s < 0.5) ? (s * 2.0 * p) : (p + (s - 0.5) * 2.0 * (1.0 - p));
 }
 
-inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, float dstPeak) {
+inline float3 apply_dovi_trim(float3 rgb, constant Uniforms &u, constant DoviHDR10ExtUniforms &ext, float dstPeak) {
     if (ext.trim0.x < 0.5) return rgb;
+    // Operate in the normalized target-display PQ domain [0, 1] over [0, dstMaxPQ] so slope, offset,
+    // power, and L1-pivoted S-curve share one consistent coordinate space matching the tone-mapped picture.
+    float dstMaxPQ = max(pq_oetf1(max(dstPeak, 1.0)), 1e-4);
     float3 lmsP = pq_oetf3(max(LMS_FROM_2020 * rgb, 0.0));
     float I = 0.5 * (lmsP.x + lmsP.y);
     float ct = dot(lmsP, float3(6610.0, -13613.0, 7003.0)) / 4096.0;
@@ -426,38 +432,105 @@ inline float3 apply_dovi_trim(float3 rgb, constant DoviHDR10ExtUniforms &ext, fl
     float l1MinPQ = ext.trim2.y;
     float l1AvgPQ = ext.trim2.z;
     float l1MaxPQ = max(ext.trim2.w, l1MinPQ + 1e-4);
-    float pivot = (l1AvgPQ > l1MinPQ + 1e-3 && l1AvgPQ < l1MaxPQ)
-        ? clamp((l1AvgPQ - l1MinPQ) / max(l1MaxPQ - l1MinPQ, 1e-4), 0.15, 0.85)
-        : 0.5;
-    // Fade the black-level floor smoothly to 0 as trim magnitude approaches neutral (no black step at the anchor).
-    float trimStrength = max(max(abs(ext.trim0.y), abs(ext.trim0.z)), max(abs(ext.trim0.w), max(abs(ext.trim1.w), abs(ext.trim1.z))));
-    float effMinPQ = l1MinPQ * clamp(trimStrength * 10.0, 0.0, 1.0);
-    float I2 = pow(saturate(effMinPQ + max(I - effMinPQ, 0.0) * gain + lift), gamma);
-    if (abs(ext.trim1.w) > 1e-4) {
-        float s = pivoted_scurve(I2, pivot);
-        I2 = saturate(mix(I2, s, clamp(ext.trim1.w, -0.5, 0.5)));
+    // Map source L1 average through the active display EETF into target display PQ before locating the S-curve pivot.
+    float pivot = 0.5;
+    if (l1AvgPQ > l1MinPQ + 1e-3 && l1AvgPQ < l1MaxPQ) {
+        float mappedAvgPQ = pq_oetf1(tonemap1_base(pq_eotf1(l1AvgPQ), u));
+        pivot = clamp(mappedAvgPQ / dstMaxPQ, 0.15, 0.85);
     }
+    // Fade black-level anchor & overall trim smoothly to exact identity as trim magnitude approaches neutral
+    // so colored highlights converging to the neutral anchor share the exact downstream gamut_compress without stepping.
+    float trimStrength = max(max(abs(ext.trim0.y), abs(ext.trim0.z)), max(abs(ext.trim0.w), abs(ext.trim1.w)));
+    float totalTrimStrength = max(trimStrength, max(abs(ext.trim1.x), max(abs(ext.trim1.y), abs(ext.trim2.x))));
+    float minNorm = min(l1MinPQ / dstMaxPQ, 0.25) * clamp(trimStrength * 10.0, 0.0, 1.0);
+    float uNorm = clamp(I / dstMaxPQ, 0.0, 1.0);
+    float u2 = pow(saturate(minNorm + max(uNorm - minNorm, 0.0) * gain + lift), gamma);
+    if (abs(ext.trim1.w) > 1e-4) {
+        float s = pivoted_scurve(u2, pivot);
+        u2 = saturate(mix(u2, s, clamp(ext.trim1.w, -0.5, 0.5)));
+    }
+    float I2 = u2 * dstMaxPQ;
     float chromaScale = max(0.0, 1.0 + ext.trim1.x * 0.5) * max(0.0, 1.0 + ext.trim1.y * 0.5);
-    ct *= chromaScale; cp *= chromaScale;
+    // Guard chroma against negative RGB excursions when trim reduces intensity I2 < I.
+    float intensityGuard = (I > 1e-5 && I2 < I) ? clamp(I2 / I, 0.0, 1.0) : 1.0;
+    float effChromaScale = chromaScale * intensityGuard;
+    ct *= effChromaScale; cp *= effChromaScale;
     float3 lmsP2 = float3(I2 + 0.008609037 * ct + 0.111029625 * cp,
                           I2 - 0.008609037 * ct - 0.111029625 * cp,
                           I2 + 0.560031336 * ct - 0.320627175 * cp);
-    float3 outRGB = RGB2020_FROM_LMS * pq_eotf(lmsP2);
+    float3 outRGB = max(RGB2020_FROM_LMS * pq_eotf(lmsP2), 0.0);
     float msWeight = clamp(ext.trim1.z, -0.5, 1.0);
     if (abs(msWeight) > 1e-4) {
         float3 rgbPQ = pq_oetf3(max(rgb, 0.0));
         float maxC = max(max(rgbPQ.r, rgbPQ.g), rgbPQ.b);
-        float maxC2 = pow(saturate(effMinPQ + max(maxC - effMinPQ, 0.0) * gain + lift), gamma);
+        float uMax = clamp(maxC / dstMaxPQ, 0.0, 1.0);
+        float uMax2 = pow(saturate(minNorm + max(uMax - minNorm, 0.0) * gain + lift), gamma);
         if (abs(ext.trim1.w) > 1e-4) {
-            float s = pivoted_scurve(maxC2, pivot);
-            maxC2 = saturate(mix(maxC2, s, clamp(ext.trim1.w, -0.5, 0.5)));
+            float s = pivoted_scurve(uMax2, pivot);
+            uMax2 = saturate(mix(uMax2, s, clamp(ext.trim1.w, -0.5, 0.5)));
         }
+        float maxC2 = uMax2 * dstMaxPQ;
         float ratio = maxC > 1e-5 ? pq_eotf1(maxC2) / max(pq_eotf1(maxC), 1e-5) : 1.0;
-        float3 msRGB = rgb * ratio;
+        float3 msRGB = max(rgb * ratio, 0.0);
+        // Apply chromaScale consistently on the maxRGB branch so msWeight=1 does not swallow chroma trims.
+        if (abs(effChromaScale - 1.0) > 1e-4) {
+            float yMS = dot(msRGB, float3(0.2627, 0.6780, 0.0593));
+            msRGB = max(float3(yMS) + (msRGB - float3(yMS)) * effChromaScale, 0.0);
+        }
         outRGB = max(mix(outRGB, msRGB, msWeight), 0.0);
     }
-    float clipCeiling = min(dstPeak, dstPeak * clamp(1.0 + ext.trim2.x * 0.5, 0.25, 2.0));
-    return clamp(outRGB, 0.0, clipCeiling);
+    float blend = clamp(totalTrimStrength * 10.0, 0.0, 1.0);
+    outRGB = mix(rgb, outRGB, blend);
+    if (ext.trim2.x < -1e-4) {
+        float clipCeiling = dstPeak * clamp(1.0 + ext.trim2.x * 0.5, 0.25, 1.0);
+        outRGB = clamp(outRGB, 0.0, clipCeiling);
+    }
+    return max(outRGB, 0.0);
+}
+
+// Monotonic C^1 rational soft-shoulder for positive exposure boost: f(0)=0, f'(knee)=1, and f(ceiling*gain)==ceiling
+// (never dips below ceiling as gain rises past 1.0, and converges continuously to identity as gain -> 1+).
+inline float3 apply_exposure_soft_shoulder(float3 rgb, float ceiling, float gain) {
+    if (abs(gain - 1.0) <= 1e-4) return rgb;
+    float g = max(gain, 0.05);
+    float3 boosted = max(rgb * g, 0.0);
+    if (g <= 1.0) return boosted;
+    float mx = max(max(boosted.r, boosted.g), boosted.b);
+    float safeCeil = max(ceiling, 1e-3);
+    float knee = mix(safeCeil, safeCeil * 0.85, saturate((g - 1.0) * 4.0));
+    if (mx <= knee) return boosted;
+    float head = max(safeCeil - knee, 1e-5);
+    float maxOver = max((safeCeil * g - knee) / head, 1e-4);
+    float over = min((mx - knee) / head, maxOver);
+    float mapped = knee + head * (over * (1.0 + over / (maxOver * maxOver))) / (1.0 + over);
+    return boosted * (mapped / mx);
+}
+
+// Black-anchored, C^1-continuous shadow lift for dark HDR scenes.
+// For display-referred nits, operates in PQ over [0, sdrWhite]; for scene-referred Apple HLG (0..12),
+// operates in perceptual square-root over [0, 3.1796] (75% HLG diffuse white).
+// Maps p in [0, 1] via p2 = p + a*p*(1-p)^2 (a <= 0.85): f(0)=0, f(1)=1, f'(1)=1, and f'(p) >= 0.71 > 0.
+inline float3 apply_hdr_shadow_lift(float3 rgb, float sdrWhite, float lift, float3 srcLuma, bool isSystemHLG) {
+    if (lift <= 1e-4) return rgb;
+    float y = dot(rgb, srcLuma);
+    if (y <= 1e-7) return max(rgb, 0.0);
+    float a = clamp(lift, 0.0, 1.0) * 0.85;
+    if (isSystemHLG) {
+        const float hlgDiffuseWhite = 3.1796;
+        if (y >= hlgDiffuseWhite) return rgb;
+        float p = sqrt(saturate(y / hlgDiffuseWhite));
+        float om = 1.0 - p;
+        float p2 = p + a * p * om * om;
+        float y2 = p2 * p2 * hlgDiffuseWhite;
+        return max(rgb * (y2 / y), 0.0);
+    }
+    float pqW = max(pq_oetf1(max(sdrWhite, 1.0)), 1e-4);
+    float p = pq_oetf1(y) / pqW;
+    if (p >= 1.0) return rgb;
+    float om = 1.0 - p;
+    float p2 = p + a * p * om * om;
+    float y2 = pq_eotf1(p2 * pqW);
+    return max(rgb * (y2 / y), 0.0);
 }
 
 // Target-gamut-aware perceptual gamut compression: uses exact output-primary CIE Y luminance weights
@@ -628,24 +701,67 @@ fragment float4 videoFragment(VSOut in [[stage_in]],
         return float4(out0, 1.0);
     }
 
+    bool isSystemHLG = (kTonemap == 5) && (u.hdrOpt.z > 0.5);
     float3 nits;
     if (kMode == 4) nits = dovi_to_nits(x, in.uv, u.chroma, dovi, ext, el0, el1, s);
     else if (kMode == 1) nits = pq_eotf(saturate(rgbp));
-    else if (kMode == 2) nits = hlg_ootf(hlg_inv_oetf(saturate(rgbp)), u.p1.z, srcLuma);
+    else if (kMode == 2) nits = isSystemHLG ? (hlg_inv_oetf(saturate(rgbp)) * 12.0) : hlg_ootf(hlg_inv_oetf(saturate(rgbp)), u.p1.z, srcLuma);
     else if (srcTransfer == 1) nits = saturate(rgbp) * u.p1.y;
     else if (srcTransfer == 2) nits = pow(saturate(rgbp), 2.6) * u.p1.y;
     else nits = pow(saturate(rgbp), 2.4) * u.p1.y;       // SDR (BT.1886) -> nits at sdrWhite
 
     if (kMode != 3) nits = tonemap(nits, u, ext, in.uv, srcLuma, srcIsBT2020);
-    if (kMode == 4) nits = apply_dovi_trim(nits, ext, u.p0.w);
+    if (kMode == 4) nits = apply_dovi_trim(nits, u, ext, u.p0.w);
+    if (kMode != 3 && u.hdrOpt.x > 1e-4) {
+        nits = apply_hdr_shadow_lift(nits, u.p1.y, u.hdrOpt.x, srcLuma, isSystemHLG);
+    }
     float3 lin = (u.gamut * float4(nits, 0.0)).rgb;      // -> output primaries (709 / P3 / 2020)
-    lin = gamut_compress(lin, u.p0.w, outLuma);
-    float3 out = lin / u.p1.w;                           // extended linear: 1.0 = outScale nits
+    if (kTonemap == 5) {
+        // Apple CAEDRMetadata path: repair negative out-of-gamut channels without pre-clipping legal HDR highlights to masteringMax.
+        float y = dot(lin, outLuma);
+        float mn = min(min(lin.r, lin.g), lin.b);
+        if (y <= 0.0) lin = max(lin, 0.0);
+        else if (mn < 0.0) lin = y + (lin - y) * (y / (y - mn));
+        lin = clamp(lin, 0.0, u.p0.w);
+    } else {
+        lin = gamut_compress(lin, u.p0.w, outLuma);
+    }
+    float3 out = lin / u.p1.w;                           // extended linear: 1.0 = outScale (or 0..12 scene-linear for Apple HLG)
+    float maxOut = max(u.p0.w / max(u.p1.w, 1e-4), 1.0);
+    // Merge Apple EDR manual exposure (u.hdrOpt.y) and HDR EQ brightness (u.eq0.x) into ONE soft-shoulder pass.
+    float combinedExposure = (kMode != 3) ? (u.hdrOpt.y * ((u.eq1.z > 0.5) ? exp2(u.eq0.x * 2.0) : 1.0)) : 1.0;
+    if (kMode != 3 && abs(combinedExposure - 1.0) > 1e-4) {
+        out = apply_exposure_soft_shoulder(out, maxOut, combinedExposure);
+    }
     if (u.eq1.z > 0.5) {
-        float peak = max(max(out.r, max(out.g, out.b)), 1.0);
-        float3 norm = pow(saturate(out / peak), 1.0 / 2.2);
-        norm = saturate(apply_eq(norm, u.eq0, u.eq1, outLuma));
-        out = pow(norm, 2.2) * peak;
+        if (kMode == 3) {
+            float3 norm = pow(saturate(out / maxOut), 1.0 / 2.2);
+            norm = saturate(apply_eq(norm, u.eq0, u.eq1, outLuma));
+            out = pow(norm, 2.2) * maxOut;
+        } else {
+            // Black-anchored, mastering-peak-independent HDR contrast & gamma pivoted on fixed diffuse white / mid-gray.
+            float whiteRef = isSystemHLG ? 3.1796 : 1.0;
+            float contrastPivot = whiteRef * 0.25;
+            float y = dot(out, outLuma);
+            if (y > 1e-7) {
+                float y2 = y;
+                if (abs(u.eq0.y - 1.0) > 1e-4) {
+                    y2 = contrastPivot * pow(max(y2 / contrastPivot, 0.0), u.eq0.y);
+                }
+                if (abs(u.eq0.w - 1.0) > 1e-4) {
+                    y2 = whiteRef * pow(max(y2 / whiteRef, 0.0), 1.0 / max(u.eq0.w, 0.05));
+                }
+                out *= (y2 / y);
+            }
+            if (abs(u.eq0.z - 1.0) > 1e-4 || abs(u.eq1.y) > 1e-4 || u.eq1.x < 0.9999) {
+                float yC = dot(out, outLuma);
+                float3 chroma = out - yC;
+                float3 k = float3(0.57735027);
+                float3 rot = chroma * u.eq1.x + cross(k, chroma) * u.eq1.y + k * dot(k, chroma) * (1.0 - u.eq1.x);
+                out = float3(yC) + rot * u.eq0.z;
+            }
+            out = gamut_compress(out, maxOut, outLuma);
+        }
     }
     if (u.p2.x > 0.0) {
         // Output target is 8-bit sRGB (.bgra8Unorm_srgb): scale TPDF dither by sRGB slope in linear domain.

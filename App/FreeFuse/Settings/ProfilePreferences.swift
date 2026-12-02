@@ -25,9 +25,37 @@ enum ProfilePreferences {
         let old = object(forKey: Preferences.key)
         let saved = id == LibraryProfile.defaultID ? old : old.filter { globalKeys.contains($0.key) }
             .merging(object(forKey: key(id))) { _, personal in personal }
-        let merged = standard.merging(saved) { _, saved in saved }
+        var merged = standard.merging(saved) { _, saved in saved }
+        var needsPersist = false
+        // One-time migration: existing installs previously stored secondarySubtitleAtBottom = true by default.
+        // Move them once to the new IINA-style default (primary bottom, secondary top); subsequent user choices persist.
+        if !saved.isEmpty && saved["secondarySubtitleTopDefaultMigrated"] == nil {
+            merged["secondarySubtitleAtBottom"] = false
+            merged["secondarySubtitleTopDefaultMigrated"] = true
+            needsPersist = true
+        }
+        // One-time migration: existing installs previously defaulted to static bt2390 with peak detection off,
+        // which crushed dark HDR scenes on SDR / low-headroom laptops. Upgrade untouched legacy defaults once to Apple native EDR + peak detection,
+        // preserve explicit custom tone-mapping choices, and immediately persist the migration marker.
+        if !saved.isEmpty && saved["hdrDarkAdaptationDefaultMigrated"] == nil {
+            if (saved["toneMapping"] as? String) == "bt2390" && (saved["dynamicPeakDetection"] as? Bool) == false {
+                merged["toneMapping"] = "appleEDR"
+                merged["dynamicPeakDetection"] = true
+            }
+            merged["hdrDarkAdaptationDefaultMigrated"] = true
+            needsPersist = true
+        }
+        // Normalize unknown tone-mapping strings at load boundary so Picker and renderer stay aligned.
+        let validToneMappings: Set<String> = ["appleEDR", "spline", "bt2390", "hable", "reinhard", "clip"]
+        if let rawTM = merged["toneMapping"] as? String, !validToneMappings.contains(rawTM) {
+            merged["toneMapping"] = "appleEDR"
+            needsPersist = true
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: merged),
               let prefs = try? JSONDecoder().decode(Preferences.self, from: data) else { return Preferences() }
+        if needsPersist {
+            save(prefs, id: id)
+        }
         return prefs
     }
 
