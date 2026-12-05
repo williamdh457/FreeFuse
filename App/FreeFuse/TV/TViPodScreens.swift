@@ -314,96 +314,7 @@ struct TViPodSettingsScreen: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 8 * scale) {
                             ForEach(Array(model.sources.enumerated()), id: \.element.id) { idx, src in
-                                let focused = tv.settingsPriorityFocused && tv.priorityFocusIndex == idx
-                                let grabbed = tv.grabbedSourceID == src.id
-                                let highlighted = focused || grabbed
-                                let isPreferred = src.id == firstLibID
-                                let offline = model.availability[src.id]?.isOffline == true
-                                HStack(spacing: 14 * scale) {
-                                    Text("\(idx + 1)")
-                                        .font(.system(size: 18 * scale, weight: .bold, design: .rounded))
-                                        .foregroundStyle(highlighted ? .black : (isPreferred ? Theme.accent : .white.opacity(0.5)))
-                                        .frame(width: 28 * scale)
-                                    Image(systemName: src.symbol)
-                                        .font(.system(size: 20 * scale))
-                                        .foregroundStyle(highlighted ? .black : .white.opacity(0.85))
-                                        .frame(width: 26 * scale)
-                                    VStack(alignment: .leading, spacing: 2 * scale) {
-                                        Text(src.displayName + (offline ? "（离线）" : ""))
-                                            .font(.system(size: 21 * scale, weight: .semibold))
-                                            .lineLimit(1)
-                                        if isPreferred {
-                                            Text("默认打开首选")
-                                                .font(.system(size: 14 * scale, weight: .medium))
-                                                .foregroundStyle(highlighted ? .black.opacity(0.65) : Theme.accent)
-                                        }
-                                    }
-                                    Spacer()
-                                    if grabbed {
-                                        Image(systemName: "arrow.up.arrow.down.circle.fill")
-                                            .font(.system(size: 22 * scale))
-                                            .foregroundStyle(Theme.accent)
-                                    } else {
-                                        HStack(spacing: 6 * scale) {
-                                            Button {
-                                                let target = max(0, idx - 1)
-                                                tv.settingsPriorityFocused = true
-                                                tv.grabbedSourceID = nil
-                                                tv.priorityFocusIndex = target
-                                                Task { await model.moveSource(src.id, delta: -1) }
-                                            } label: {
-                                                Image(systemName: "chevron.up")
-                                                    .font(.system(size: 15 * scale, weight: .bold))
-                                                    .frame(width: 30 * scale, height: 30 * scale)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(idx == 0)
-                                            .opacity(idx == 0 ? 0.25 : 0.8)
-
-                                            Button {
-                                                let target = min(model.sources.count - 1, idx + 1)
-                                                tv.settingsPriorityFocused = true
-                                                tv.grabbedSourceID = nil
-                                                tv.priorityFocusIndex = target
-                                                Task { await model.moveSource(src.id, delta: 1) }
-                                            } label: {
-                                                Image(systemName: "chevron.down")
-                                                    .font(.system(size: 15 * scale, weight: .bold))
-                                                    .frame(width: 30 * scale, height: 30 * scale)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(idx >= model.sources.count - 1)
-                                            .opacity(idx >= model.sources.count - 1 ? 0.25 : 0.8)
-                                        }
-                                    }
-                                }
-                                .foregroundStyle(highlighted ? .black : .white)
-                                .padding(.horizontal, 18 * scale)
-                                .padding(.vertical, 14 * scale)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 14 * scale, style: .continuous)
-                                        .fill(highlighted ? Color.white : Color.white.opacity(0.07))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14 * scale, style: .continuous)
-                                        .stroke(grabbed ? Theme.accent : .clear, lineWidth: 2.5)
-                                )
-                                .scaleEffect(grabbed ? 1.03 : (focused ? 1.01 : 1.0))
-                                .animation(.easeOut(duration: 0.16), value: focused)
-                                .animation(.easeOut(duration: 0.16), value: grabbed)
-                                .id(src.id)
-                                .contentShape(RoundedRectangle(cornerRadius: 14 * scale))
-                                .onHover {
-                                    if $0 && tv.mouseActive && tv.grabbedSourceID == nil {
-                                        tv.settingsPriorityFocused = true
-                                        tv.priorityFocusIndex = idx
-                                    }
-                                }
-                                .onTapGesture {
-                                    tv.settingsPriorityFocused = true
-                                    tv.priorityFocusIndex = idx
-                                    tv.toggleGrabSource()
-                                }
+                                sourcePriorityRow(idx: idx, src: src, firstLibID: firstLibID)
                             }
                         }
                         .padding(.horizontal, 12 * scale)
@@ -423,5 +334,107 @@ struct TViPodSettingsScreen: View {
             RoundedRectangle(cornerRadius: 26 * scale, style: .continuous)
                 .stroke(tv.settingsPriorityFocused ? Color.white.opacity(0.28) : Color.white.opacity(0.10), lineWidth: 1.2)
         )
+    }
+
+    private func sourcePriorityRow(idx: Int, src: SourceConfiguration, firstLibID: UUID?) -> some View {
+        let focused = tv.settingsPriorityFocused && tv.priorityFocusIndex == idx
+        let grabbed = tv.grabbedSourceID == src.id
+        let highlighted = focused || grabbed
+        let isPreferred = src.id == firstLibID
+        let offline = model.availability[src.id]?.isOffline == true
+        let rankColor: Color = highlighted ? .black : (isPreferred ? Theme.accent : .white.opacity(0.5))
+        let fillColor: Color = highlighted ? .white : Color.white.opacity(0.07)
+        let strokeColor: Color = grabbed ? Theme.accent : .clear
+        let rowScale: CGFloat = grabbed ? 1.03 : (focused ? 1.01 : 1.0)
+        return HStack(spacing: 14 * scale) {
+            Text("\(idx + 1)")
+                .font(.system(size: 18 * scale, weight: .bold, design: .rounded))
+                .foregroundStyle(rankColor)
+                .frame(width: 28 * scale)
+            Image(systemName: src.symbol)
+                .font(.system(size: 20 * scale))
+                .foregroundStyle(highlighted ? .black : .white.opacity(0.85))
+                .frame(width: 26 * scale)
+            VStack(alignment: .leading, spacing: 2 * scale) {
+                Text(src.displayName + (offline ? "（离线）" : ""))
+                    .font(.system(size: 21 * scale, weight: .semibold))
+                    .lineLimit(1)
+                if isPreferred {
+                    Text("默认打开首选")
+                        .font(.system(size: 14 * scale, weight: .medium))
+                        .foregroundStyle(highlighted ? .black.opacity(0.65) : Theme.accent)
+                }
+            }
+            Spacer()
+            sourcePriorityRowControls(idx: idx, src: src, grabbed: grabbed)
+        }
+        .foregroundStyle(highlighted ? .black : .white)
+        .padding(.horizontal, 18 * scale)
+        .padding(.vertical, 14 * scale)
+        .background(
+            RoundedRectangle(cornerRadius: 14 * scale, style: .continuous)
+                .fill(fillColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14 * scale, style: .continuous)
+                .stroke(strokeColor, lineWidth: 2.5)
+        )
+        .scaleEffect(rowScale)
+        .animation(.easeOut(duration: 0.16), value: focused)
+        .animation(.easeOut(duration: 0.16), value: grabbed)
+        .id(src.id)
+        .contentShape(RoundedRectangle(cornerRadius: 14 * scale))
+        .onHover {
+            if $0 && tv.mouseActive && tv.grabbedSourceID == nil {
+                tv.settingsPriorityFocused = true
+                tv.priorityFocusIndex = idx
+            }
+        }
+        .onTapGesture {
+            tv.settingsPriorityFocused = true
+            tv.priorityFocusIndex = idx
+            tv.toggleGrabSource()
+        }
+    }
+
+    @ViewBuilder
+    private func sourcePriorityRowControls(idx: Int, src: SourceConfiguration, grabbed: Bool) -> some View {
+        if grabbed {
+            Image(systemName: "arrow.up.arrow.down.circle.fill")
+                .font(.system(size: 22 * scale))
+                .foregroundStyle(Theme.accent)
+        } else {
+            HStack(spacing: 6 * scale) {
+                Button {
+                    let target = max(0, idx - 1)
+                    tv.settingsPriorityFocused = true
+                    tv.grabbedSourceID = nil
+                    tv.priorityFocusIndex = target
+                    Task { await model.moveSource(src.id, delta: -1) }
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 15 * scale, weight: .bold))
+                        .frame(width: 30 * scale, height: 30 * scale)
+                }
+                .buttonStyle(.plain)
+                .disabled(idx == 0)
+                .opacity(idx == 0 ? 0.25 : 0.8)
+
+                Button {
+                    let target = min(model.sources.count - 1, idx + 1)
+                    tv.settingsPriorityFocused = true
+                    tv.grabbedSourceID = nil
+                    tv.priorityFocusIndex = target
+                    Task { await model.moveSource(src.id, delta: 1) }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 15 * scale, weight: .bold))
+                        .frame(width: 30 * scale, height: 30 * scale)
+                }
+                .buttonStyle(.plain)
+                .disabled(idx >= model.sources.count - 1)
+                .opacity(idx >= model.sources.count - 1 ? 0.25 : 0.8)
+            }
+        }
     }
 }
