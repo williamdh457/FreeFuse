@@ -580,12 +580,19 @@ extension FreeFuseBackend {
     }
     private static func meanLuminance(_ image: CGImage) -> Double {
         var pixels = [UInt8](repeating: 0, count: 16 * 16 * 4)
-        return pixels.withUnsafeMutableBytes { raw in
+        return pixels.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Double in
             guard let context = CGContext(data: raw.baseAddress, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
             context.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
             let bytes = raw.bindMemory(to: UInt8.self)
-            return (0..<256).reduce(0.0) { $0 + (Double(bytes[$1 * 4]) * 0.2126 + Double(bytes[$1 * 4 + 1]) * 0.7152 + Double(bytes[$1 * 4 + 2]) * 0.0722) } / (256 * 255)
+            var sum = 0.0
+            for i in 0..<256 {
+                let r = Double(bytes[i * 4]) * 0.2126
+                let g = Double(bytes[i * 4 + 1]) * 0.7152
+                let b = Double(bytes[i * 4 + 2]) * 0.0722
+                sum += r + g + b
+            }
+            return sum / (256.0 * 255.0)
         }
     }
 }
