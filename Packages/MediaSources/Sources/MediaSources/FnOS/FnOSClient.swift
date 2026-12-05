@@ -619,17 +619,22 @@ private enum FnOSMapper {
         if kind == .movie || kind == .episode || kind == .video {
             let uniqueVersionCount = Set(versions.map(\.id)).count
             let totalVersions = int(
-                row["total_versions"] ?? row["version_total"] ?? row["media_total"]
-                    ?? row["media_count"] ?? row["file_count"] ?? row["files_count"]
-                    ?? row["versions_count"] ?? row["totalVersions"] ?? row["mediaCount"] ?? row["fileCount"]
+                [
+                    "total_versions", "version_total", "media_total", "media_count", "file_count",
+                    "files_count", "versions_count", "totalVersions", "mediaCount", "fileCount",
+                ].compactMap { row[$0] }.first
             )
             let versionsHasMore = bool(
-                row["versions_has_more"] ?? row["media_has_more"] ?? row["files_has_more"]
-                    ?? row["versionsHasMore"] ?? row["mediaHasMore"] ?? row["filesHasMore"]
+                [
+                    "versions_has_more", "media_has_more", "files_has_more",
+                    "versionsHasMore", "mediaHasMore", "filesHasMore",
+                ].compactMap { row[$0] }.first
             )
             let versionsComplete = bool(
-                row["versions_complete"] ?? row["media_complete"] ?? row["files_complete"]
-                    ?? row["versionsComplete"] ?? row["mediaComplete"] ?? row["filesComplete"]
+                [
+                    "versions_complete", "media_complete", "files_complete",
+                    "versionsComplete", "mediaComplete", "filesComplete",
+                ].compactMap { row[$0] }.first
             )
             if versionsHasMore == true || versionsComplete == false {
                 versionsAuthoritative = false
