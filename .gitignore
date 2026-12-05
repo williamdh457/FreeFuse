@@ -31,3 +31,7 @@ Android/local.properties
 *.swp
 __pycache__/
 *.py[cod]
+
+# 本地 Agent 协作指南（仅本地保留，不上传）
+AGENTS.md
+CLAUDE.md
