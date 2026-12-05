@@ -1,10 +1,18 @@
+import CryptoKit
 import Foundation
+import IOKit
 import Security
 
-/// Generic-password Keychain items, one per (source id, secret kind).
+/// Secret store, one item per (source id, secret kind).
 ///
-/// Items are stored with `kSecAttrService = service` and `kSecAttrAccount = "<source-uuid>/<key>"`,
-/// so everything belonging to a source can be found and wiped together.
+/// By default (`useDataProtectionKeychain == false`), secrets are stored in an app-private
+/// AES-256-GCM encrypted vault file (`0600`) under `Application Support/FreeFuse/Secrets/`
+/// instead of the legacy file-based macOS `login` Keychain. This prevents macOS from showing
+/// repeated Keychain password prompts on ad-hoc signed / rebuilt / updated builds while
+/// keeping every secret out of `sources.json` and SQLite.
+///
+/// When `useDataProtectionKeychain == true` (for Developer ID / App Store builds with a
+/// `keychain-access-group` entitlement), items are stored in the Data Protection Keychain.
 public struct KeychainStore: Sendable {
     public enum Key: String, Sendable, CaseIterable {
         /// Login password (SMB, WebDAV, Jellyfin/Emby).
@@ -47,12 +55,30 @@ public struct KeychainStore: Sendable {
     }
 
     private static let sessionLock = NSLock()
+    private static let vaultLock = NSLock()
+    private static let vaultMagic = Data("FFV1".utf8)
+    private static let cachedMachineID: String = {
+        let entry = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        if entry != 0 {
+            defer { IOObjectRelease(entry) }
+            if let uuid = IORegistryEntryCreateCFProperty(
+                entry,
+                kIOPlatformUUIDKey as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? String, !uuid.isEmpty {
+                return uuid
+            }
+        }
+        return "\(NSUserName()):\(NSHomeDirectory())"
+    }()
 
     public static let defaultService = "com.freefuse.sources"
 
     public let service: String
     /// Use the data-protection (iOS-style) keychain. Needs a signed app with a keychain-access-group
-    /// entitlement; leave false for unsigned / command-line builds (falls back to the login keychain).
+    /// entitlement; when false (default), uses an app-private AES-256-GCM encrypted file vault
+    /// so ad-hoc signed / rebuilt apps never trigger legacy login-Keychain password prompts.
     public let useDataProtectionKeychain: Bool
 
     public init(service: String = KeychainStore.defaultService, useDataProtectionKeychain: Bool = false) {
@@ -68,25 +94,153 @@ public struct KeychainStore: Sendable {
         return q
     }
 
-    // MARK: Data
+    // MARK: Local encrypted vault (zero Keychain prompts)
 
-    public func setData(_ data: Data, _ key: Key, for source: UUID, label: String? = nil) throws {
+    private var isEphemeralTestService: Bool {
+        let lower = service.lowercased()
+        return lower.hasPrefix("test.")
+            || lower.contains(".test.")
+            || lower.contains(".tests.")
+            || lower.contains(".dl.r2.")
+    }
+
+    private var vaultDirectoryURL: URL {
+        if isEphemeralTestService {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("FreeFuseSecrets", isDirectory: true)
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("FreeFuse", isDirectory: true)
+            .appendingPathComponent("Secrets", isDirectory: true)
+    }
+
+    private var vaultFileName: String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let sanitized = String(service.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        let digest = SHA256.hash(data: Data(service.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        if sanitized.count > 64 || sanitized != service {
+            return "\(sanitized.prefix(48))_\(digest)"
+        }
+        return sanitized.isEmpty ? digest : sanitized
+    }
+
+    private var vaultFileURL: URL {
+        vaultDirectoryURL.appendingPathComponent("\(vaultFileName).vault")
+    }
+
+    private var vaultLockURL: URL {
+        vaultDirectoryURL.appendingPathComponent(".\(vaultFileName).lock")
+    }
+
+    private func vaultKey() -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(Self.cachedMachineID.utf8)),
+            salt: Data("FreeFuse.LocalVault.v1".utf8),
+            info: Data(service.utf8),
+            outputByteCount: 32
+        )
+    }
+
+    private func ensureVaultDirectory() throws {
+        let dir = vaultDirectoryURL
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    }
+
+    private func withVaultLock<T>(_ body: () throws -> T) throws -> T {
+        try Self.vaultLock.withLock {
+            try ensureVaultDirectory()
+            let fd = open(vaultLockURL.path, O_CREAT | O_RDWR, 0o600)
+            if fd >= 0 {
+                _ = flock(fd, LOCK_EX)
+                defer {
+                    _ = flock(fd, LOCK_UN)
+                    close(fd)
+                }
+                return try body()
+            }
+            return try body()
+        }
+    }
+
+    private func loadVaultMapUnlocked() throws -> [String: Data] {
+        let url = vaultFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
+        let raw = try Data(contentsOf: url)
+        guard raw.count > Self.vaultMagic.count, raw.prefix(Self.vaultMagic.count) == Self.vaultMagic else {
+            return [:]
+        }
+        let combined = raw.dropFirst(Self.vaultMagic.count)
+        let box = try AES.GCM.SealedBox(combined: combined)
+        let plain = try AES.GCM.open(box, using: vaultKey())
+        return try JSONDecoder().decode([String: Data].self, from: plain)
+    }
+
+    private func saveVaultMapUnlocked(_ map: [String: Data]) throws {
+        let fm = FileManager.default
+        let url = vaultFileURL
+        if map.isEmpty {
+            if fm.fileExists(atPath: url.path) { try? fm.removeItem(at: url) }
+            return
+        }
+        let plain = try JSONEncoder().encode(map)
+        let sealed = try AES.GCM.seal(plain, using: vaultKey())
+        guard let combined = sealed.combined else {
+            throw MediaSourceError.keychain(errSecInternalComponent)
+        }
+        var payload = Data(capacity: Self.vaultMagic.count + combined.count)
+        payload.append(Self.vaultMagic)
+        payload.append(combined)
+
+        let tmp = vaultDirectoryURL.appendingPathComponent(".\(vaultFileName).tmp.\(UUID().uuidString)")
+        try payload.write(to: tmp, options: [])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        if rename(tmp.path, url.path) != 0 {
+            let err = errno
+            try? fm.removeItem(at: tmp)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    // MARK: Raw account helpers (also used by app-level secrets)
+
+    public func setRawData(_ data: Data, forAccount accountName: String, label: String? = nil) throws {
+        if !useDataProtectionKeychain {
+            try withVaultLock {
+                var map = (try? loadVaultMapUnlocked()) ?? [:]
+                map[accountName] = data
+                try saveVaultMapUnlocked(map)
+            }
+            return
+        }
         var q = baseQuery()
-        q[kSecAttrAccount as String] = account(key, source)
+        q[kSecAttrAccount as String] = accountName
         let update: [String: Any] = [kSecValueData as String: data]
         let status = SecItemUpdate(q as CFDictionary, update as CFDictionary)
         if status == errSecSuccess { return }
         guard status == errSecItemNotFound else { throw MediaSourceError.keychain(status) }
         q[kSecValueData as String] = data
-        q[kSecAttrLabel as String] = label ?? "FreeFuse \(key.rawValue)"
+        q[kSecAttrLabel as String] = label ?? "FreeFuse"
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         let add = SecItemAdd(q as CFDictionary, nil)
         guard add == errSecSuccess else { throw MediaSourceError.keychain(add) }
     }
 
-    public func data(_ key: Key, for source: UUID) throws -> Data? {
+    public func rawData(forAccount accountName: String) throws -> Data? {
+        if !useDataProtectionKeychain {
+            return try withVaultLock {
+                let map = (try? loadVaultMapUnlocked()) ?? [:]
+                return map[accountName]
+            }
+        }
         var q = baseQuery()
-        q[kSecAttrAccount as String] = account(key, source)
+        q[kSecAttrAccount as String] = accountName
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
@@ -98,20 +252,62 @@ public struct KeychainStore: Sendable {
         }
     }
 
-    public func delete(_ key: Key, for source: UUID) throws {
+    public func deleteRaw(forAccount accountName: String) throws {
+        if !useDataProtectionKeychain {
+            try withVaultLock {
+                var map = (try? loadVaultMapUnlocked()) ?? [:]
+                if map.removeValue(forKey: accountName) != nil {
+                    try saveVaultMapUnlocked(map)
+                }
+            }
+            return
+        }
         var q = baseQuery()
-        q[kSecAttrAccount as String] = account(key, source)
+        q[kSecAttrAccount as String] = accountName
         let status = SecItemDelete(q as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw MediaSourceError.keychain(status) }
     }
 
+    // MARK: Data
+
+    public func setData(_ data: Data, _ key: Key, for source: UUID, label: String? = nil) throws {
+        try setRawData(data, forAccount: account(key, source), label: label ?? "FreeFuse \(key.rawValue)")
+    }
+
+    public func data(_ key: Key, for source: UUID) throws -> Data? {
+        try rawData(forAccount: account(key, source))
+    }
+
+    public func delete(_ key: Key, for source: UUID) throws {
+        try deleteRaw(forAccount: account(key, source))
+    }
+
     /// Remove every secret of one source.
     public func deleteAll(for source: UUID) throws {
+        if !useDataProtectionKeychain {
+            try withVaultLock {
+                var map = (try? loadVaultMapUnlocked()) ?? [:]
+                var changed = false
+                for k in Key.allCases {
+                    if map.removeValue(forKey: account(k, source)) != nil { changed = true }
+                }
+                if changed { try saveVaultMapUnlocked(map) }
+            }
+            return
+        }
         for k in Key.allCases { try delete(k, for: source) }
     }
 
     /// Remove every item of this service (used by tests with a throwaway service name).
     public func deleteEverything() throws {
+        if !useDataProtectionKeychain {
+            Self.vaultLock.withLock {
+                let fm = FileManager.default
+                try? fm.removeItem(at: vaultFileURL)
+                try? fm.removeItem(at: vaultLockURL)
+            }
+            return
+        }
         // The file-based macOS keychain may delete only one match per call; loop until empty.
         for _ in 0..<1000 {
             let status = SecItemDelete(baseQuery() as CFDictionary)
@@ -122,6 +318,12 @@ public struct KeychainStore: Sendable {
 
     /// Accounts currently stored under this service.
     public func allAccounts() throws -> [String] {
+        if !useDataProtectionKeychain {
+            return try withVaultLock {
+                let map = (try? loadVaultMapUnlocked()) ?? [:]
+                return map.keys.sorted()
+            }
+        }
         var q = baseQuery()
         q[kSecReturnAttributes as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitAll

@@ -3,7 +3,7 @@ import Foundation
 import FreeFuseBackend
 import FuseCore
 import MediaLibrary
-import Security
+import MediaSources
 
 enum ResumeMode: String, Codable, CaseIterable { case ask, resume, restart
     var title: String { switch self { case .ask: "询问"; case .resume: "开"; case .restart: "关" } }
@@ -294,22 +294,21 @@ extension AudioOutputMode {
     }
 }
 
-/// Minimal Keychain wrapper for app secrets (parental passcode, OpenSubtitles key).
+/// App-level encrypted secret store (parental passcode, OpenSubtitles key).
+/// Backed by KeychainStore's local AES-256-GCM vault so ad-hoc builds never trigger Keychain prompts.
 enum Secrets {
     static let service = "dev.freefuse.app"
+    private static let store = KeychainStore(service: service)
     static func get(_ account: String) -> String? {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                kSecAttrAccount as String: account, kSecReturnData as String: true]
-        var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        guard let d = try? store.rawData(forAccount: account) else { return nil }
         return String(data: d, encoding: .utf8)
     }
     static func set(_ account: String, _ value: String?) {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
-        SecItemDelete(q as CFDictionary)
-        guard let value, !value.isEmpty else { return }
-        var add = q; add[kSecValueData as String] = Data(value.utf8)
-        SecItemAdd(add as CFDictionary, nil)
+        if let value, !value.isEmpty {
+            try? store.setRawData(Data(value.utf8), forAccount: account)
+        } else {
+            try? store.deleteRaw(forAccount: account)
+        }
     }
 }
 
