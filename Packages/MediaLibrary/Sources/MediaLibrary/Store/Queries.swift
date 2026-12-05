@@ -468,7 +468,10 @@ enum Queries {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
         let c = calendar.dateComponents([.year, .month, .day], from: date)
-        let baseSeed = UInt64((c.year ?? 0) * 10_000 + (c.month ?? 0) * 100 + (c.day ?? 0))
+        let y = c.year ?? 0
+        let m = c.month ?? 0
+        let d = c.day ?? 0
+        let baseSeed = UInt64(y * 10_000 + m * 100 + d)
         let seed = seedOffset == 0 ? baseSeed : (baseSeed &+ UInt64(bitPattern: Int64(seedOffset)) &* 0x9E37_79B9_7F4A_7C15)
         var rng = SeededGenerator(seed: seed)
         scrapedPool.shuffle(using: &rng)
