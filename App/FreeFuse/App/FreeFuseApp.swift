@@ -409,50 +409,62 @@ struct SidebarView: View {
     @State private var filesOpen = true
 
     var body: some View {
-        List(selection: $model.route) {
-            parent("主页", "play", .home, open: $homeOpen)
-            if homeOpen {
-                if model.prefs.picksOfTheDay != .off { row("每日精选", "sparkles.rectangle.stack", .picks) }
-                row("最近添加", "clock.arrow.circlepath", .recentlyAdded)
-                if model.prefs.smartGroups { row("电影类型", "square.stack", .genres) }
-                row("未观看", "eye.slash", .unwatched)
-                row("高分电影", "star", .topRated)
-            }
+        VStack(spacing: 0) {
+            List(selection: $model.route) {
+                parent("主页", "play", .home, open: $homeOpen)
+                if homeOpen {
+                    if model.prefs.picksOfTheDay != .off { row("每日精选", "sparkles.rectangle.stack", .picks) }
+                    row("最近添加", "clock.arrow.circlepath", .recentlyAdded)
+                    if model.prefs.smartGroups { row("电影类型", "square.stack", .genres) }
+                    row("未观看", "eye.slash", .unwatched)
+                    row("高分电影", "star", .topRated)
+                }
 
-            if model.prefs.showLibrary {
-                parent("资料库", "internaldrive", .libraryStatus, open: $libraryOpen).padding(.top, 6)
-                if libraryOpen {
-                    row("电影", "film", .movies)
-                    row("电视节目", "tv", .tvShows)
-                    row("合集", "rectangle.stack", .collections)
-                    row("播放列表", "list.bullet.rectangle", .playlists)
-                    row("收藏", "star", .favorites)
-                    row("稍后观看", "bookmark", .watchlist)
+                if model.prefs.showLibrary {
+                    parent("资料库", "internaldrive", .libraryStatus, open: $libraryOpen).padding(.top, 6)
+                    if libraryOpen {
+                        row("电影", "film", .movies)
+                        row("电视节目", "tv", .tvShows)
+                        row("合集", "rectangle.stack", .collections)
+                        row("播放列表", "list.bullet.rectangle", .playlists)
+                        row("收藏", "star", .favorites)
+                        row("稍后观看", "bookmark", .watchlist)
+                    }
+                }
+
+                parent("文件", "folder", .files, open: $filesOpen).padding(.top, 6)
+                if filesOpen {
+                    ForEach(model.sources) { s in
+                        let offline = model.availability[s.id]?.isOffline == true
+                        Button { select(.source(s.id)) } label: {
+                            HStack {
+                                icon(s.displayName, s.symbol)
+                                Spacer()
+                                if model.scanning[s.id] != nil, s.kind != .local { ProgressView().controlSize(.mini) }
+                                else if offline { Image(systemName: "bolt.horizontal.circle").foregroundStyle(.secondary).font(.system(size: 11)) }
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        .opacity(offline ? 0.5 : 1)
+                        .help(model.availability[s.id].flatMap { if case .offline(let why) = $0 { why } else { nil } } ?? "")
+                        .padding(.leading, 16)
+                        .tag(Route.source(s.id))
+                    }
+                    row("下载", "arrow.down.circle", .downloads)
+                }
+            }
+            .listStyle(.sidebar)
+            .modifier(SidebarTopBar(search: searchField))
+            .contentMargins(.bottom, 16, for: .scrollContent)
+            .mask {
+                VStack(spacing: 0) {
+                    Rectangle().fill(.black)
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 24)
                 }
             }
 
-            parent("文件", "folder", .files, open: $filesOpen).padding(.top, 6)
-            if filesOpen {
-                ForEach(model.sources) { s in
-                    let offline = model.availability[s.id]?.isOffline == true
-                    Button { select(.source(s.id)) } label: {
-                        HStack {
-                            icon(s.displayName, s.symbol)
-                            Spacer()
-                            if model.scanning[s.id] != nil, s.kind != .local { ProgressView().controlSize(.mini) }
-                            else if offline { Image(systemName: "bolt.horizontal.circle").foregroundStyle(.secondary).font(.system(size: 11)) }
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                    .opacity(offline ? 0.5 : 1)
-                    .help(model.availability[s.id].flatMap { if case .offline(let why) = $0 { why } else { nil } } ?? "")
-                    .padding(.leading, 16)
-                    .tag(Route.source(s.id))
-                }
-                row("下载", "arrow.down.circle", .downloads)
-            }
+            footer
         }
-        .listStyle(.sidebar)
-        .modifier(SidebarBars(search: searchField, footer: footer))
     }
 
     private var searchField: some View {
@@ -500,10 +512,6 @@ struct SidebarView: View {
             }.buttonStyle(.borderless).help("添加文件")
         }
         .padding(.horizontal, 10).padding(.vertical, 10)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.95))
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
-        }
     }
 
     /// Infuse sidebar item: orange line icon, indented under its parent.
@@ -588,20 +596,14 @@ struct PageView: View {
     }
 }
 
-private struct SidebarBars<Search: View, Footer: View>: ViewModifier {
+private struct SidebarTopBar<Search: View>: ViewModifier {
     let search: Search
-    let footer: Footer
 
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
-            content
-                .safeAreaBar(edge: .top) { search }
-                .safeAreaBar(edge: .bottom) { footer }
-                .scrollEdgeEffectStyle(.hard, for: .bottom)
+            content.safeAreaBar(edge: .top) { search }
         } else {
-            content
-                .safeAreaInset(edge: .top) { search }
-                .safeAreaInset(edge: .bottom) { footer }
+            content.safeAreaInset(edge: .top) { search }
         }
     }
 }
