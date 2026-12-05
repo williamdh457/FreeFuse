@@ -49,6 +49,17 @@ struct HomeView: View {
         .navigationTitle("主页")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                if !model.sources.isEmpty {
+                    Button { model.scanAll() } label: {
+                        if !model.scanning.isEmpty {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("扫描变更", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .disabled(!model.scanning.isEmpty)
+                    .help("扫描所有已启用来源的新增或变更影片 (⌘R)")
+                }
                 PosterViewOptionsMenu(includeHomeOptions: true)
                 ScopeMenu()
             }

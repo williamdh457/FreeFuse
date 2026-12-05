@@ -73,6 +73,7 @@ struct MovieDetailView: View {
             } else { ProgressView().frame(maxWidth: .infinity, minHeight: 300) }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(detail?.movie.title ?? "")
         .toolbar {
             if let d = detail {
@@ -440,6 +441,7 @@ struct SeriesDetailView: View {
             } else { ProgressView().frame(maxWidth: .infinity, minHeight: 300) }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(detail?.series.title ?? "")
         .toolbar {
             if let d = detail {

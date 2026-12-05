@@ -26,6 +26,19 @@ enum ShareKind: String, Identifiable, CaseIterable {
         case .nfs: ("externaldrive.connected.to.line.below", .teal); case .webdav: ("globe", .purple); case .upnp: ("tv.and.mediabox", .pink)
         case .plex: ("p.square.fill", .orange); case .emby: ("e.square.fill", .green); case .jellyfin: ("j.square.fill", .purple)
         case .fnos: ("f.square.fill", .blue); case .zspace: ("z.square.fill", .cyan)
+        case .googleDrive: ("externaldrive.fill.badge.icloud", Color(red: 0.16, green: 0.52, blue: 0.96))
+        case .dropbox: ("shippingbox.fill", Color(red: 0.00, green: 0.38, blue: 1.00))
+        case .oneDrive: ("cloud.fill", Color(red: 0.05, green: 0.45, blue: 0.85))
+        case .box: ("cube.box.fill", Color(red: 0.00, green: 0.38, blue: 0.84))
+        case .pCloud: ("cloud.fill", .teal)
+        case .yandex: ("cloud.fill", .red)
+        case .aliyun: ("cloud.fill", Color(red: 0.40, green: 0.35, blue: 0.95))
+        case .baidu: ("cloud.fill", Color(red: 0.10, green: 0.48, blue: 0.96))
+        case .pan115: ("cloud.fill", .orange)
+        case .pan123: ("cloud.fill", Color(red: 0.25, green: 0.55, blue: 0.98))
+        case .quark: ("cloud.fill", .cyan)
+        case .tianyi189: ("cloud.fill", Color(red: 0.18, green: 0.50, blue: 0.92))
+        case .pikpak: ("cloud.fill", Color(red: 0.22, green: 0.44, blue: 0.96))
         default: ("cloud.fill", .gray)
         }
     }
@@ -85,8 +98,9 @@ struct AddShareSheet: View {
             VStack(alignment: .leading, spacing: 18) {
                 Text("添加共享").font(.headline).frame(maxWidth: .infinity)
                 group("本地共享", [.local])
-                group("网络共享", ShareKind.network)
-                group("媒体服务器", ShareKind.servers)
+                group("云服务（Google Drive / 网盘）", ShareKind.clouds)
+                Text("首次添加云盘会自动扫描一次建立海报墙；之后默认不后台自动扫描以防 API 限流，新增影片后点击「扫描变更」或按 ⌘R 即可更新。PikPak 使用 WebDAV 凭据。")
+                    .font(.caption).foregroundStyle(.secondary)
                 if !discovered.isEmpty {
                     Text("在局域网中发现").font(.caption).foregroundStyle(.secondary)
                     CardGroup {
@@ -117,9 +131,8 @@ struct AddShareSheet: View {
                         }
                     }
                 }
-                group("云服务", ShareKind.clouds)
-                Text("云盘在首次添加时配置并授权。PikPak 使用账户提供的 WebDAV 凭据。")
-                    .font(.caption).foregroundStyle(.secondary)
+                group("媒体服务器", ShareKind.servers)
+                group("网络共享", ShareKind.network)
             }.padding(24)
         }
     }

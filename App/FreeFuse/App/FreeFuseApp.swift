@@ -211,6 +211,7 @@ struct FreeFuseCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .appSettings) {
             Button("添加文件…") { MainWindow.show(); AppModel.shared.showAddShare = true }.keyboardShortcut("n", modifiers: [.command, .shift])
+            Button("扫描变更") { MainWindow.show(); AppModel.shared.scanAll() }.keyboardShortcut("r", modifiers: .command)
             Button("TV 模式（遥控器）") { TVMode.shared.toggle() }.keyboardShortcut("t", modifiers: [.command, .control])
             Button("TV 模式演示") { TVMode.shared.showDemo() }
         }
@@ -451,49 +452,57 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .top) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索", text: $model.searchText)
-                    .textFieldStyle(.plain)
-                    .onSubmit { model.route = .search }
-                    .onChange(of: model.searchText) { _, v in
-                        if !v.isEmpty { model.route = .search }
-                        else if model.route == .search { model.route = .home }
-                    }
-                if !model.searchText.isEmpty {
-                    Button { model.searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }.buttonStyle(.plain)
+        .modifier(SidebarBars(search: searchField, footer: footer))
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("搜索", text: $model.searchText)
+                .textFieldStyle(.plain)
+                .onSubmit { model.route = .search }
+                .onChange(of: model.searchText) { _, v in
+                    if !v.isEmpty { model.route = .search }
+                    else if model.route == .search { model.route = .home }
                 }
+            if !model.searchText.isEmpty {
+                Button { model.searchText = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }.buttonStyle(.plain)
             }
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: Capsule())
-            .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
-            .padding(.horizontal, 12).padding(.bottom, 8)
         }
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                SettingsLink {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.borderless).help("设置")
-                Button { TVMode.shared.show() } label: {
-                    Image(systemName: "tv")
-                        .font(.system(size: 16, weight: .medium))
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.borderless).help("TV 模式（遥控器）(⌃⌘T)")
-                Spacer()
-                Button { model.showAddShare = true } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 26, height: 24)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.borderless).help("添加文件")
-            }.padding(.horizontal, 10).padding(.vertical, 10)
+        .padding(.horizontal, 12).padding(.vertical, 7)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: Capsule())
+        .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
+        .padding(.horizontal, 12).padding(.bottom, 8)
+    }
+
+    private var footer: some View {
+        HStack {
+            SettingsLink {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.borderless).help("设置")
+            Button { TVMode.shared.show() } label: {
+                Image(systemName: "tv")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.borderless).help("TV 模式（遥控器）(⌃⌘T)")
+            Spacer()
+            Button { model.showAddShare = true } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 17, weight: .medium))
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.borderless).help("添加文件")
+        }
+        .padding(.horizontal, 10).padding(.vertical, 10)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.95))
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5)
         }
     }
 
@@ -575,6 +584,24 @@ struct PageView: View {
         case .serverItem(let id, let item):
             if item.kind == .episode { ServerEpisodeView(connectionID: id, item: item) } else { ServerItemView(connectionID: id, item: item) }
         case .serverGroup(let id, let group): ServerGroupView(connectionID: id, group: group)
+        }
+    }
+}
+
+private struct SidebarBars<Search: View, Footer: View>: ViewModifier {
+    let search: Search
+    let footer: Footer
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .safeAreaBar(edge: .top) { search }
+                .safeAreaBar(edge: .bottom) { footer }
+                .scrollEdgeEffectStyle(.hard, for: .bottom)
+        } else {
+            content
+                .safeAreaInset(edge: .top) { search }
+                .safeAreaInset(edge: .bottom) { footer }
         }
     }
 }

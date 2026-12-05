@@ -61,6 +61,8 @@ final class AppModel: ObservableObject {
     /// Bumped whenever library contents change (scan, watched state, playback progress).
     @Published var refreshToken = 0
     @Published var scanning: [UUID: String] = [:]
+    /// Newly added cloud source ID that shows an inline post-import scan guide in its folder view.
+    @Published var cloudScanGuideSourceID: UUID?
     @Published var refreshingMetadata = false
     @Published var lastError: String?
     @Published var noticeMessage: String?

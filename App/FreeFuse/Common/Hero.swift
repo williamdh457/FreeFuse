@@ -108,7 +108,7 @@ struct PrePlayHero<PlayAccessory: View, Buttons: View>: View {
         ZStack(alignment: .bottomLeading) {
             Group {
                 if let backdrop {
-                    ArtworkImage(source: backdrop, placeholderSymbol: "film", blur: false)
+                    ArtworkImage(source: backdrop, placeholderSymbol: "film", blur: false, alignment: .top)
                 } else {
                     EmptyBackdrop(wash: wash)
                 }
@@ -159,7 +159,7 @@ struct PrePlayHero<PlayAccessory: View, Buttons: View>: View {
             }
             .padding(.horizontal, 44).padding(.bottom, 26)
         }
-        .containerRelativeFrame(.vertical) { h, _ in min(max(h * 0.62, 420), 620) }
+        .containerRelativeFrame(.vertical) { h, _ in min(max(h * 0.68, 460), 680) }
         .clipped()
     }
 }
@@ -266,6 +266,11 @@ struct HeroFade: View {
                 .init(color: .black.opacity(0.24), location: 0.45),
                 .init(color: .clear, location: 0.85),
             ], startPoint: .bottomLeading, endPoint: .topTrailing)
+            // Keeps toolbar controls legible over bright artwork when the hero extends behind the transparent toolbar.
+            LinearGradient(stops: [
+                .init(color: .black.opacity(0.28), location: 0),
+                .init(color: .clear, location: 0.18),
+            ], startPoint: .top, endPoint: .bottom)
         }
     }
 }
@@ -691,5 +696,14 @@ struct CastTile: View {
             Text(name).font(.system(size: 11.5, weight: .semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             if let role, !role.isEmpty { Text(role).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(2) }
         }.frame(width: 72, alignment: .topLeading)
+    }
+}
+
+extension View {
+    /// Infuse PrePlayback：背景图铺到透明工具栏后面，不显示标题文字。
+    func heroPageChrome() -> some View {
+        self.ignoresSafeArea(.container, edges: .top)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            .toolbar(removing: .title)
     }
 }

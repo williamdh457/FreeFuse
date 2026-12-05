@@ -581,7 +581,7 @@ private struct LibraryAndMetadataSettings: View {
                 Toggle("在侧边栏显示资料库", isOn: $model.prefs.showLibrary)
                 Button("云盘开发者凭据…") { cloudCredentials = true }
                 HStack {
-                    Button("扫描变化") { model.scanAll() }
+                    Button("扫描变更") { model.scanAll() }
                     Button("刷新元数据") { model.refreshMetadata() }
                 }
             }
@@ -659,7 +659,7 @@ private struct LibraryAndMetadataSettings: View {
                             .controlSize(.small)
                         }
                     }
-                    Text("本地/外接硬盘与 NAS（SMB / NFS / WebDAV / FTP / SFTP）默认开启护盘：扫盘 0 次打开视频文件、停用后台定时探活与盲扫、跳过中段视频抽帧，让机械硬盘安心休眠；新增影片后点「扫描变化」即可，技术参数会在打开详情页或播放时按需补全。")
+                    Text("本地/外接硬盘与 NAS（SMB / NFS / WebDAV / FTP / SFTP）默认开启护盘：扫盘 0 次打开视频文件、停用后台定时探活与盲扫、跳过中段视频抽帧，让机械硬盘安心休眠；新增影片后点「扫描变更」即可，技术参数会在打开详情页或播放时按需补全。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

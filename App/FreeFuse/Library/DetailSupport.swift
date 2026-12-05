@@ -191,6 +191,7 @@ struct EpisodeDetailView: View {
             } else { ProgressView().frame(maxWidth: .infinity, minHeight: 300) }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(detail.map { "\($0.series.title) · \($0.item.episode.code)" } ?? "")
         .toolbar {
             if let d = detail {

@@ -140,6 +140,8 @@ struct CloudShareForm: View {
                 if existingID == nil {
                     TextField("名称", text: $name, prompt: Text(provider.displayName))
                     Toggle("在资料库中显示（扫描标题与插图，不缓存视频）", isOn: $showInLibrary)
+                    Text("开启后首次添加会自动扫描一遍建立海报墙；之后为防云盘 API 限流，打开软件不会自动全盘扫描，新增影片后点右上角「扫描变更」或按 ⌘R 即可手动更新。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("账号授权") {
                     if provider.authStyle == .cookieSession {
@@ -312,6 +314,7 @@ struct CloudShareForm: View {
             do {
                 try await model.addSource(config, password: nil, token: nil, libraryMode: showInLibrary)
             } catch { try? keychain.delete(.oauthToken, for: id); throw error }
+            if showInLibrary { model.cloudScanGuideSourceID = id }
             model.route = .source(id)
         }
         done()

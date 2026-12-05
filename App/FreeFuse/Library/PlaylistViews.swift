@@ -426,6 +426,7 @@ struct PlaylistDetailView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(currentName)
         .navigationSubtitle(loaded ? (entries.isEmpty ? "空播放列表" : "\(entries.count) 项") : "")
         .toolbar {

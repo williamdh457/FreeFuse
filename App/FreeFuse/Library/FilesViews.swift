@@ -19,10 +19,14 @@ struct FilesView: View {
                 VStack(spacing: 14) {
                     Image(systemName: "folder.badge.plus").font(.system(size: 64)).foregroundStyle(.secondary)
                     Text("还没有文件来源").font(.system(size: 26, weight: .bold))
-                    Text("用 Finder 选一个文件夹扫描进资料库，或者连接 SMB / WebDAV / Plex / Emby / Jellyfin。")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 460)
-                    Button { model.pickLocalFolders() } label: { Label("选择文件夹…", systemImage: "folder.badge.plus") }
-                        .buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 6)
+                    Text("用 Finder 选一个文件夹扫描进资料库，或者连接 Google Drive 等云盘、SMB / WebDAV / Plex / Emby / Jellyfin。")
+                        .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 480)
+                    HStack(spacing: 12) {
+                        Button { model.pickLocalFolders() } label: { Label("选择文件夹…", systemImage: "folder.badge.plus") }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                        Button { model.showAddShare = true } label: { Label("添加云盘 / 共享…", systemImage: "icloud.and.arrow.down") }
+                            .controlSize(.large)
+                    }.padding(.top, 6)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).padding(40)
             } else if grid {
@@ -115,6 +119,20 @@ struct FilesView: View {
             .environmentObject(model)
         }
         .toolbar {
+            if !model.sources.isEmpty {
+                Button { model.scanAll() } label: {
+                    if !model.scanning.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("扫描中…")
+                        }
+                    } else {
+                        Label("扫描变更", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(!model.scanning.isEmpty)
+                .help("扫描所有已启用来源的新增或变更影片 (⌘R)")
+            }
             Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.2x2") }.help("切换视图")
             Button { model.pickLocalFolders() } label: { Label("添加文件夹", systemImage: "folder.badge.plus") }
                 .help("选择一个文件夹扫描进资料库")
@@ -315,6 +333,48 @@ struct FolderView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                if model.cloudScanGuideSourceID == connectionID {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.title3)
+                            .foregroundStyle(Theme.accent)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.scanning[connectionID] != nil ? "已自动开始首次扫描" : "首次导入已完成扫描")
+                                .font(.subheadline.weight(.semibold))
+                            Text("为避免云盘 API 限流，以后打开 FreeFuse 不会自动全盘扫描。云盘有新影片时，点右上角「扫描变更」、在主页/文件页点「扫描变更」，或按 ⌘R 即可随时更新。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if model.scanning[connectionID] == nil, model.source(connectionID)?.includedInLibrary == true {
+                            Button("立即扫描") { model.scan(connectionID) }
+                                .controlSize(.small)
+                        }
+                        Button("知道了") { model.cloudScanGuideSourceID = nil }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    .padding(12)
+                    .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.accent.opacity(0.28), lineWidth: 1))
+                    .padding(.bottom, 10)
+                }
+                if let scanMessage = model.scanning[connectionID] {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(scanMessage)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("取消") { Task { await model.backend.cancelScan(connectionID: connectionID) } }
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.bottom, 10)
+                }
                 if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).padding(.vertical, 12) }
                 ForEach(entries, id: \.path) { e in
                     FolderRow(entry: e) { open(e) }
@@ -351,7 +411,20 @@ struct FolderView: View {
         }
         .navigationTitle(path == "/" ? (model.source(connectionID)?.displayName ?? "") : (path as NSString).lastPathComponent)
         .toolbar {
-            if path == "/" { Button { model.scan(connectionID) } label: { Label("扫描", systemImage: "arrow.triangle.2.circlepath") }.help("扫描到资料库") }
+            if model.source(connectionID)?.includedInLibrary == true {
+                Button { model.scan(connectionID) } label: {
+                    if model.scanning[connectionID] != nil {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("扫描中…")
+                        }
+                    } else {
+                        Label("扫描变更", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(model.scanning[connectionID] != nil)
+                .help("扫描此来源的新增或变更影片到资料库 (⌘R)")
+            }
         }
         .task(id: "\(connectionID.uuidString):\(path)") { await load() }
     }
@@ -446,6 +519,7 @@ struct FileEntryView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(entry.name)
         .task(id: entry.path) {
             matched = await model.backend.libraryItem(connectionID: connectionID, entry: entry)
@@ -847,6 +921,7 @@ struct ServerItemView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(item.title)
         .task(id: "\(item.id)-\(model.refreshToken)") {
             guard let server = try? await model.backend.server(connectionID: connectionID) else { return }

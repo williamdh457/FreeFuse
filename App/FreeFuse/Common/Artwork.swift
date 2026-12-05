@@ -768,6 +768,7 @@ struct ArtworkImage: View {
     var placeholderTitle: String? = nil
     var blur: Bool = false
     var isOffline: Bool = false
+    var alignment: Alignment = .center
     @State private var image: NSImage?
     @State private var shownKey: String?
     @State private var pixel = 0
@@ -782,7 +783,7 @@ struct ArtworkImage: View {
         let shown = shownKey == chainKey ? image : ArtworkLoader.shared.anyCached(chain)
         // Color.clear takes exactly the proposed size; the image overlays it, so `.fill` can never grow the layout.
         Color.clear
-            .overlay {
+            .overlay(alignment: shown != nil ? alignment : .center) {
                 if let shown {
                     Image(nsImage: shown).resizable().aspectRatio(contentMode: contentMode)
                         .blur(radius: blur ? 18 : 0)

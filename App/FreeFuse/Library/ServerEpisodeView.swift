@@ -78,6 +78,7 @@ struct ServerEpisodeView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .heroPageChrome()
         .navigationTitle(heading(e) ?? e.title)
         .task(id: "\(item.id)-\(model.refreshToken)") {
             await reload()
