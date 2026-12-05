@@ -119,14 +119,17 @@ struct PlayerOverlay: View {
             }
 
             if player.showHUD {
-                HStack {
-                    HUDView()
-                    Spacer()
+                GeometryReader { geo in
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(alignment: .top, spacing: 0) {
+                            PlayerStatsHUDView(viewportSize: geo.size)
+                            Spacer(minLength: 0)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 56)
+                    .padding(.leading, 20)
                 }
-                .frame(maxHeight: .infinity, alignment: .top)
-                .padding(.top, 56)
-                .padding(.leading, 20)
-                .allowsHitTesting(false)
             }
 
             HStack(spacing: 0) {
@@ -818,58 +821,5 @@ private struct UpNextCard: View {
         }
         .foregroundStyle(.white).padding(14).frame(maxWidth: 380)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-    }
-}
-
-/// Playback statistics overlay (Infuse PlaybackHUDStatistics, ⌃⌘I).
-private struct HUDView: View {
-    @EnvironmentObject var player: PlayerController
-
-    var body: some View {
-        let s = player.stats
-        VStack(alignment: .leading, spacing: 3) {
-            row("容器", "\(s.container) · \(s.demuxer)")
-            row("视频", s.videoInfo)
-            row("解码", "\(s.videoDecoder)\(s.renderPath == "AVSampleBufferDisplayLayer" ? "（系统管理）" : s.hardwareDecoding ? "（硬件）" : "（软件）")\(s.fallbackReason.map { " · \($0)" } ?? "")")
-            row("渲染", "\(s.renderPath) · \(s.hdr) · \(s.hdrOutputStatus)")
-            row("帧率", String(format: "%.3f fps · 丢帧 %d / %d", s.sourceFPS, s.droppedFrames, s.presentedFrames))
-            row("音频", s.audioInfo)
-            row("输出", "\(s.audioDevice) · Atmos \(s.atmosStatus)")
-            if let a = s.audioOutput {
-                row("音频供数", "\(a.mode) · \(a.channels) 声道 · \(a.sampleRate) Hz · \(a.buffersEnqueued) 帧")
-                row("空间音频", "\(a.spatialAudioMode) · \(a.spatialAudioRoute)")
-                row("音频状态", String(format: "峰值 %.3f · RMS %.3f · 自动清空 %d 次", a.lastPeak, a.lastRMS, a.automaticFlushes))
-                if let error = a.error { row("音频错误", error) }
-            }
-            row("字幕", s.subtitleInfo.isEmpty ? "无" : s.subtitleInfo)
-            row("缓冲", String(format: "%.1f 秒 · 重缓冲 %d 次", s.bufferedSeconds, s.bufferReloads))
-            if s.networkBytes > 0 { row("网络", networkSummary(s)) }
-            if s.cacheMemoryBytes > 0 || s.cacheDiskBytes > 0 {
-                row("缓存", "内存 \(formatBytes(s.cacheMemoryBytes)) · 磁盘 \(formatBytes(s.cacheDiskBytes)) · 磁盘命中 \(s.cacheDiskHits)")
-            }
-            row("播放方式", player.playMethod)
-            if !s.videoRouteReason.isEmpty { row("视频路由", s.videoRouteReason) }
-            if !s.audioRouteReason.isEmpty { row("音频路由", s.audioRouteReason) }
-        }
-        .font(.system(size: 11, design: .monospaced)).foregroundStyle(.white)
-        .padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
-        .frame(maxWidth: 560, alignment: .leading)
-    }
-
-    private func networkSummary(_ s: PlaybackStats) -> String {
-        var parts = [
-            formatBytes(s.networkBytes),
-            "\(formatBytes(Int64(s.networkThroughput)))/s",
-            "预读 \(formatBytes(s.cacheAhead))",
-            "请求 \(s.httpRequests)",
-            "重连 \(s.httpReconnects)",
-        ]
-        if s.httpRateLimits > 0 { parts.append("限速 \(s.httpRateLimits)") }
-        if s.cacheReFetches > 0 { parts.append("重下 \(s.cacheReFetches)") }
-        return parts.joined(separator: " · ")
-    }
-
-    private func row(_ k: String, _ v: String) -> some View {
-        HStack(alignment: .top) { Text(k).foregroundStyle(.orange).frame(width: 64, alignment: .leading); Text(v).lineLimit(2) }
     }
 }

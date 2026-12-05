@@ -49,6 +49,85 @@ public struct PlaybackStats: Sendable, Codable {
     public var atmosStatus = "not-requested"
     /// Source format and submitted output path do not certify the physical display mode.
     public var hdrOutputStatus = "unverified"
+    public var videoWidth = 0
+    public var videoHeight = 0
+    public var videoCodec = ""
+    public var audioCodec = ""
+    public var colorInfo = ""
+    public var containerBitrate: Int64 = 0
+    public var videoStreamBitrate: Int64 = 0
+    public var audioStreamBitrate: Int64 = 0
+    public var videoBytesConsumed: Int64 = 0
+    public var audioBytesConsumed: Int64 = 0
+    public var demuxBytesRead: Int64 = 0
+    public var videoBufferedSeconds: Double = 0
+    public var audioBufferedSeconds: Double = 0
+    public var videoQueueBytes: Int = 0
+    public var audioQueueBytes: Int = 0
+    public var cacheMemoryLimit: Int64 = 0
+    public var cacheDiskLimit: Int64 = 0
+    public var cacheMode = ""
+    public var isNetworkSource = false
+    public var volumePercent = 100
+    public var isMuted = false
+    public var loudnessNormalized = false
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        container = try c.decodeIfPresent(String.self, forKey: .container) ?? ""
+        demuxer = try c.decodeIfPresent(String.self, forKey: .demuxer) ?? ""
+        videoDecoder = try c.decodeIfPresent(String.self, forKey: .videoDecoder) ?? ""
+        hardwareDecoding = try c.decodeIfPresent(Bool.self, forKey: .hardwareDecoding) ?? false
+        fallbackReason = try c.decodeIfPresent(String.self, forKey: .fallbackReason)
+        videoInfo = try c.decodeIfPresent(String.self, forKey: .videoInfo) ?? ""
+        audioInfo = try c.decodeIfPresent(String.self, forKey: .audioInfo) ?? ""
+        subtitleInfo = try c.decodeIfPresent(String.self, forKey: .subtitleInfo) ?? ""
+        sourceFPS = try c.decodeIfPresent(Double.self, forKey: .sourceFPS) ?? 0
+        droppedFrames = try c.decodeIfPresent(Int.self, forKey: .droppedFrames) ?? 0
+        presentedFrames = try c.decodeIfPresent(Int.self, forKey: .presentedFrames) ?? 0
+        bufferedSeconds = try c.decodeIfPresent(Double.self, forKey: .bufferedSeconds) ?? 0
+        bufferReloads = try c.decodeIfPresent(Int.self, forKey: .bufferReloads) ?? 0
+        networkBytes = try c.decodeIfPresent(Int64.self, forKey: .networkBytes) ?? 0
+        networkThroughput = try c.decodeIfPresent(Double.self, forKey: .networkThroughput) ?? 0
+        cacheAhead = try c.decodeIfPresent(Int64.self, forKey: .cacheAhead) ?? 0
+        httpRequests = try c.decodeIfPresent(Int.self, forKey: .httpRequests) ?? 0
+        httpReconnects = try c.decodeIfPresent(Int.self, forKey: .httpReconnects) ?? 0
+        httpRateLimits = try c.decodeIfPresent(Int.self, forKey: .httpRateLimits) ?? 0
+        cacheMemoryBytes = try c.decodeIfPresent(Int64.self, forKey: .cacheMemoryBytes) ?? 0
+        cacheDiskBytes = try c.decodeIfPresent(Int64.self, forKey: .cacheDiskBytes) ?? 0
+        cacheDiskHits = try c.decodeIfPresent(Int64.self, forKey: .cacheDiskHits) ?? 0
+        cacheReFetches = try c.decodeIfPresent(Int64.self, forKey: .cacheReFetches) ?? 0
+        hdr = try c.decodeIfPresent(String.self, forKey: .hdr) ?? "SDR"
+        renderPath = try c.decodeIfPresent(String.self, forKey: .renderPath) ?? "Metal"
+        videoRouteReason = try c.decodeIfPresent(String.self, forKey: .videoRouteReason) ?? ""
+        audioRouteReason = try c.decodeIfPresent(String.self, forKey: .audioRouteReason) ?? ""
+        audioDevice = try c.decodeIfPresent(String.self, forKey: .audioDevice) ?? ""
+        audioOutput = try c.decodeIfPresent(AudioOutputDiagnostics.self, forKey: .audioOutput)
+        atmosStatus = try c.decodeIfPresent(String.self, forKey: .atmosStatus) ?? "not-requested"
+        hdrOutputStatus = try c.decodeIfPresent(String.self, forKey: .hdrOutputStatus) ?? "unverified"
+        videoWidth = try c.decodeIfPresent(Int.self, forKey: .videoWidth) ?? 0
+        videoHeight = try c.decodeIfPresent(Int.self, forKey: .videoHeight) ?? 0
+        videoCodec = try c.decodeIfPresent(String.self, forKey: .videoCodec) ?? ""
+        audioCodec = try c.decodeIfPresent(String.self, forKey: .audioCodec) ?? ""
+        colorInfo = try c.decodeIfPresent(String.self, forKey: .colorInfo) ?? ""
+        containerBitrate = try c.decodeIfPresent(Int64.self, forKey: .containerBitrate) ?? 0
+        videoStreamBitrate = try c.decodeIfPresent(Int64.self, forKey: .videoStreamBitrate) ?? 0
+        audioStreamBitrate = try c.decodeIfPresent(Int64.self, forKey: .audioStreamBitrate) ?? 0
+        videoBytesConsumed = try c.decodeIfPresent(Int64.self, forKey: .videoBytesConsumed) ?? 0
+        audioBytesConsumed = try c.decodeIfPresent(Int64.self, forKey: .audioBytesConsumed) ?? 0
+        demuxBytesRead = try c.decodeIfPresent(Int64.self, forKey: .demuxBytesRead) ?? 0
+        videoBufferedSeconds = try c.decodeIfPresent(Double.self, forKey: .videoBufferedSeconds) ?? 0
+        audioBufferedSeconds = try c.decodeIfPresent(Double.self, forKey: .audioBufferedSeconds) ?? 0
+        videoQueueBytes = try c.decodeIfPresent(Int.self, forKey: .videoQueueBytes) ?? 0
+        audioQueueBytes = try c.decodeIfPresent(Int.self, forKey: .audioQueueBytes) ?? 0
+        cacheMemoryLimit = try c.decodeIfPresent(Int64.self, forKey: .cacheMemoryLimit) ?? 0
+        cacheDiskLimit = try c.decodeIfPresent(Int64.self, forKey: .cacheDiskLimit) ?? 0
+        cacheMode = try c.decodeIfPresent(String.self, forKey: .cacheMode) ?? ""
+        isNetworkSource = try c.decodeIfPresent(Bool.self, forKey: .isNetworkSource) ?? false
+        volumePercent = try c.decodeIfPresent(Int.self, forKey: .volumePercent) ?? 100
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        loudnessNormalized = try c.decodeIfPresent(Bool.self, forKey: .loudnessNormalized) ?? false
+    }
 }
 
 /// FuseCore playback engine: demux thread -> decoder threads -> audio renderer / frame presenter, all on one clock.
@@ -2037,11 +2116,22 @@ public final class PlayerEngine: @unchecked Sendable {
         guard let info else { return s }
         s.container = info.formatLongName
         s.demuxer = info.formatName
-        if let v = tracks.video {
-            let st = info.streams[v]
+        s.containerBitrate = info.bitRate
+        if let v = tracks.video, let st = info.streams[safe: v] {
             s.videoInfo = "\(st.codec.uppercased()) \(st.profile ?? "") \(st.width)×\(st.height) \(st.pixelFormat ?? "")"
+            s.videoWidth = st.width
+            s.videoHeight = st.height
+            s.videoCodec = st.codec.uppercased()
+            s.videoStreamBitrate = st.bitRate
             s.sourceFPS = st.frameRate
-            s.hdr = presenter.current?.color.hdrLabel ?? st.color.hdrLabel
+            let color = presenter.current?.color ?? st.color
+            s.hdr = color.hdrLabel
+            var colorParts: [String] = []
+            if color.primaries != .unknown { colorParts.append(color.primaries.rawValue.uppercased()) }
+            colorParts.append(color.transfer.rawValue.uppercased())
+            if color.matrix != .unknown { colorParts.append(color.matrix.rawValue.uppercased()) }
+            if color.bitDepth > 0 { colorParts.append("\(color.bitDepth)-bit") }
+            s.colorInfo = colorParts.joined(separator: " / ")
             if systemVideo != nil { s.hdrOutputStatus = "original-metadata-submitted; display-output-unverified" }
             else if st.color.dolbyVision?.profile == 7 {
                 if !renderSettings.dolbyVisionEnabled {
@@ -2057,6 +2147,8 @@ public final class PlayerEngine: @unchecked Sendable {
         }
         if let a = tracks.audio, let st = (audioDemuxer?.info ?? info).streams[safe: a] {
             s.audioInfo = "\(st.codec.uppercased()) \(st.channelLayout ?? "") \(st.sampleRate) Hz" + (passthrough != nil ? " passthrough" + (passthrough!.isAtmos ? " (Atmos)" : "") : "")
+            s.audioCodec = st.codec.uppercased()
+            s.audioStreamBitrate = st.bitRate
         }
         func subtitleLabel(_ src: SubtitleSource, visible: Bool) -> String {
             switch src {
@@ -2090,15 +2182,43 @@ public final class PlayerEngine: @unchecked Sendable {
         s.presentedFrames = presenter.presented
         s.bufferedSeconds = demuxer?.bufferedSeconds ?? 0
         s.bufferReloads = bufferReloads
+        s.volumePercent = Int((audioVolume * 100).rounded())
+        s.isMuted = audioMuted
+        s.loudnessNormalized = audioFilters.settings.normalize
+        if let demuxer {
+            let bufStats = demuxer.streamBufferStats(
+                videoIndex: tracks.video,
+                audioIndex: audioDemuxer == nil ? tracks.audio : nil
+            )
+            s.videoBufferedSeconds = bufStats.videoBufferedSeconds
+            s.videoQueueBytes = bufStats.videoQueueBytes
+            s.videoBytesConsumed = bufStats.videoDequeuedBytes
+            s.demuxBytesRead = demuxer.totalBytesRead
+            if let audioDemuxer {
+                let audioStats = audioDemuxer.streamBufferStats(videoIndex: nil, audioIndex: tracks.audio)
+                s.audioBufferedSeconds = audioStats.audioBufferedSeconds
+                s.audioQueueBytes = audioStats.audioQueueBytes
+                s.audioBytesConsumed = audioStats.audioDequeuedBytes
+                s.demuxBytesRead += audioDemuxer.totalBytesRead
+            } else {
+                s.audioBufferedSeconds = bufStats.audioBufferedSeconds
+                s.audioQueueBytes = bufStats.audioQueueBytes
+                s.audioBytesConsumed = bufStats.audioDequeuedBytes
+            }
+        }
         if let input = demuxer?.input {
             let snap = input.snapshot
             s.cacheMemoryBytes = snap.memoryBytes
             s.cacheDiskBytes = snap.diskBytes
+            s.cacheMemoryLimit = snap.memoryLimit
+            s.cacheDiskLimit = snap.diskLimit
+            s.cacheMode = snap.mode.rawValue
             s.cacheDiskHits = snap.diskHits
             s.cacheReFetches = snap.reFetches
             s.networkThroughput = snap.throughput
             s.cacheAhead = snap.bufferedAhead
             if let http = input.source as? HTTPSource {
+                s.isNetworkSource = true
                 s.networkBytes = snap.bytesFetched
                 s.httpRequests = http.requestCount
                 s.httpReconnects = http.reconnects

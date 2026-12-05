@@ -15,6 +15,7 @@ public final class PacketQueue: @unchecked Sendable {
     private var _serial = 0
     private var _bytes = 0
     private var _durationTS: Int64 = 0
+    private var _dequeuedBytes: Int64 = 0
     private var aborted = false
     public let timeBase: AVRational
     /// Called (on the flushing thread) with the new _serial, so blocked downstream producers can be released.
@@ -29,6 +30,9 @@ public final class PacketQueue: @unchecked Sendable {
     public var bytes: Int { cond.lock(); defer { cond.unlock() }; return _bytes }
 
     public var durationTS: Int64 { cond.lock(); defer { cond.unlock() }; return _durationTS }
+
+    /// Monotonically increasing total payload bytes consumed via `get(timeout:)`; preserved across `flush()` / seeks.
+    public var dequeuedBytes: Int64 { cond.lock(); defer { cond.unlock() }; return _dequeuedBytes }
 
     public init(timeBase: AVRational) { self.timeBase = timeBase }
 
@@ -96,7 +100,11 @@ public final class PacketQueue: @unchecked Sendable {
         if aborted { return nil }
         let it = items[head]; head += 1
         if head > 256 && head * 2 > items.count { items.removeFirst(head); head = 0 }
-        if case .packet(let p, _) = it { _bytes -= p.size; _durationTS -= max(0, p.ptr.pointee.duration) }
+        if case .packet(let p, _) = it {
+            _bytes -= p.size
+            _durationTS -= max(0, p.ptr.pointee.duration)
+            _dequeuedBytes += Int64(p.size)
+        }
         return it
     }
 }

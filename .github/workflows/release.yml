@@ -1,0 +1,120 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without v prefix, e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build macOS 15+ arm64 DMG
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies via Homebrew
+        run: |
+          brew install xcodegen pkg-config ffmpeg libass libbluray libudfread libssh2
+
+      - name: Ensure Rust >= 1.85 (for edition 2024)
+        run: |
+          if ! command -v rustc >/dev/null 2>&1; then
+            if command -v rustup >/dev/null 2>&1; then
+              rustup toolchain install stable --profile minimal
+              rustup default stable
+            else
+              brew install rust
+            fi
+          fi
+          ver=$(rustc --version | awk '{print $2}')
+          echo "Detected rustc $ver"
+          major=$(echo "$ver" | cut -d. -f1)
+          minor=$(echo "$ver" | cut -d. -f2)
+          if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 85 ]; }; then
+            if command -v rustup >/dev/null 2>&1; then
+              rustup update stable
+              rustup default stable
+            else
+              brew upgrade rust || brew install rust
+            fi
+          fi
+          rustc --version
+
+      - name: Build pinned libdovi bridge
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          scripts/bootstrap_dovi.sh --download
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build self-contained Release app & DMG
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
+        run: |
+          scripts/package_release.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Verify bundled dylib minos and dependencies
+        run: |
+          echo "=== Main binary dependencies ==="
+          otool -L ".build/release-dist/FreeFuse.app/Contents/MacOS/FreeFuse"
+          echo "=== Bundled Frameworks ==="
+          ls -lh ".build/release-dist/FreeFuse.app/Contents/Frameworks/"
+          echo "=== libavcodec build version ==="
+          vtool -show-build .build/release-dist/FreeFuse.app/Contents/Frameworks/libavcodec*.dylib | head -20
+
+      - name: Upload DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          DMG=".build/release-dist/FreeFuse-${VER}-arm64.dmg"
+          SHA="${DMG}.sha256"
+
+          NOTES=$(cat <<'EOF'
+          ## 安装方式（macOS 15+ Apple Silicon，无需任何终端命令）
+
+          1. 下载下方的 **`FreeFuse-__VER__-arm64.dmg`** 并双击打开。
+          2. 将 **`FreeFuse.app`** 拖入 **`Applications`（应用程序）** 文件夹。
+          3. 首次打开若弹出 **“Apple 无法验证 FreeFuse 是否包含恶意软件”**：
+             - 点击弹窗中的 **「完成」**
+             - 打开 **「系统设置」→「隐私与安全性」**，下滑到安全性区域
+             - 点击 **「仍要打开」** 并输入密码 / 指纹确认即可（之后每次打开均不再提示）
+
+          > 可选：如果你习惯终端，拖进应用程序后执行一行命令即可直接打开：
+          > ```sh
+          > xattr -dr com.apple.quarantine /Applications/FreeFuse.app
+          > ```
+
+          ---
+          **校验文件**：`FreeFuse-__VER__-arm64.dmg.sha256`（由 GitHub Actions `macos-15` 自动构建，所有依赖库已内置于 App 内部，Ad-hoc 签名并经 `codesign --verify --deep --strict` 校验通过）。
+          EOF
+          )
+          NOTES="${NOTES//__VER__/$VER}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "FreeFuse $TAG" --notes "$NOTES"
+            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SHA" --title "FreeFuse $TAG" --notes "$NOTES"
+          fi

@@ -541,6 +541,9 @@ struct TVCoverFlow3DView: NSViewRepresentable {
                 let borderMat = SCNMaterial()
                 borderMat.lightingModel = .constant
                 borderMat.diffuse.contents = NSColor(white: 1.0, alpha: 0.85)
+                // Read depth (occluded by own cardNode in front) without writing depth (avoid punching holes
+                // in semi-transparent border edges); rendered after cards/reflections via renderingOrder = 1000.
+                borderMat.readsFromDepthBuffer = true
                 borderMat.writesToDepthBuffer = false
                 borderGeo.materials = [borderMat]
                 borderNode.geometry = borderGeo
@@ -1043,12 +1046,13 @@ struct TVCoverFlow3DView: NSViewRepresentable {
                 slot.root.eulerAngles = SCNVector3(0, yRot, 0)
                 slot.root.scale = SCNVector3(s, s, s)
 
-                // Draw main cards first (writing depth), then reflections front-to-back with depth writes
-                // so nearer wing reflections cleanly occlude farther reflections with zero bleed-through.
+                // Draw main cards first (0, writing depth), then reflections front-to-back (100+ with depth writes)
+                // so nearer wing reflections occlude farther ones, and finally borderNode (1000, depth-tested
+                // without depth writes) so the centered rim renders over flanking cards instead of being overwritten.
                 let distBucket = Int((a * 100).rounded())
-                slot.borderNode.renderingOrder = -1
                 slot.cardNode.renderingOrder = 0
                 slot.reflectionNode.renderingOrder = 100 + distBucket
+                slot.borderNode.renderingOrder = 1000
 
                 let rootOpacity = opacity * (item.dimmed ? 0.52 : 1.0)
                 if animateFlip || abs(slot.lastRootOpacity - rootOpacity) > 0.004 {

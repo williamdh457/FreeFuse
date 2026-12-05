@@ -201,6 +201,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     @Published var playlistItems: [PlaylistEntryItem] = []
     @Published var showHUD = false
     @Published var stats = PlaybackStats()
+    @Published var statsHistory = PlaybackStatsHistory()
     var snapshot: PlaybackSnapshot?
     @Published var errorMessage: String?
     /// After a library item fails to open (disk unplugged mid-way, server down): other copies that can play now.
@@ -279,7 +280,6 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
     private var tickCount = 0
     private var hoveredRegions: Set<String> = []
     private var osdToken = 0
-    private var hasSizedForVideo = false
     private var currentSeriesID: Int64?
     private var applyingMemory = false
     private var closeAfterExitFullScreen = false
@@ -340,7 +340,17 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         self.subtitlesVisible = host.prefs.defaultShowSubtitles
         self.secondarySubtitleEnabled = host.prefs.defaultEnableSecondarySubtitle
         self.secondarySubtitleAtBottom = host.prefs.secondarySubtitleAtBottom
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 720),
+        let initialSize: NSSize = {
+            var w: CGFloat = 1280
+            var h: CGFloat = 720
+            if let visible = NSScreen.main?.visibleFrame {
+                let scale = min(1.0, (visible.width * 0.9) / w, (visible.height * 0.9) / h)
+                w = max(480, (w * scale).rounded())
+                h = max(270, (h * scale).rounded())
+            }
+            return NSSize(width: w, height: h)
+        }()
+        window = NSWindow(contentRect: NSRect(origin: .zero, size: initialSize),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
@@ -454,6 +464,8 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         opening = true; pendingOpenSeek = nil; isBuffering = true; errorMessage = nil; postProcessError = nil; customShaderError = nil; alternatives = []
         upNextTitle = nil; upNextCountdown = nil; dismissedUpNext = false; skipPolicy = SegmentSkipPolicy(); skipCandidates = []; skipSegment = nil
         chapters = []; audioOptions = []; subtitleOptions = []; mediaInfo = nil
+        stats = PlaybackStats()
+        statsHistory.reset()
         updateDisplayRefreshRate()
         aspect = .auto; videoView.aspect = .auto
         let defaultGravity = VideoGravity(rawValue: prefs.defaultVideoGravity) ?? .fit
@@ -545,9 +557,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                     self.position = clamped
                     try? await s.seek(to: clamped)
                 }
-                let initial = !self.hasSizedForVideo
-                self.hasSizedForVideo = true
-                self.updateWindowAspect(resizeToFit: true, isInitialOpen: initial)
+                self.updateWindowAspect(resizeToFit: true)
                 self.refreshOverlays()
                 if self.presentationSuspended && !AppLaunchPolicy.isBackgroundTestMode { await self.applyPresentationSuspended() }
                 await s.setVolume(Float(self.muted ? 0 : self.volume))
@@ -1261,7 +1271,15 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                     if abs(self.clock.bufferedSeconds - st.bufferedSeconds) > 0.25 {
                         self.clock.bufferedSeconds = st.bufferedSeconds
                     }
-                    if self.showHUD { self.stats = st }
+                    if self.showHUD {
+                        self.stats = st
+                        self.statsHistory.record(
+                            st,
+                            playbackPosition: self.position,
+                            isPlaying: self.isPlaying,
+                            now: ProcessInfo.processInfo.systemUptime
+                        )
+                    }
                 }
             }
         }
@@ -2797,7 +2815,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         return CGSize(width: rawW, height: rawH)
     }
 
-    func updateWindowAspect(resizeToFit: Bool, isInitialOpen: Bool = false) {
+    func updateWindowAspect(resizeToFit: Bool) {
         guard !isFullScreen, let displaySize = videoDisplaySize(),
               displaySize.width > 0, displaySize.height > 0 else { return }
         window.contentAspectRatio = displaySize
@@ -2809,23 +2827,15 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
 
         guard resizeToFit, let screen = window.screen ?? NSScreen.main else { return }
         let visible = screen.visibleFrame
-        let targetContentSize: NSSize
-        if isInitialOpen {
-            let scale = min(1.0, (visible.width * 0.75) / displaySize.width, (visible.height * 0.75) / displaySize.height)
-            let w = max(minSize.width, (displaySize.width * scale).rounded())
-            let h = max(minSize.height, (displaySize.height * scale).rounded())
-            targetContentSize = NSSize(width: w, height: h)
-        } else {
-            let currentContent = window.contentRect(forFrameRect: window.frame).size
-            let area = max(minSize.width * minSize.height, currentContent.width * currentContent.height)
-            var h = sqrt(area / ar)
-            var w = h * ar
-            if w > visible.width { w = visible.width; h = w / ar }
-            if h > visible.height { h = visible.height; w = h * ar }
-            if w < minSize.width { w = minSize.width; h = w / ar }
-            if h < minSize.height { h = minSize.height; w = h * ar }
-            targetContentSize = NSSize(width: w.rounded(), height: h.rounded())
-        }
+        let currentContent = window.contentRect(forFrameRect: window.frame).size
+        let area = max(minSize.width * minSize.height, currentContent.width * currentContent.height)
+        var h = sqrt(area / ar)
+        var w = h * ar
+        if w > visible.width { w = visible.width; h = w / ar }
+        if h > visible.height { h = visible.height; w = h * ar }
+        if w < minSize.width { w = minSize.width; h = w / ar }
+        if h < minSize.height { h = minSize.height; w = h * ar }
+        let targetContentSize = NSSize(width: w.rounded(), height: h.rounded())
         let oldFrame = window.frame
         var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetContentSize))
         newFrame.origin = NSPoint(x: oldFrame.midX - newFrame.width / 2, y: oldFrame.midY - newFrame.height / 2)
@@ -2833,7 +2843,7 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
         newFrame.origin.y = min(max(newFrame.minY, visible.minY), visible.maxY - newFrame.height)
         if abs(newFrame.width - oldFrame.width) > 1.0 || abs(newFrame.height - oldFrame.height) > 1.0
             || abs(newFrame.minX - oldFrame.minX) > 1.0 || abs(newFrame.minY - oldFrame.minY) > 1.0 {
-            window.setFrame(newFrame, display: true, animate: !isInitialOpen)
+            window.setFrame(newFrame, display: true, animate: true)
         }
     }
 
@@ -3025,6 +3035,12 @@ final class PlayerController: NSObject, ObservableObject, NSWindowDelegate {
                     await MainActor.run { [weak self] in
                         guard let self, self.playbackEpoch == capturedEpoch, self.showHUD else { return }
                         self.stats = st
+                        self.statsHistory.record(
+                            st,
+                            playbackPosition: self.position,
+                            isPlaying: self.isPlaying,
+                            now: ProcessInfo.processInfo.systemUptime
+                        )
                     }
                 }
             }

@@ -2,6 +2,25 @@
 
 原生 macOS 播放器、媒体库后端及 Android 客户端，参考 Infuse 的公开交互与可观察分层。macOS App 构建使用 `scripts/build_app.sh`，加 `run` 可启动；各阶段进度与未验证能力见 [AGENTS.md](AGENTS.md)。
 
+## 下载与安装（macOS 15+ Apple Silicon）
+
+从 [GitHub Releases](https://github.com/williamdh457/FreeFuse/releases/latest) 下载最新的 `FreeFuse-*-arm64.dmg`：
+
+1. 双击打开 `.dmg`，将 **`FreeFuse.app`** 拖入 **`Applications`（应用程序）** 文件夹。
+2. 首次打开若弹出 **“Apple 无法验证 FreeFuse 是否包含恶意软件”**（无需任何终端命令）：
+   - 点击 **「完成」**
+   - 打开 **「系统设置」→「隐私与安全性」**
+   - 下滑找到提示，点击 **「仍要打开」** 并验证密码/指纹即可（仅首次需要，之后直接打开）
+3. 如果习惯使用终端，拖入应用程序后也可直接运行：
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/FreeFuse.app
+   ```
+
+自建独立分发 DMG（收拢依赖动态库并由内而外 Ad-hoc 重签）：
+```sh
+scripts/package_release.sh 0.1.0
+```
+
 音频无声现场、PCM 供数修复、HDR SEI 修复和功能验收台账见 [Mac 播放成熟度记录](docs/playback-maturity.md)。测试通过与耳机/显示器实际输出分开记录。
 
 原生云盘已接通 10 个提供商的来源、授权、浏览/扫描/播放与凭据设置；新增 Dropbox 团队空间与 OneDrive 多驱动器/指定共享文件夹。真实账号尚未验收，MEGA、光鸭仍未完成；CloudKit 按用户要求暂停。使用方法、验证范围和限制见 [云盘接续记录](docs/cloud-drives.md)。

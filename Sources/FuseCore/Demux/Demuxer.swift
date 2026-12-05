@@ -582,6 +582,40 @@ public final class Demuxer: @unchecked Sendable {
         lock.lock(); pendingSeek = (seconds, precise); storedEOF = false; lock.broadcast(); lock.unlock()
     }
 
+    public var totalBytesRead: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return bytesRead
+    }
+
+    public struct StreamBufferStats: Sendable {
+        public var videoBufferedSeconds: Double = 0
+        public var audioBufferedSeconds: Double = 0
+        public var videoQueueBytes: Int = 0
+        public var audioQueueBytes: Int = 0
+        public var videoDequeuedBytes: Int64 = 0
+        public var audioDequeuedBytes: Int64 = 0
+        public init() {}
+    }
+
+    public func streamBufferStats(videoIndex: Int?, audioIndex: Int?) -> StreamBufferStats {
+        lock.lock()
+        let vq = videoIndex.flatMap { queues[$0] }
+        let aq = audioIndex.flatMap { queues[$0] }
+        lock.unlock()
+        var out = StreamBufferStats()
+        if let vq {
+            out.videoBufferedSeconds = vq.estimatedBufferedSeconds
+            out.videoQueueBytes = vq.bytes
+            out.videoDequeuedBytes = vq.dequeuedBytes
+        }
+        if let aq {
+            out.audioBufferedSeconds = aq.estimatedBufferedSeconds
+            out.audioQueueBytes = aq.bytes
+            out.audioDequeuedBytes = aq.dequeuedBytes
+        }
+        return out
+    }
+
     public var bufferedSeconds: Double {
         lock.lock(); defer { lock.unlock() }
         return avBufferedSecondsLocked(useMin: false)
