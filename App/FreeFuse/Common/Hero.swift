@@ -38,6 +38,7 @@ struct PrePlayHero<PlayAccessory: View, Buttons: View>: View {
     @ViewBuilder var buttons: Buttons
 
     @State private var showFullOverview = false
+    @State private var heroWidth: CGFloat = 1100
 
     init(backdrop: ArtworkSource?,
          wash: ArtworkSource? = nil,
@@ -108,24 +109,24 @@ struct PrePlayHero<PlayAccessory: View, Buttons: View>: View {
         ZStack(alignment: .bottomLeading) {
             Group {
                 if let backdrop {
-                    ArtworkImage(source: backdrop, placeholderSymbol: "film", blur: false, alignment: .top)
+                    HeroBackdrop(source: backdrop)
                 } else {
                     EmptyBackdrop(wash: wash)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(HeroFade())
-            HStack(alignment: .bottom, spacing: 40) {
+            HStack(alignment: .bottom, spacing: 32) {
                 VStack(alignment: .center, spacing: 14) {
                     HeroTitle(title: title, logo: logo)
                     HStack(spacing: 10) {
                         PlayCapsule(title: playTitle, detail: playDetail, progress: progress, disabled: playDisabled, restart: restart, action: play)
                         playAccessory
                     }
-                    .frame(width: 304)
+                    .frame(width: 260)
                     HStack(spacing: 8) { buttons }
                 }
-                .frame(width: 304)
+                .frame(width: 260)
 
                 VStack(alignment: .leading, spacing: 9) {
                     if let heading, !heading.isEmpty {
@@ -157,10 +158,40 @@ struct PrePlayHero<PlayAccessory: View, Buttons: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 6)
             }
-            .padding(.horizontal, 44).padding(.bottom, 26)
+            .padding(.horizontal, 32).padding(.bottom, 25)
         }
-        .containerRelativeFrame(.vertical) { h, _ in min(max(h * 0.68, 460), 680) }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { heroWidth = $0 }
+        .containerRelativeFrame(.vertical) { h, _ in min(max(heroWidth * 9 / 16, 420), max(420, h * 0.88)) }
         .clipped()
+    }
+}
+
+/// 16:9 top-aligned hero backdrop with progressive bottom blur matching Infuse's PrePlayback header.
+struct HeroBackdrop: View {
+    let source: ArtworkSource
+
+    var body: some View {
+        GeometryReader { g in
+            let imgH = max(g.size.width * 9 / 16, g.size.height)
+            let fadeStart = max(0, 1 - 310 / max(g.size.height, 1))
+            ZStack(alignment: .top) {
+                ArtworkImage(source: source, placeholderSymbol: "film", blur: false, alignment: .top)
+                    .frame(width: g.size.width, height: imgH)
+                ArtworkImage(source: source, placeholderSymbol: "film", blur: false, alignment: .top)
+                    .frame(width: g.size.width, height: imgH)
+                    .blur(radius: 28, opaque: true)
+                    .frame(width: g.size.width, height: g.size.height, alignment: .top)
+                    .clipped()
+                    .mask(
+                        LinearGradient(
+                            stops: [.init(color: .clear, location: fadeStart), .init(color: .black, location: 1)],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+            }
+            .frame(width: g.size.width, height: g.size.height, alignment: .top)
+            .clipped()
+        }
     }
 }
 
@@ -228,15 +259,15 @@ struct HeroTitle: View {
         Group {
             if let image {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: 304, maxHeight: 120)
+                    .frame(maxWidth: 250, maxHeight: 100)
                     .shadow(color: .black.opacity(0.45), radius: 10, y: 2)
                     .accessibilityLabel(title)
             } else {
                 Text(title)
-                    .font(.system(size: 46, weight: .heavy))
-                    .tracking(-0.8)
+                    .font(.system(size: 28, weight: .bold))
+                    .tracking(-0.3)
                     .foregroundStyle(.white)
-                    .lineLimit(2).minimumScaleFactor(0.5)
+                    .lineLimit(2).minimumScaleFactor(0.6)
                     .shadow(color: .black.opacity(0.55), radius: 12, y: 2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -248,18 +279,20 @@ struct HeroTitle: View {
     }
 }
 
-/// Backdrop dissolve: transparent at the top, the window colour under the text block.
+/// Backdrop dissolve: fixed 310pt bottom blend into window background plus legibility scrims.
 struct HeroFade: View {
     var body: some View {
         let bg = Color(nsColor: .windowBackgroundColor)
         ZStack {
-            LinearGradient(stops: [
-                .init(color: .clear, location: 0.0),
-                .init(color: .clear, location: 0.42),
-                .init(color: bg.opacity(0.55), location: 0.66),
-                .init(color: bg.opacity(0.92), location: 0.84),
-                .init(color: bg, location: 1.0),
-            ], startPoint: .top, endPoint: .bottom)
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                LinearGradient(stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: bg.opacity(0.55), location: 0.55),
+                    .init(color: bg, location: 1.0),
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(height: 310)
+            }
             // Keeps the white title and logo readable on bright artwork and in light mode.
             LinearGradient(stops: [
                 .init(color: .black.opacity(0.52), location: 0.0),
@@ -331,7 +364,7 @@ struct PlayCapsule: View {
                 .foregroundStyle(.black)
                 Capsule().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
             }
-            .frame(height: 50)
+            .frame(height: 44)
             .background(.ultraThinMaterial, in: Capsule())
             .opacity(disabled ? 0.65 : 1)
             .shadow(color: .black.opacity(hover && !disabled ? 0.22 : 0.12), radius: hover && !disabled ? 10 : 5, y: 2)
@@ -408,7 +441,7 @@ struct CircleMenu<Content: View>: View {
     }
 }
 
-/// 50×50 frosted round dropdown sitting beside PlayCapsule (matches PlayCapsule's 50pt height).
+/// 44×44 frosted round dropdown sitting beside PlayCapsule (matches PlayCapsule's 44pt height).
 struct PlayAccessoryCircleMenu<Content: View>: View {
     let symbol: String
     let help: String
@@ -421,7 +454,7 @@ struct PlayAccessoryCircleMenu<Content: View>: View {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(active ? Theme.accent : Color.black.opacity(0.85))
-                .frame(width: 50, height: 50)
+                .frame(width: 44, height: 44)
                 .background(GlassCircle(hover: hover))
                 .overlay(
                     Circle().strokeBorder(active ? Theme.accent.opacity(0.75) : Color.clear, lineWidth: 1.5)

@@ -112,7 +112,7 @@ struct HomeHeroBanner: View {
         if let slide = slides.indices.contains(safeIndex) ? slides[safeIndex] : slides.first {
             let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
             ZStack(alignment: .bottomLeading) {
-                ArtworkImage(source: slide.backdrop, fallbacks: [slide.wash], placeholderSymbol: "film", placeholderTitle: slide.title)
+                ArtworkImage(source: slide.backdrop, fallbacks: [slide.wash], placeholderSymbol: "film", placeholderTitle: slide.title, alignment: .top)
                     .id(slide.id)
                     .transition(.opacity)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

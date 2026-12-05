@@ -27,7 +27,7 @@ public struct TMDBProvider: MetadataProvider {
     public var baseURL: URL
     public var imageBaseURL: URL
     public var posterSize = "w780"
-    public var backdropSize = "w1280"
+    public var backdropSize = "original"
     public var profileSize = "w185"
     public var stillSize = "w300"
     let http: any HTTPClient

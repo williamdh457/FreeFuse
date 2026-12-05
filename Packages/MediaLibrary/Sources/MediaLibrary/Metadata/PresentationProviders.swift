@@ -28,6 +28,7 @@ public struct PresentationProvider: Sendable {
     public var tmdb: TMDBProvider?
     var tvmazeBase = URL(string: "https://api.tvmaze.com")!
     var wikipediaHost = "wikipedia.org"
+    var textDetector: @Sendable (Data) -> Bool = BackdropTextDetector.hasText
 
     public init(tmdb: TMDBProvider?, http: any HTTPClient = URLSessionHTTPClient()) {
         self.tmdb = tmdb; self.http = http
@@ -41,8 +42,8 @@ public struct PresentationProvider: Sendable {
             let art = tmdb.artworkLanguage
             let langs = art.map { $0 == "en" ? "en,null" : "\($0),en,null" } ?? "null,en"
             if let images = try? await http.getJSON(TMDB.ImageSet.self, tmdb.request("\(path)/\(id)/images", ["include_image_language": langs])) {
-                out.logoURL = Self.pickLogo(images.logos ?? [], language: art).flatMap { tmdb.imageURL($0.file_path, size: "w500") }
-                out.backdropURL = Self.pickBackdrop(images.backdrops ?? []).flatMap { tmdb.imageURL($0.file_path, size: "w1280") }
+                out.logoURL = Self.pickLogo(images.logos ?? [], language: art).flatMap { tmdb.imageURL($0.file_path, size: "original") }
+                out.backdropURL = Self.pickBackdrop(images.backdrops ?? []).flatMap { tmdb.imageURL($0.file_path, size: "original") }
             }
             for lang in Array(NSOrderedSet(array: [tmdb.language, "en-US"])) as! [String] where out.trailerURL == nil {
                 if let v = try? await http.getJSON(TMDB.Videos.self, tmdb.request("\(path)/\(id)/videos", ["language": lang])) {
@@ -59,17 +60,38 @@ public struct PresentationProvider: Sendable {
     func tvmazeBackground(showID: Int) async throws -> URL? {
         var req = URLRequest(url: tvmazeBase.appendingPathComponent("shows/\(showID)/images"))
         req.setValue("FreeFuse-MediaLibrary/1.0", forHTTPHeaderField: "User-Agent")
-        return Self.pickTVmazeBackground(try await http.getJSON([TVmaze.ShowImage].self, req))
+        let candidates = Self.rankTVmazeBackgrounds(try await http.getJSON([TVmaze.ShowImage].self, req))
+        for url in candidates.prefix(4) {
+            var imgReq = URLRequest(url: url)
+            imgReq.setValue("FreeFuse-MediaLibrary/1.0", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await http.data(for: imgReq),
+               (200..<300).contains(resp.statusCode),
+               !textDetector(data) {
+                return url
+            }
+        }
+        return candidates.first
     }
 
-    /// Main background first, then the widest landscape image.
+    /// Ranks landscape background candidates: ~16:9 first, HD (width >= 1280) first, `main` first, then widest.
+    public static func rankTVmazeBackgrounds(_ images: [TVmaze.ShowImage]) -> [URL] {
+        let rankKey: (TVmaze.ShowImage) -> (Int, Int, Int, Int) = { img in
+            let w = img.resolutions.original?.width ?? 0
+            let h = img.resolutions.original?.height ?? 0
+            let aspectOK = (w > 0 && h > 0) ? abs(Double(w) / Double(h) - 16.0 / 9.0) <= 0.15 : false
+            let hdOK = w >= 1280
+            let isMain = img.main ?? false
+            return (aspectOK ? 0 : 1, hdOK ? 0 : 1, isMain ? 0 : 1, -w)
+        }
+        return images
+            .filter { $0.type == "background" && $0.resolutions.original?.url != nil }
+            .sorted { rankKey($0) < rankKey($1) }
+            .compactMap { ($0.resolutions.original?.url).flatMap(URL.init(string:)) }
+    }
+
+    /// Best ranked TVmaze background URL.
     public static func pickTVmazeBackground(_ images: [TVmaze.ShowImage]) -> URL? {
-        let bgs = images.filter { $0.type == "background" }
-        let best = bgs.sorted {
-            if ($0.main ?? false) != ($1.main ?? false) { return $0.main ?? false }
-            return ($0.resolutions.original?.width ?? 0) > ($1.resolutions.original?.width ?? 0)
-        }.first
-        return (best?.resolutions.original?.url).flatMap(URL.init(string:))
+        rankTVmazeBackgrounds(images).first
     }
 
     static func pickLogo(_ logos: [TMDB.Image], language: String? = "zh") -> TMDB.Image? {

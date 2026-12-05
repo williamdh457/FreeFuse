@@ -34,6 +34,27 @@ public struct RatingQuery: Sendable, Hashable {
     }
 }
 
+/// Persists which TVmaze items have already been checked for textless/TMDB backdrop upgrades.
+private enum TVmazeBackdropChecks {
+    private static let lock = NSLock()
+    private static let defaultsKey = "FreeFuseBackend.tvmazeBackdropChecked"
+
+    static func contains(_ key: String) -> Bool {
+        lock.withLock {
+            Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? []).contains(key)
+        }
+    }
+
+    static func insert(_ key: String) {
+        lock.withLock {
+            var set = Set(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
+            if set.insert(key).inserted {
+                UserDefaults.standard.set(Array(set), forKey: defaultsKey)
+            }
+        }
+    }
+}
+
 extension FreeFuseBackend {
     nonisolated var presentation: PresentationProvider {
         let settings = metadataSettings
@@ -42,29 +63,51 @@ extension FreeFuseBackend {
         return PresentationProvider(tmdb: tmdb)
     }
 
-    /// Fetches missing logo / trailer / backdrop for a movie or series. Returns true when something was stored.
+    /// Fetches missing logo / trailer / backdrop for a movie or series, and upgrades legacy TVmaze backdrops once.
     @discardableResult
     public func enrichPresentation(_ ref: MediaItemRef) async -> Bool {
         guard metadataSettings.onlineMetadata else { return false }
         let p = presentation
+        let hasTMDB = p.tmdb != nil
         var extras = PresentationExtras()
+        var needsUpgrade = false
+        var checkKey: String?
         switch ref {
         case .movie(let id):
-            guard let m = try? await store.movieDetail(id: id)?.movie,
-                  m.logoURL == nil || m.trailerURL == nil || (m.backdropURL == nil && m.backdropPath == nil),
+            guard let m = try? await store.movieDetail(id: id)?.movie else { return false }
+            let noBackdrop = m.backdropURL == nil && m.backdropPath == nil
+            let key = "movie-\(id)-\(hasTMDB ? "tmdb" : "tvmaze")-v1"
+            let upgrade = hasTMDB && m.backdropPath == nil
+                && (m.backdropURL ?? "").contains("static.tvmaze.com")
+                && !TVmazeBackdropChecks.contains(key)
+            guard m.logoURL == nil || m.trailerURL == nil || noBackdrop || upgrade,
                   await PresentationMemo.shared.shouldTry("pres-\(ref)", every: 6 * 3600) else { return false }
+            needsUpgrade = upgrade
+            if upgrade { checkKey = key }
             extras = await p.extras(tmdbMovieID: m.tmdbID)
         case .series(let id):
-            guard let s = try? await store.seriesDetail(id: id)?.series,
-                  s.logoURL == nil || s.trailerURL == nil || (s.backdropURL == nil && s.backdropPath == nil),
+            guard let s = try? await store.seriesDetail(id: id)?.series else { return false }
+            let noBackdrop = s.backdropURL == nil && s.backdropPath == nil
+            let key = "series-\(id)-\(hasTMDB ? "tmdb" : "tvmaze")-v1"
+            let upgrade = s.backdropPath == nil
+                && (s.backdropURL ?? "").contains("static.tvmaze.com")
+                && !TVmazeBackdropChecks.contains(key)
+            guard s.logoURL == nil || s.trailerURL == nil || noBackdrop || upgrade,
                   await PresentationMemo.shared.shouldTry("pres-\(ref)", every: 6 * 3600) else { return false }
+            needsUpgrade = upgrade
+            if upgrade { checkKey = key }
             extras = await p.extras(tmdbSeriesID: s.tmdbID, tvmazeID: s.tvmazeID)
         case .episode: return false
         }
+        if let checkKey { TVmazeBackdropChecks.insert(checkKey) }
         guard extras != PresentationExtras() else { return false }
-        try? await store.updatePresentation(ref, logoURL: extras.logoURL?.absoluteString, trailerURL: extras.trailerURL?.absoluteString,
-                                            backdropURL: extras.backdropURL?.absoluteString)
-        return true
+        return (try? await store.updatePresentation(
+            ref,
+            logoURL: extras.logoURL?.absoluteString,
+            trailerURL: extras.trailerURL?.absoluteString,
+            backdropURL: extras.backdropURL?.absoluteString,
+            replaceTVmazeBackdrop: needsUpgrade
+        )) ?? false
     }
 
     /// Person sheet data; refreshes the bio online at most every 30 days.

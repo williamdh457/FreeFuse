@@ -234,25 +234,49 @@ extension LibraryStore {
 
     // MARK: Presentation metadata (logo / trailer / person bio / ratings)
 
-    /// Fills logo/trailer/backdrop only where empty (or when `force`).
-    public func updatePresentation(_ item: MediaItemRef, logoURL: String?, trailerURL: String?, backdropURL: String?) async throws {
+    /// Fills logo/trailer/backdrop where empty, and optionally upgrades TVmaze backdrop URLs.
+    @discardableResult
+    public func updatePresentation(_ item: MediaItemRef, logoURL: String?, trailerURL: String?,
+                                   backdropURL: String?, replaceTVmazeBackdrop: Bool = false) async throws -> Bool {
         try await database.writer.write { db in
             switch item {
             case .movie(let id):
-                guard var m = try Movie.fetchOne(db, key: id) else { return }
-                if m.logoURL == nil { m.logoURL = logoURL }
-                if m.trailerURL == nil { m.trailerURL = trailerURL }
-                if m.backdropURL == nil && m.backdropPath == nil { m.backdropURL = backdropURL }
-                try m.update(db)
+                guard var m = try Movie.fetchOne(db, key: id) else { return false }
+                var changed = false
+                if m.logoURL == nil, let logoURL { m.logoURL = logoURL; changed = true }
+                if m.trailerURL == nil, let trailerURL { m.trailerURL = trailerURL; changed = true }
+                if Self.shouldReplaceBackdrop(currentURL: m.backdropURL, currentPath: m.backdropPath,
+                                              newURL: backdropURL, replaceTVmaze: replaceTVmazeBackdrop) {
+                    m.backdropURL = backdropURL
+                    changed = true
+                }
+                if changed { try m.update(db) }
+                return changed
             case .series(let id):
-                guard var s = try Series.fetchOne(db, key: id) else { return }
-                if s.logoURL == nil { s.logoURL = logoURL }
-                if s.trailerURL == nil { s.trailerURL = trailerURL }
-                if s.backdropURL == nil && s.backdropPath == nil { s.backdropURL = backdropURL }
-                try s.update(db)
-            case .episode: break
+                guard var s = try Series.fetchOne(db, key: id) else { return false }
+                var changed = false
+                if s.logoURL == nil, let logoURL { s.logoURL = logoURL; changed = true }
+                if s.trailerURL == nil, let trailerURL { s.trailerURL = trailerURL; changed = true }
+                if Self.shouldReplaceBackdrop(currentURL: s.backdropURL, currentPath: s.backdropPath,
+                                              newURL: backdropURL, replaceTVmaze: replaceTVmazeBackdrop) {
+                    s.backdropURL = backdropURL
+                    changed = true
+                }
+                if changed { try s.update(db) }
+                return changed
+            case .episode:
+                return false
             }
         }
+    }
+
+    private static func shouldReplaceBackdrop(currentURL: String?, currentPath: String?,
+                                              newURL: String?, replaceTVmaze: Bool) -> Bool {
+        guard let newURL else { return false }
+        if currentURL == nil && currentPath == nil { return true }
+        return replaceTVmaze && currentPath == nil
+            && (currentURL ?? "").contains("static.tvmaze.com")
+            && newURL != currentURL
     }
 
     public func updatePersonDetail(id: Int64, biography: String?, birthday: String?, deathday: String?,

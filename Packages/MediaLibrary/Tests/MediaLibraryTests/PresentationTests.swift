@@ -1,5 +1,8 @@
+import CoreGraphics
+import CoreText
 import Foundation
 import GRDB
+import ImageIO
 import Testing
 @testable import MediaLibrary
 
@@ -109,5 +112,98 @@ struct PresentationTests {
         #expect(pd.person.biography == "演员")
         #expect(pd.libraryWorks.count == 1)
         #expect(pd.onlineWorks.first?.title == "Game of Thrones")
+    }
+
+    @Test func rankTVmazeBackgroundsMatchesBCSRanking() throws {
+        let json = """
+        [{"type":"background","main":false,"resolutions":{"original":{"url":"https://x/banner20.jpg","width":1914,"height":957}}},
+         {"type":"background","main":false,"resolutions":{"original":{"url":"https://x/small820.jpg","width":820,"height":420}}},
+         {"type":"background","main":false,"resolutions":{"original":{"url":"https://x/small590.jpg","width":590,"height":319}}},
+         {"type":"background","main":false,"resolutions":{"original":{"url":"https://x/hd.jpg","width":1920,"height":1080}}},
+         {"type":"background","main":false,"resolutions":{"original":{"url":"https://x/4k1.jpg","width":3840,"height":2160}}},
+         {"type":"background","main":false,"resolutions":{"original":{"url":"https://x/4k2.jpg","width":3840,"height":2160}}}]
+        """
+        let images = try JSONDecoder().decode([TVmaze.ShowImage].self, from: Data(json.utf8))
+        let ranked = PresentationProvider.rankTVmazeBackgrounds(images).map(\.absoluteString)
+        #expect(ranked.count == 6)
+        #expect(Array(ranked.prefix(2)) == ["https://x/4k1.jpg", "https://x/4k2.jpg"])
+        #expect(ranked[2] == "https://x/hd.jpg")
+        #expect(ranked[3] == "https://x/small590.jpg")
+        #expect(Set(ranked.suffix(2)) == ["https://x/banner20.jpg", "https://x/small820.jpg"])
+    }
+
+    @Test func tvmazeBackgroundSkipsTextedAndTMDBUsesOriginal() async throws {
+        let tmdb = TMDBProvider(credential: .apiKey("k"))
+        #expect(tmdb.backdropSize == "original")
+
+        let http = StubHTTPClient()
+        http.route("/shows/618/images", data: Data("""
+        [{"type":"background","main":false,"resolutions":{"original":{"url":"https://static.tvmaze.com/4k_text.jpg","width":3840,"height":2160}}},
+         {"type":"background","main":false,"resolutions":{"original":{"url":"https://static.tvmaze.com/4k_clean.jpg","width":3840,"height":2160}}}]
+        """.utf8))
+        http.route("/4k_text.jpg", data: Data("WITH_TEXT".utf8))
+        http.route("/4k_clean.jpg", data: Data("CLEAN".utf8))
+
+        var p = PresentationProvider(tmdb: nil, http: http)
+        p.textDetector = { data in String(data: data, encoding: .utf8) == "WITH_TEXT" }
+        let e = await p.extras(tvmazeID: 618)
+        #expect(e.backdropURL?.absoluteString == "https://static.tvmaze.com/4k_clean.jpg")
+    }
+
+    @Test func backdropTextDetectorDetectsTitleText() throws {
+        let withText = try makeTestPNG(width: 1280, height: 720, text: "BETTER CALL SAUL")
+        let blank = try makeTestPNG(width: 1280, height: 720, text: nil)
+        #expect(BackdropTextDetector.hasText(withText) == true)
+        #expect(BackdropTextDetector.hasText(blank) == false)
+    }
+
+    @Test func updatePresentationUpgradesTVmazeOnly() async throws {
+        let (_, store, _) = try await scanSamples()
+        let movie = try #require(try await store.movies().first)
+        let first = try await store.updatePresentation(
+            .movie(movie.id), logoURL: nil, trailerURL: nil,
+            backdropURL: "https://static.tvmaze.com/old.jpg"
+        )
+        #expect(first == true)
+
+        let ignoredWithoutFlag = try await store.updatePresentation(
+            .movie(movie.id), logoURL: nil, trailerURL: nil,
+            backdropURL: "https://static.tvmaze.com/clean.jpg", replaceTVmazeBackdrop: false
+        )
+        #expect(ignoredWithoutFlag == false)
+
+        let upgraded = try await store.updatePresentation(
+            .movie(movie.id), logoURL: nil, trailerURL: nil,
+            backdropURL: "https://static.tvmaze.com/clean.jpg", replaceTVmazeBackdrop: true
+        )
+        #expect(upgraded == true)
+        let m = try #require(try await store.movieDetail(id: movie.id)?.movie)
+        #expect(m.backdropURL == "https://static.tvmaze.com/clean.jpg")
+    }
+
+    private func makeTestPNG(width: Int, height: Int, text: String?) throws -> Data {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        if let text {
+            let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 84, nil)
+            let attrs: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+                NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+            ]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
+            ctx.textPosition = CGPoint(x: 120, y: 200)
+            CTLineDraw(line, ctx)
+        }
+        let image = try #require(ctx.makeImage())
+        let out = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        return out as Data
     }
 }
